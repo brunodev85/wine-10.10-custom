@@ -131,7 +131,9 @@ static HRESULT transform_cleanup_stream(struct strmbase_filter *iface)
 
         EnterCriticalSection(&filter->filter.stream_cs);
         wg_transform_destroy(filter->transform);
+        filter->transform = 0;
         wg_sample_queue_destroy(filter->sample_queue);
+        filter->sample_queue = NULL;
         LeaveCriticalSection(&filter->filter.stream_cs);
     }
 
@@ -307,7 +309,7 @@ static HRESULT WINAPI transform_sink_receive(struct strmbase_sink *pin, IMediaSa
         return VFW_E_NOT_CONNECTED;
     }
 
-    if (filter->filter.state == State_Stopped)
+    if (filter->filter.state == State_Stopped || !filter->transform)
         return VFW_E_WRONG_STATE;
 
     if (filter->sink.flushing)
@@ -603,6 +605,9 @@ static HRESULT handle_source_qc_notify(struct transform *filter, IBaseFilter *se
         WARN("Ignoring quality message with zero proportion.\n");
         return S_OK;
     }
+
+    if (!filter->transform)
+        return S_OK;
 
     /* GST_QOS_TYPE_OVERFLOW is also used for buffers that arrive on time, but
      * DirectShow filters might use Famine, so check that there actually is an
