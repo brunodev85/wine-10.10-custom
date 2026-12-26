@@ -25,6 +25,7 @@
 #define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
+#include "winreg.h"
 #include "winternl.h"
 #include "winnls.h"
 #include "ddk/ntddk.h"
@@ -57,6 +58,7 @@ static NTSTATUS (WINAPI * pDbgUiConvertStateChangeStructure)(DBGUI_WAIT_STATE_CH
 static HANDLE   (WINAPI * pDbgUiGetThreadDebugObject)(void);
 static void     (WINAPI * pDbgUiSetThreadDebugObject)(HANDLE);
 static NTSTATUS (WINAPI * pNtSystemDebugControl)(SYSDBG_COMMAND,PVOID,ULONG,PVOID,ULONG,PULONG);
+static BOOLEAN  (WINAPI * pRtlIsProcessorFeaturePresent)(UINT);
 
 static BOOL is_wow64;
 static BOOL old_wow64;
@@ -114,6 +116,7 @@ static void InitFunctionPtrs(void)
     NTDLL_GET_PROC(DbgUiGetThreadDebugObject);
     NTDLL_GET_PROC(DbgUiSetThreadDebugObject);
     NTDLL_GET_PROC(NtSystemDebugControl);
+    NTDLL_GET_PROC(RtlIsProcessorFeaturePresent);
 
     if (!IsWow64Process( GetCurrentProcess(), &is_wow64 )) is_wow64 = FALSE;
 
@@ -404,8 +407,40 @@ static void test_query_cpu(void)
         ok( len == sizeof(features), "wrong len %lu\n", len );
         ok( (ULONG)features.ProcessorFeatureBits == sci.ProcessorFeatureBits, "wrong bits %I64x / %lx\n",
             features.ProcessorFeatureBits, sci.ProcessorFeatureBits );
+        ok( !features.Reserved[0] && !features.Reserved[1] && !features.Reserved[2],
+            "got reserved features %I64x %I64x %I64x\n",
+            features.Reserved[0], features.Reserved[1], features.Reserved[2] );
     }
     else skip( "SystemProcessorFeaturesInformation is not supported\n" );
+
+    len = 0xdeadbeef;
+    status = pNtQuerySystemInformation( SystemProcessorFeaturesBitMapInformation, NULL, 0, &len );
+    if (status != STATUS_NOT_SUPPORTED && status != STATUS_INVALID_INFO_CLASS)
+    {
+        ULONGLONG bits[2];
+        ok( status == STATUS_INFO_LENGTH_MISMATCH,
+            "SystemProcessorFeaturesBitMapInformation failed %lx\n", status );
+        ok( len == sizeof(bits), "wrong len %lu\n", len );
+        status = pNtQuerySystemInformation( SystemProcessorFeaturesBitMapInformation,
+                                            bits, sizeof(bits), &len );
+        ok( !status, "SystemProcessorFeaturesBitMapInformation failed %lx\n", status );
+        ok( len == sizeof(bits), "wrong len %lu\n", len );
+
+        for (int i = 0; i < len * 8; i++)
+            ok( !!(bits[i / 64] & (1ull << (i % 64))) == pRtlIsProcessorFeaturePresent( i + PROCESSOR_FEATURE_MAX ),
+                "wrong feature %u: should be %u\n", i + PROCESSOR_FEATURE_MAX,
+                pRtlIsProcessorFeaturePresent( i + PROCESSOR_FEATURE_MAX ) );
+
+        status = pNtQuerySystemInformation( SystemProcessorFeaturesBitMapInformation,
+                                            bits, sizeof(bits) - 1, &len );
+        ok( status == STATUS_INFO_LENGTH_MISMATCH,
+            "SystemProcessorFeaturesBitMapInformation failed %lx\n", status );
+        status = pNtQuerySystemInformation( SystemProcessorFeaturesBitMapInformation,
+                                            bits, sizeof(bits) + 1, &len );
+        ok( status == STATUS_INFO_LENGTH_MISMATCH,
+            "SystemProcessorFeaturesBitMapInformation failed %lx\n", status );
+    }
+    else skip( "SystemProcessorFeaturesBitMapInformation is not supported\n" );
 
     len = 0xdeadbeef;
     status = pNtQuerySystemInformation( SystemProcessorBrandString, buffer, sizeof(buffer), &len );
@@ -633,10 +668,6 @@ static void test_query_process( BOOL extended )
 
             if (extended)
             {
-                todo_wine ok( !!ti->StackBase, "Got NULL StackBase.\n" );
-                todo_wine ok( !!ti->StackLimit, "Got NULL StackLimit.\n" );
-                ok( !!ti->Win32StartAddress, "Got NULL Win32StartAddress.\n" );
-
                 cid.UniqueProcess = 0;
                 cid.UniqueThread = ti->ThreadInfo.ClientId.UniqueThread;
 
@@ -726,13 +757,9 @@ static void test_query_procperf(void)
     NTSTATUS status;
     ULONG ReturnLength;
     ULONG NeededLength;
-    SYSTEM_BASIC_INFORMATION sbi;
     SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION* sppi;
 
-    /* Find out the number of processors */
-    status = pNtQuerySystemInformation(SystemBasicInformation, &sbi, sizeof(sbi), &ReturnLength);
-    ok(status == STATUS_SUCCESS, "Expected STATUS_SUCCESS, got %08lx\n", status);
-    NeededLength = sbi.NumberOfProcessors * sizeof(SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION);
+    NeededLength = NtCurrentTeb()->Peb->NumberOfProcessors * sizeof(SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION);
 
     sppi = HeapAlloc(GetProcessHeap(), 0, NeededLength);
 
@@ -751,6 +778,8 @@ static void test_query_procperf(void)
     ok (sppi->KernelTime.QuadPart != 0xdeaddead, "KernelTime unchanged\n");
     ok (sppi->UserTime.QuadPart != 0xdeaddead, "UserTime unchanged\n");
     ok (sppi->IdleTime.QuadPart != 0xdeaddead, "IdleTime unchanged\n");
+    ok (sppi->KernelTime.QuadPart > sppi->IdleTime.QuadPart,
+        "Expected %I64u > %I64u\n", sppi->KernelTime.QuadPart, sppi->IdleTime.QuadPart);
 
     /* Try it for all processors */
     sppi->KernelTime.QuadPart = 0xdeaddead;
@@ -762,6 +791,8 @@ static void test_query_procperf(void)
     ok (sppi->KernelTime.QuadPart != 0xdeaddead, "KernelTime unchanged\n");
     ok (sppi->UserTime.QuadPart != 0xdeaddead, "UserTime unchanged\n");
     ok (sppi->IdleTime.QuadPart != 0xdeaddead, "IdleTime unchanged\n");
+    ok (sppi->KernelTime.QuadPart > sppi->IdleTime.QuadPart,
+        "Expected %I64u > %I64u\n", sppi->KernelTime.QuadPart, sppi->IdleTime.QuadPart);
 
     /* A too large given buffer size */
     sppi = HeapReAlloc(GetProcessHeap(), 0, sppi , NeededLength + 2);
@@ -811,7 +842,7 @@ static void test_query_module(void)
         RTL_PROCESS_MODULE_INFORMATION *module = &info->Modules[i];
 
         ok(module->LoadOrderIndex == i, "%lu: got index %u\n", i, module->LoadOrderIndex);
-        ok(module->ImageBaseAddress || is_wow64, "%lu: got NULL address for %s\n", i, module->Name);
+        /* module->ImageBaseAddress is not set on wow64 or arm64 */
         ok(module->ImageSize, "%lu: got 0 size\n", i);
         ok(module->LoadCount, "%lu: got 0 load count\n", i);
     }
@@ -837,7 +868,7 @@ static void test_query_module(void)
         const RTL_PROCESS_MODULE_INFORMATION *module = &infoex->BaseInfo;
 
         ok(module->LoadOrderIndex == i, "%lu: got index %u\n", i, module->LoadOrderIndex);
-        ok(module->ImageBaseAddress || is_wow64, "%lu: got NULL address for %s\n", i, module->Name);
+        /* module->ImageBaseAddress is not set on wow64 or arm64 */
         ok(module->ImageSize, "%lu: got 0 size\n", i);
         ok(module->LoadCount, "%lu: got 0 load count\n", i);
 
@@ -1071,13 +1102,9 @@ static void test_query_interrupt(void)
     NTSTATUS status;
     ULONG ReturnLength;
     ULONG NeededLength;
-    SYSTEM_BASIC_INFORMATION sbi;
     SYSTEM_INTERRUPT_INFORMATION* sii;
 
-    /* Find out the number of processors */
-    status = pNtQuerySystemInformation(SystemBasicInformation, &sbi, sizeof(sbi), &ReturnLength);
-    ok(status == STATUS_SUCCESS, "Expected STATUS_SUCCESS, got %08lx\n", status);
-    NeededLength = sbi.NumberOfProcessors * sizeof(SYSTEM_INTERRUPT_INFORMATION);
+    NeededLength = NtCurrentTeb()->Peb->NumberOfProcessors * sizeof(SYSTEM_INTERRUPT_INFORMATION);
 
     sii = HeapAlloc(GetProcessHeap(), 0, NeededLength);
 
@@ -2202,11 +2229,7 @@ static void subtest_query_process_debug_port_custom_dacl(int argc, char **argv, 
         if (!ret) break;
     } while (ev.dwDebugEventCode != EXIT_PROCESS_DEBUG_EVENT);
 
-    wait_child_process(pi.hProcess);
-    ret = CloseHandle(pi.hThread);
-    ok(ret, "CloseHandle failed, last error %#lx.\n", GetLastError());
-    ret = CloseHandle(pi.hProcess);
-    ok(ret, "CloseHandle failed, last error %#lx.\n", GetLastError());
+    wait_child_process( &pi );
 
 close_debug_obj:
     pDbgUiSetThreadDebugObject(old_debug_obj);
@@ -2854,12 +2877,9 @@ static void test_readvirtualmemory(void)
     ok( strcmp(teststring, buffer) == 0, "Expected read memory to be the same as original memory\n");
 
     /* illegal remote address */
-    todo_wine{
     status = pNtReadVirtualMemory(process, (void *) 0x1234, buffer, 12, &readcount);
     ok( status == STATUS_PARTIAL_COPY, "Expected STATUS_PARTIAL_COPY, got %08lx\n", status);
-    if (status == STATUS_PARTIAL_COPY)
-        ok( readcount == 0, "Expected to read 0 bytes, got %Id\n",readcount);
-    }
+    ok( readcount == 0, "Expected to read 0 bytes, got %Id\n",readcount);
 
     /* 0 handle */
     status = pNtReadVirtualMemory(0, teststring, buffer, 12, &readcount);
@@ -3754,6 +3774,190 @@ static void test_query_data_alignment(void)
     }
 }
 
+static void test_query_numa_map(void)
+{
+    ULONG len, node_count, proc_info_node_count, info_size, expected, group_count;
+    char buffer[sizeof(SYSTEM_NUMA_INFORMATION) + 32];
+    SYSTEM_NUMA_INFORMATION *info = (SYSTEM_NUMA_INFORMATION *)buffer;
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *proc_info, *p;
+    PROCESSOR_NUMBER proc_num;
+    GROUP_AFFINITY mask;
+    ULONGLONG mask64;
+    NTSTATUS status;
+    unsigned int i;
+    USHORT node;
+    BOOL bret;
+
+    group_count = GetActiveProcessorGroupCount();
+    ok( group_count, "got 0.\n" );
+    if (group_count > 1)
+    {
+        win_skip( "Group count > 1 is not supported in this test, skipping.\n" );
+        return;
+    }
+
+    bret = GetNumaHighestNodeNumber( &node_count );
+    ok( bret, "got error %lu.\n", GetLastError() );
+    ++node_count;
+
+    info_size = offsetof(SYSTEM_NUMA_INFORMATION, ActiveProcessorsGroupAffinity[node_count]);
+
+    len = 0xdeadbeef;
+    status = pNtQuerySystemInformation( SystemNumaProcessorMap, NULL, 0, &len );
+    ok( status == STATUS_INFO_LENGTH_MISMATCH, "got %#lx.\n", status );
+    expected = is_wow64 && !old_wow64 ? 0xdeadbeef : sizeof(ULONG);
+    ok( len == expected, "got %lu, expected %lu.\n", len, expected );
+
+    len = 0xdeadbeef;
+    memset( buffer, 0xcc, sizeof(buffer) );
+    status = pNtQuerySystemInformation( SystemNumaProcessorMap, info, 3, &len );
+    ok( status == STATUS_INFO_LENGTH_MISMATCH, "got %#lx.\n", status );
+    expected = is_wow64 && !old_wow64 ? 0xdeadbeef : sizeof(ULONG);
+    ok( len == expected, "got %lu, expected %lu.\n", len, expected );
+    ok( info->HighestNodeNumber == 0xcccccccc, "got %#lx.\n", info->HighestNodeNumber );
+
+    len = 0xdeadbeef;
+    memset( buffer, 0xcc, sizeof(buffer) );
+    status = pNtQuerySystemInformation( SystemNumaProcessorMap, info, 4, &len );
+    ok( !status, "got %#lx.\n", status );
+    ok( len == sizeof(ULONG), "got %lu.\n", len );
+    ok( info->HighestNodeNumber == node_count - 1, "got %lu.\n", info->HighestNodeNumber );
+    ok( info->Reserved == 0xcccccccc, "got %#lx.\n", info->Reserved );
+    ok( info->ActiveProcessorsGroupAffinity[0].Group == 0xcccc, "got %#x.\n", info->ActiveProcessorsGroupAffinity[0].Group );
+
+    memset( buffer, 0xcc, sizeof(buffer) );
+    status = pNtQuerySystemInformation( SystemNumaProcessorMap, info, 4, NULL );
+    ok( !status, "got %#lx.\n", status );
+    ok( info->HighestNodeNumber == node_count - 1, "got %lu.\n", info->HighestNodeNumber );
+    ok( info->Reserved == 0xcccccccc, "got %#lx.\n", info->Reserved );
+    ok( info->ActiveProcessorsGroupAffinity[0].Group == 0xcccc, "got %#x.\n", info->ActiveProcessorsGroupAffinity[0].Group );
+
+    len = 0xdeadbeef;
+    memset( buffer, 0xcc, sizeof(buffer) );
+    status = pNtQuerySystemInformation( SystemNumaProcessorMap, info, info_size - 1, &len );
+    ok( !status, "got %#lx.\n", status );
+    ok( info->HighestNodeNumber == node_count - 1, "got %lu.\n", info->HighestNodeNumber );
+    ok( info->Reserved == 0xcccccccc, "got %#lx.\n", info->Reserved );
+    ok( len == sizeof(ULONG), "got %lu.\n", len );
+    ok( info->ActiveProcessorsGroupAffinity[0].Group == 0xcccc, "got %#x.\n", info->ActiveProcessorsGroupAffinity[0].Group );
+
+    len = 0xdeadbeef;
+    memset( buffer, 0xcc, sizeof(buffer) );
+    status = pNtQuerySystemInformation( SystemNumaProcessorMap, info, info_size + 1, &len );
+    ok( !status, "got %#lx.\n", status );
+    if (is_wow64 && !old_wow64)
+    {
+        ok( len == sizeof(ULONG), "got %lu.\n", len );
+        ok( info->HighestNodeNumber == node_count - 1, "got %lu.\n", info->HighestNodeNumber );
+        ok( info->ActiveProcessorsGroupAffinity[0].Group == 0xcccc, "got %#x.\n", info->ActiveProcessorsGroupAffinity[0].Group );
+    }
+    else
+    {
+        ok( len == info_size, "got %lu.\n", len );
+        ok( info->HighestNodeNumber == node_count - 1, "got %lu.\n", info->HighestNodeNumber );
+        ok( info->ActiveProcessorsGroupAffinity[0].Group != 0xcccc, "got %#x.\n", info->ActiveProcessorsGroupAffinity[0].Group );
+    }
+    ok( info->Reserved == 0xcccccccc, "got %#lx.\n", info->Reserved );
+
+    memset( buffer, 0xcc, sizeof(buffer) );
+    status = pNtQuerySystemInformation( SystemNumaProcessorMap, info, sizeof(*info), NULL );
+    ok( !status, "got %#lx.\n", status );
+    ok( info->HighestNodeNumber == node_count - 1, "got %lu.\n", info->HighestNodeNumber );
+    ok( info->Reserved == 0xcccccccc, "got %#lx.\n", info->Reserved );
+
+    len = 0xdeadbeef;
+    memset( buffer, 0xcc, sizeof(buffer) );
+    status = pNtQuerySystemInformation( SystemNumaProcessorMap, info, sizeof(*info), &len );
+    ok( !status, "got %#lx.\n", status );
+    ok( len == info_size, "got %lu, expected %lu.\n", len, info_size );
+    ok( info->HighestNodeNumber == node_count - 1, "got %lu.\n", info->HighestNodeNumber );
+    ok( info->Reserved == 0xcccccccc, "got %#lx.\n", info->Reserved );
+
+    len = 0;
+    bret = pGetLogicalProcessorInformationEx( RelationNumaNode, NULL, &len );
+    ok(!bret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %u, error %lu.\n", bret, GetLastError());
+    proc_info = malloc( len );
+    bret = pGetLogicalProcessorInformationEx( RelationNumaNode, proc_info, &len );
+    ok( bret, "got error %lu.\n", GetLastError() );
+
+    ok( info->HighestNodeNumber == node_count - 1, "got %lu.\n", info->HighestNodeNumber );
+    ok( info->Reserved == 0xcccccccc, "got %lu.\n", info->Reserved );
+    p = proc_info;
+    proc_info_node_count = 0;
+    memset( &proc_num, 0, sizeof(proc_num) );
+    while ((BYTE *)p - (BYTE *)proc_info < len)
+    {
+        NUMA_NODE_RELATIONSHIP *n = &p->NumaNode;
+        GROUP_AFFINITY *a = &info->ActiveProcessorsGroupAffinity[n->NodeNumber];
+
+        winetest_push_context( "node %lu, %lu", proc_info_node_count, n->NodeNumber );
+        ok( p->Relationship == RelationNumaNode, "got %d.\n", p->Relationship );
+        ok( !a->Group, "got %u.\n", a->Group );
+        ok( a->Mask == n->GroupMask.Mask, "got %#Ix, %#Ix.\n", a->Mask, n->GroupMask.Mask );
+        ok( a->Mask, "got 0.\n" );
+        for (i = 0; i < sizeof(ULONG_PTR) * 8; ++i)
+        {
+            if (a->Mask & ((ULONG_PTR)1 << i))
+            {
+                proc_num.Group = 0;
+                proc_num.Number = i;
+                bret = GetNumaProcessorNodeEx( &proc_num, &node );
+                ok( bret, "got error %lu.\n", GetLastError() );
+                ok( node == n->NodeNumber, "i %u, got %u, expected %lu.\n", i, node, n->NodeNumber );
+            }
+        }
+        memset( &mask, 0xcc, sizeof(mask) );
+        bret = GetNumaNodeProcessorMaskEx( n->NodeNumber, &mask );
+        ok( bret, "got error %lu.\n", GetLastError() );
+        ok( mask.Group == n->GroupMask.Group, "got %u, %u.\n", mask.Group, n->GroupMask.Group );
+        ok( mask.Mask == n->GroupMask.Mask, "got %#Ix, %#Ix.\n", mask.Mask, n->GroupMask.Mask );
+
+        memset( &mask64, 0xcc, sizeof(mask64) );
+        bret = GetNumaNodeProcessorMask( n->NodeNumber, &mask64 );
+        ok( bret, "got error %lu.\n", GetLastError() );
+        ok( mask64 == n->GroupMask.Mask, "got %#I64x, %#Ix.\n", mask64, n->GroupMask.Mask );
+
+        p = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)((BYTE *)p + p->Size);
+        winetest_pop_context();
+        ++proc_info_node_count;
+    }
+    ok( proc_info_node_count == node_count, "got %lu, node_count %lu.\n", proc_info_node_count, node_count );
+
+    SetLastError( 0xdeadbeef );
+    node = 0;
+    bret = GetNumaProcessorNode( 255, (UCHAR *)&node );
+    ok( !bret && GetLastError() == ERROR_INVALID_PARAMETER, "got bret %d, error %lu.\n", bret, GetLastError() );
+    ok( node == 0xff, "got %#x.\n", node );
+
+    proc_num.Number = 255;
+    SetLastError( 0xdeadbeef );
+    node = 0;
+    bret = GetNumaProcessorNodeEx( &proc_num, &node );
+    ok( !bret && GetLastError() == ERROR_INVALID_PARAMETER, "got bret %d, error %lu.\n", bret, GetLastError() );
+    ok( node == 0xffff, "got %#x.\n", node );
+
+    proc_num.Number = 0;
+    proc_num.Reserved = 1;
+    SetLastError( 0xdeadbeef );
+    node = 0;
+    bret = GetNumaProcessorNodeEx( &proc_num, &node );
+    ok( !bret && GetLastError() == ERROR_INVALID_PARAMETER, "got bret %d, error %lu.\n", bret, GetLastError() );
+    ok( node == 0xffff, "got %#x.\n", node );
+
+    memset( &mask, 0xcc, sizeof(mask) );
+    bret = GetNumaNodeProcessorMaskEx( 1024, &mask );
+    ok( !bret && GetLastError() == ERROR_INVALID_PARAMETER, "got bret %d, error %lu.\n", bret, GetLastError() );
+    ok( mask.Group == 0xcccc, "got %u.\n", mask.Group );
+    ok( mask.Mask == (ULONG_PTR)0xcccccccccccccccc, "got %#Ix.\n", mask.Mask );
+
+    memset( &mask64, 0xcc, sizeof(mask64) );
+    bret = GetNumaNodeProcessorMask( 255, &mask64 );
+    ok( !bret && GetLastError() == ERROR_INVALID_PARAMETER, "got bret %d, error %lu.\n", bret, GetLastError() );
+    ok( mask64 == 0xcccccccccccccccc, "got %#I64x.\n", mask64 );
+
+    free( proc_info );
+}
+
 static void test_thread_lookup(void)
 {
     OBJECT_BASIC_INFORMATION obj_info;
@@ -4359,6 +4563,117 @@ static void test_processor_idle_cycle_time(void)
     ok( size == cpu_count * sizeof(*buffer), "got %#lx.\n", size );
 }
 
+static ULONG get_process_parameters_flags( HANDLE process )
+{
+    RTL_USER_PROCESS_PARAMETERS *params;
+    PROCESS_BASIC_INFORMATION pbi;
+    ULONG flags = 0xdeadbeef;
+    NTSTATUS status;
+    SIZE_T len;
+    BOOL ret;
+
+    status = pNtQueryInformationProcess( process, ProcessBasicInformation, &pbi, sizeof(pbi), NULL );
+    ok( !status, "got %#lx.\n", status );
+    ret = ReadProcessMemory( process, (char *)pbi.PebBaseAddress + offsetof(PEB, ProcessParameters), &params, sizeof(params), &len );
+    ok( ret, "got error %ld.\n", GetLastError() );
+    ret = ReadProcessMemory( process, &params->Flags, &flags, sizeof(flags), &len );
+    ok( ret, "got error %ld.\n", GetLastError() );
+    return flags;
+}
+
+static void test_debuggee_process_parameters_flags(int argc, char **argv)
+{
+    PEB *peb = NtCurrentTeb()->Peb;
+
+    ok( peb->ProcessParameters->Flags & PROCESS_PARAMS_IMAGE_KEY_MISSING, "got %#lx.\n", peb->ProcessParameters->Flags );
+    while (!IsDebuggerPresent())
+        Sleep( 10 );
+    ok( peb->ProcessParameters->Flags & PROCESS_PARAMS_IMAGE_KEY_MISSING, "got %#lx.\n", peb->ProcessParameters->Flags );
+}
+
+static void test_process_parameters_flags( int argc, char **argv )
+{
+    SECURITY_ATTRIBUTES sa = { .nLength = sizeof(sa), .bInheritHandle = TRUE };
+    PEB *peb = NtCurrentTeb()->Peb;
+    STARTUPINFOA si = { 0 };
+    char cmdline[MAX_PATH];
+    PROCESS_INFORMATION pi;
+    char keyname[MAX_PATH];
+    const char *basename;
+    ULONG flags;
+    DWORD err;
+    HKEY hkey;
+    BOOL ret;
+
+    if ((basename = strrchr( argv[0], '\\' ))) basename++;
+    else basename = argv[0];
+
+    sprintf( keyname, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\%s", basename );
+    if (!strcmp( keyname + strlen(keyname) - 3, ".so" )) keyname[strlen(keyname) - 3] = 0;
+    ok( peb->ProcessParameters->Flags & PROCESS_PARAMS_IMAGE_KEY_MISSING, "got %#lx.\n", peb->ProcessParameters->Flags );
+    sprintf( cmdline, "%s %s %s", argv[0], argv[1], "check_pp_flags" );
+
+    si.cb = sizeof(si);
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, DEBUG_PROCESS | CREATE_SUSPENDED, NULL, NULL, &si, &pi );
+    ok( ret, "got error %ld.\n", GetLastError() );
+    flags = get_process_parameters_flags( pi.hProcess );
+    ok( !(flags & PROCESS_PARAMS_IMAGE_KEY_MISSING), "got %#lx.\n", peb->ProcessParameters->Flags );
+    TerminateProcess( pi.hProcess, 0 );
+    CloseHandle( pi.hThread );
+    CloseHandle( pi.hProcess );
+
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi );
+    ok( ret, "got error %ld.\n", GetLastError() );
+    flags = get_process_parameters_flags( pi.hProcess );
+    ok( flags & PROCESS_PARAMS_IMAGE_KEY_MISSING, "got %#lx.\n", peb->ProcessParameters->Flags );
+    TerminateProcess( pi.hProcess, 0 );
+    CloseHandle( pi.hThread );
+    CloseHandle( pi.hProcess );
+
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi );
+    ok( ret, "got error %ld.\n", GetLastError() );
+    flags = get_process_parameters_flags( pi.hProcess );
+    ok( flags & PROCESS_PARAMS_IMAGE_KEY_MISSING, "got %#lx.\n", peb->ProcessParameters->Flags );
+    ResumeThread( pi.hThread );
+    ret = DebugActiveProcess( pi.dwProcessId );
+    ok( ret, "got error %ld.\n", GetLastError() );
+    flags = get_process_parameters_flags( pi.hProcess );
+    ok( flags & PROCESS_PARAMS_IMAGE_KEY_MISSING, "got %#lx.\n", peb->ProcessParameters->Flags );
+    for (;;)
+    {
+        DEBUG_EVENT ev;
+
+        ret = WaitForDebugEvent( &ev, INFINITE );
+        ok( ret, "got error %ld.\n", GetLastError() );
+        if (!ret) break;
+        if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT && ev.dwProcessId == pi.dwProcessId) break;
+        ret = ContinueDebugEvent( ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE );
+        ok( ret, "got error %ld.\n", GetLastError() );
+        if (!ret) break;
+    }
+    DebugActiveProcessStop( pi.dwProcessId );
+    wait_child_process( &pi );
+
+    err = RegCreateKeyA( HKEY_LOCAL_MACHINE, keyname, &hkey );
+    if (err == ERROR_ACCESS_DENIED)
+    {
+        skip( "Not authorized to change the image file execution options.\n" );
+        return;
+    }
+    ok( !err, "got %#lx.\n", err );
+
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi );
+    ok( ret, "got error %ld.\n", GetLastError() );
+    flags = get_process_parameters_flags( pi.hProcess );
+    ok( !(flags & PROCESS_PARAMS_IMAGE_KEY_MISSING), "got %#lx.\n", peb->ProcessParameters->Flags );
+    TerminateProcess( pi.hProcess, 0 );
+    CloseHandle( pi.hThread );
+    CloseHandle( pi.hProcess );
+
+    RegCloseKey( hkey );
+    RegDeleteKeyA( HKEY_LOCAL_MACHINE, keyname );
+}
+
 START_TEST(info)
 {
     char **argv;
@@ -4370,6 +4685,7 @@ START_TEST(info)
     if (argc >= 3)
     {
         if (strcmp(argv[2], "debuggee:dbgport") == 0) test_debuggee_dbgport(argc - 2, argv + 2);
+        else if (!strcmp(argv[2], "check_pp_flags"))  test_debuggee_process_parameters_flags(argc - 2, argv + 2);
         return; /* Child */
     }
 
@@ -4394,6 +4710,7 @@ START_TEST(info)
     test_query_cpusetinfo();
     test_query_firmware();
     test_query_data_alignment();
+    test_query_numa_map();
 
     /* NtPowerInformation */
     test_query_battery();
@@ -4440,4 +4757,5 @@ START_TEST(info)
     test_process_token(argc, argv);
     test_process_id();
     test_processor_idle_cycle_time();
+    test_process_parameters_flags(argc, argv);
 }

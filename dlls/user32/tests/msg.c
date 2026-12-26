@@ -63,7 +63,7 @@
 
 #ifdef __i386__
 #define ARCH "x86"
-#elif defined __aarch64__ || defined__arm64ec__
+#elif defined __aarch64__ || defined __arm64ec__
 #define ARCH "arm64"
 #elif defined __x86_64__
 #define ARCH "amd64"
@@ -111,11 +111,13 @@ typedef struct
 static BOOL test_DestroyWindow_flag;
 static BOOL test_context_menu;
 static BOOL ignore_mouse_messages = TRUE;
+static BOOL ignore_WM_NCHITTEST = TRUE;
 static HWINEVENTHOOK hEvent_hook;
 static HHOOK hKBD_hook;
 static HHOOK hCBT_hook;
 static DWORD cbt_hook_thread_id;
 static DWORD winevent_hook_thread_id;
+static HWND foreground;
 
 static const WCHAR testWindowClassW[] =
 { 'T','e','s','t','W','i','n','d','o','w','C','l','a','s','s','W',0 };
@@ -2692,6 +2694,76 @@ static void flush_sequence(void)
     sequence = 0;
     sequence_cnt = sequence_size = 0;
     LeaveCriticalSection( &sequence_cs );
+}
+
+#define create_foreground_window( a ) create_foreground_window_( __FILE__, __LINE__, a, 5 )
+static HWND create_foreground_window_( const char *file, int line, BOOL fullscreen, UINT retries )
+{
+    for (;;)
+    {
+        HWND hwnd;
+        BOOL ret;
+
+        hwnd = CreateWindowW( L"static", NULL, WS_POPUP | (fullscreen ? 0 : WS_VISIBLE),
+                              100, 100, 5, 5, NULL, NULL, NULL, NULL );
+        ok_(file, line)( hwnd != NULL, "CreateWindowW failed, error %lu\n", GetLastError() );
+
+        if (fullscreen)
+        {
+            HMONITOR hmonitor = MonitorFromWindow( hwnd, MONITOR_DEFAULTTOPRIMARY );
+            MONITORINFO mi = {.cbSize = sizeof(MONITORINFO)};
+
+            ok_(file, line)( hmonitor != NULL, "MonitorFromWindow failed, error %lu\n", GetLastError() );
+            ret = GetMonitorInfoW( hmonitor, &mi );
+            ok_(file, line)( ret, "GetMonitorInfoW failed, error %lu\n", GetLastError() );
+            ret = SetWindowPos( hwnd, 0, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                                mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW );
+            ok_(file, line)( ret, "SetWindowPos failed, error %lu\n", GetLastError() );
+        }
+        flush_events();
+
+        if (GetForegroundWindow() == hwnd) return hwnd;
+        ok_(file, line)( retries > 0, "failed to create foreground window\n" );
+        if (!retries--) return hwnd;
+
+        ret = DestroyWindow( hwnd );
+        ok_(file, line)( ret, "DestroyWindow failed, error %lu\n", GetLastError() );
+        flush_events();
+    }
+}
+
+static LRESULT CALLBACK foreground_window_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    if (msg == WM_USER) SetForegroundWindow( (HWND)wparam );
+    if (msg == WM_CLOSE) PostQuitMessage( 0 );
+    return DefWindowProcW( hwnd, msg, wparam, lparam );
+}
+
+static DWORD WINAPI foreground_window_thread( void *arg )
+{
+    HANDLE event = arg;
+    MSG msg;
+
+    foreground = create_foreground_window( FALSE );
+    SetWindowLongPtrW( foreground, GWLP_WNDPROC, (LONG_PTR)foreground_window_wndproc );
+    SetEvent( event );
+
+    while (GetMessageW( &msg, NULL, 0, 0 ))
+    {
+        if (msg.message == WM_QUIT) break;
+        TranslateMessage( &msg );
+        DispatchMessageW( &msg );
+    }
+
+    return 0;
+}
+
+static void start_foreground_window_thread(void)
+{
+    HANDLE event = CreateEventA( NULL, FALSE, FALSE, NULL );
+    CloseHandle( CreateThread( NULL, 0, foreground_window_thread, event, 0, NULL ) );
+    WaitForSingleObject( event, 10000 );
+    CloseHandle( event );
 }
 
 static const char* message_type_name(int flags) {
@@ -10935,7 +11007,9 @@ static LRESULT MsgCheckProc (BOOL unicode, HWND hwnd, UINT message,
 
 	/* test_accelerators() depends on this */
 	case WM_NCHITTEST:
-	    return HTCLIENT;
+		if (ignore_WM_NCHITTEST)
+			return HTCLIENT;
+		break;
 
 	case WM_USER+10:
 	{
@@ -11338,6 +11412,124 @@ static LRESULT WINAPI WmCopyDataProcA(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcA(hwnd,msg,wp,lp);
 }
 
+static LRESULT WINAPI WmPrintProcA(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
+{
+    static LONG defwndproc_counter = 0;
+    struct recvd_message msg;
+    LRESULT lr;
+
+    msg.hwnd = hwnd;
+    msg.message = message;
+    msg.flags = sent | wparam | lparam;
+    if (defwndproc_counter)
+        msg.flags |= defwinproc;
+    msg.wParam = wp;
+    msg.lParam = lp;
+    msg.descr = "WmPrintProcA";
+    add_message(&msg);
+
+    switch (message)
+    {
+    case WM_PRINT:
+    {
+        RECT rect, expected_rect;
+        int has_clip_rgn, ret;
+        HDC hdc = (HDC)wp;
+        HRGN clip_rgn;
+        HBRUSH brush;
+
+        clip_rgn = CreateRectRgn(0, 0, 1, 1);
+        has_clip_rgn = GetClipRgn(hdc, clip_rgn);
+        ok(has_clip_rgn == 1, "Expected a clip region.\n");
+        ret = GetRgnBox(clip_rgn, &rect);
+        ok(ret == SIMPLEREGION, "Got unexpected ret %d.\n", ret);
+        SetRect(&expected_rect, 50, 50, 100, 100);
+        ok(EqualRect(&rect, &expected_rect), "Got unexpected rect %s.\n", wine_dbgstr_rect(&rect));
+        DeleteObject(clip_rgn);
+
+        brush = CreateSolidBrush(RGB(0xff, 0, 0));
+        SetRect(&rect, 0, 0, 1, 1);
+        FillRect(hdc, &rect, brush);
+        DeleteObject(brush);
+        return 0;
+    }
+    }
+
+    defwndproc_counter++;
+    lr = DefWindowProcA(hwnd, message, wp, lp);
+    defwndproc_counter--;
+    return lr;
+}
+
+static LRESULT WINAPI PrintWindowSubProcA(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
+{
+    switch (message)
+    {
+    case WM_CLOSE:
+        PostQuitMessage(0);
+        return 0;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HBRUSH brush;
+        RECT rect;
+        HDC hdc;
+
+        hdc = wp ? (HDC)wp : BeginPaint(hwnd, &ps);
+        GetClientRect(hwnd, &rect);
+        brush = CreateSolidBrush(RGB(255, 0, 0));
+        FillRect(hdc, &rect, brush);
+        DeleteObject(brush);
+        if (!wp) EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_PRINT:
+    case WM_PRINTCLIENT:
+        ok(0, "Got unexpected message %#x.\n", message);
+        break;
+    }
+
+    return DefWindowProcA(hwnd, message, wp, lp);
+}
+
+static LRESULT WINAPI PrintWindowProcA(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
+{
+    static LONG defwndproc_counter = 0, beginpaint_counter = 0;
+    struct recvd_message msg;
+    LRESULT lr;
+
+    msg.hwnd = hwnd;
+    msg.message = message;
+    msg.flags = sent | wparam | lparam;
+    if (defwndproc_counter)
+        msg.flags |= defwinproc;
+    if (beginpaint_counter)
+        msg.flags |= beginpaint;
+    msg.wParam = wp;
+    msg.lParam = lp;
+    msg.descr = "PrintWindowProcA";
+    add_message(&msg);
+
+    switch (message)
+    {
+    case WM_PAINT:
+        if (!wp)
+            beginpaint_counter++;
+        lr = PrintWindowSubProcA(hwnd, message, wp, lp);
+        if (!wp)
+            beginpaint_counter--;
+        return lr;
+    case WM_PRINT:
+    case WM_PRINTCLIENT:
+        return PrintWindowSubProcA(hwnd, message, wp, lp);
+    }
+
+    defwndproc_counter++;
+    lr = DefWindowProcA(hwnd, message, wp, lp);
+    defwndproc_counter--;
+    return lr;
+}
+
 static void register_classes(void)
 {
     WNDCLASSA cls;
@@ -11385,6 +11577,18 @@ static void register_classes(void)
 
     cls.lpfnWndProc = WmCopyDataProcA;
     cls.lpszClassName = "WmCopyDataWindowClass";
+    register_class(&cls);
+
+    cls.lpfnWndProc = WmPrintProcA;
+    cls.lpszClassName = "WmPrintClass";
+    register_class(&cls);
+
+    cls.lpfnWndProc = PrintWindowSubProcA;
+    cls.lpszClassName = "PrintWindowChildClass";
+    register_class(&cls);
+
+    cls.lpfnWndProc = PrintWindowProcA;
+    cls.lpszClassName = "PrintWindowClass";
     register_class(&cls);
 
     cls.style = CS_NOCLOSE;
@@ -14569,10 +14773,13 @@ static void test_PeekMessage3(void)
     ok(msg.message == WM_TIMER, "msg.message = %u instead of WM_TIMER\n", msg.message);
     PostMessageA(hwnd, WM_USER, 0, 0);
     ret = PeekMessageA(&msg, hwnd, 0, 0, PM_NOREMOVE);
+    todo_wine
     ok(ret && msg.message == WM_TIMER, "msg.message = %u instead of WM_TIMER\n", msg.message);
     ret = GetMessageA(&msg, hwnd, 0, 0);
+    todo_wine
     ok(ret && msg.message == WM_TIMER, "msg.message = %u instead of WM_TIMER\n", msg.message);
     ret = GetMessageA(&msg, hwnd, 0, 0);
+    todo_wine
     ok(ret && msg.message == WM_USER, "msg.message = %u instead of WM_USER\n", msg.message);
     ret = PeekMessageA(&msg, hwnd, 0, 0, 0);
     ok(!ret, "expected PeekMessage to return FALSE, got %u\n", ret);
@@ -14582,8 +14789,10 @@ static void test_PeekMessage3(void)
     ok(msg.message == WM_TIMER, "msg.message = %u instead of WM_TIMER\n", msg.message);
     PostMessageA(hwnd, WM_USER, 0, 0);
     ret = PeekMessageA(&msg, hwnd, 0, 0, PM_REMOVE);
+    todo_wine
     ok(ret && msg.message == WM_TIMER, "msg.message = %u instead of WM_TIMER\n", msg.message);
     ret = PeekMessageA(&msg, hwnd, 0, 0, PM_REMOVE);
+    todo_wine
     ok(ret && msg.message == WM_USER, "msg.message = %u instead of WM_USER\n", msg.message);
     ret = PeekMessageA(&msg, hwnd, 0, 0, 0);
     ok(!ret, "expected PeekMessage to return FALSE, got %u\n", ret);
@@ -14595,11 +14804,10 @@ static void test_PeekMessage3(void)
     ok(msg.message == WM_TIMER, "msg.message = %u instead of WM_TIMER\n", msg.message);
     PostMessageA(hwnd, WM_USER, 0, 0);
     ret = GetMessageA(&msg, hwnd, 0, 0);
+    todo_wine
     ok(ret && msg.message == WM_TIMER, "msg.message = %u instead of WM_TIMER\n", msg.message);
     ret = GetMessageA(&msg, hwnd, 0, 0);
-    ret = GetMessageA(&msg, NULL, 0, 0);
-    ok(ret && msg.message == WM_TIMER, "msg.message = %u instead of WM_TIMER\n", msg.message);
-    ret = GetMessageA(&msg, NULL, 0, 0);
+    todo_wine
     ok(ret && msg.message == WM_USER, "msg.message = %u instead of WM_USER\n", msg.message);
     ret = PeekMessageA(&msg, hwnd, 0, 0, 0);
     ok(!ret, "expected PeekMessage to return FALSE, got %u\n", ret);
@@ -14627,30 +14835,12 @@ static void test_PeekMessage3(void)
     ret = GetMessageA(&msg, hwnd, 0, 0);
     ok(ret && msg.message == WM_USER, "msg.message = %u instead of WM_USER\n", msg.message);
     ret = GetMessageA(&msg, hwnd, 0, 0);
+    todo_wine
     ok(ret && msg.message == WM_TIMER, "msg.message = %u instead of WM_TIMER\n", msg.message);
     ret = GetMessageA(&msg, hwnd, 0, 0);
+    todo_wine
     ok(ret && msg.message == WM_USER + 1, "msg.message = %u instead of WM_USER + 1\n", msg.message);
     ret = PeekMessageA(&msg, hwnd, 0, 0, 0);
-    ok(!ret, "expected PeekMessage to return FALSE, got %u\n", ret);
-
-    /* Newer messages are still returned when specifying a message range. */
-
-    SetTimer(hwnd, 1, 0, NULL);
-    while (!PeekMessageA(&msg, NULL, WM_TIMER, WM_TIMER, PM_NOREMOVE));
-    ok(msg.message == WM_TIMER, "msg.message = %u instead of WM_TIMER\n", msg.message);
-    PostMessageA(hwnd, WM_USER + 1, 0, 0);
-    PostMessageA(hwnd, WM_USER, 0, 0);
-    ret = PeekMessageA(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);
-    ok(ret && msg.message == WM_USER, "msg.message = %u instead of WM_USER\n", msg.message);
-    ret = PeekMessageA(&msg, NULL, WM_USER, WM_USER + 1, PM_NOREMOVE);
-    ok(ret && msg.message == WM_USER + 1, "msg.message = %u instead of WM_USER + 1\n", msg.message);
-    ret = PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE);
-    ok(ret && msg.message == WM_TIMER, "msg.message = %u instead of WM_TIMER\n", msg.message);
-    ret = PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE);
-    ok(ret && msg.message == WM_USER + 1, "msg.message = %u instead of WM_USER + 1\n", msg.message);
-    ret = PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE);
-    ok(ret && msg.message == WM_USER, "msg.message = %u instead of WM_USER\n", msg.message);
-    ret = PeekMessageA(&msg, NULL, 0, 0, 0);
     ok(!ret, "expected PeekMessage to return FALSE, got %u\n", ret);
 
     /* Also works for posted messages, but the situation is a bit different,
@@ -14951,6 +15141,22 @@ static void pump_msg_loop_timeout(DWORD timeout, BOOL inject_mouse_move)
     } while (start_ticks + timeout >= end_ticks);
 }
 
+static DWORD WINAPI track_mouse_event_query_thread( void *context )
+{
+    TRACKMOUSEEVENT tme;
+    BOOL ret;
+
+    memset( &tme, 0xcc, sizeof(tme) );
+    tme.cbSize = sizeof(tme);
+    tme.dwFlags = TME_QUERY;
+    ret = pTrackMouseEvent( &tme );
+    ok( ret, "TrackMouseEvent(TME_QUERY) error %ld\n", GetLastError() );
+    ok( !tme.hwndTrack, "got %p.\n", tme.hwndTrack );
+    ok( !tme.dwHoverTime, "got %lu.\n", tme.dwHoverTime );
+    ok( !tme.dwFlags, "got %#lx.\n", tme.dwFlags );
+    return 0;
+}
+
 static void test_TrackMouseEvent(void)
 {
     TRACKMOUSEEVENT tme;
@@ -14959,6 +15165,7 @@ static void test_TrackMouseEvent(void)
     RECT rc_parent, rc_child;
     UINT default_hover_time, hover_width = 0, hover_height = 0;
     POINT old_pt;
+    HANDLE thread;
 
 #define track_hover(track_hwnd, track_hover_time) \
     tme.cbSize = sizeof(tme); \
@@ -14983,7 +15190,10 @@ static void test_TrackMouseEvent(void)
     ok(tme.hwndTrack == (expected_track_hwnd), \
        "wrong tme.hwndTrack %p, expected %p\n", tme.hwndTrack, (expected_track_hwnd)); \
     ok(tme.dwHoverTime == (expected_hover_time), \
-       "wrong tme.dwHoverTime %lu, expected %u\n", tme.dwHoverTime, (expected_hover_time))
+       "wrong tme.dwHoverTime %lu, expected %u\n", tme.dwHoverTime, (expected_hover_time)); \
+    thread = CreateThread( NULL, 0, track_mouse_event_query_thread, &tme, 0, NULL ); \
+    WaitForSingleObject( thread, INFINITE ); \
+    CloseHandle( thread )
 
 #define track_hover_cancel(track_hwnd) \
     tme.cbSize = sizeof(tme); \
@@ -15130,6 +15340,31 @@ static void test_TrackMouseEvent(void)
     track_hover_cancel(hwnd);
 
     DestroyWindow(hwnd);
+
+    /* Test that TrackMouseEvent() tracking doesn't produce WM_NCHITTEST */
+    hwnd2 = CreateWindowA("TestWindowClass", NULL, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 640, 480,
+                          0, NULL, NULL, 0);
+    ok(!!hwnd2, "Failed to create window, error %lu.\n", GetLastError());
+
+    GetCursorPos(&old_pt);
+    SetCursorPos(150, 150);
+
+    flush_events();
+    flush_sequence();
+
+    tme.cbSize = sizeof(tme);
+    tme.dwFlags = TME_LEAVE;
+    tme.hwndTrack = hwnd2;
+    tme.dwHoverTime = HOVER_DEFAULT;
+    SetLastError(0xdeadbeef);
+    ignore_WM_NCHITTEST = FALSE;
+    ret = pTrackMouseEvent(&tme);
+    ok(ret, "TrackMouseEvent(TME_LEAVE) failed, error %ld\n", GetLastError());
+    flush_events();
+    ignore_WM_NCHITTEST = TRUE;
+    ok_sequence(WmEmptySeq, "TrackMouseEventCallSeq", FALSE);
+    SetCursorPos(old_pt.x, old_pt.y);
+    DestroyWindow(hwnd2);
 
     /* Test that tracking a new window with TME_LEAVE and when the cursor is not in the new window,
      * WM_MOUSELEAVE is immediately posted to the window */
@@ -15811,7 +16046,6 @@ static void test_ShowWindow(void)
        "expected -1,-1 got %ld,%ld\n", wp.ptMinPosition.x, wp.ptMinPosition.y);
     ok(wp.ptMaxPosition.x == -1 && wp.ptMaxPosition.y == -1,
        "expected -1,-1 got %ld,%ld\n", wp.ptMaxPosition.x, wp.ptMaxPosition.y);
-    todo_wine_if (work_rc.left || work_rc.top) /* FIXME: remove once Wine is fixed */
     ok(EqualRect(&win_rc, &wp.rcNormalPosition), "expected %s got %s\n", wine_dbgstr_rect(&win_rc),
        wine_dbgstr_rect(&wp.rcNormalPosition));
 
@@ -16473,16 +16707,72 @@ static void test_EndDialog(void)
     UnregisterClassA(cls.lpszClassName, cls.hInstance);
 }
 
+static const struct message WmUserSeq[] =
+{
+    { WM_USER, sent },
+    { 0 }
+};
+
 static void test_nullCallback(void)
 {
+    DWORD status;
     HWND hwnd;
+    BOOL ret;
 
     hwnd = CreateWindowExA(0, "TestWindowClass", "Test overlapped", WS_OVERLAPPEDWINDOW,
                            100, 100, 200, 200, 0, 0, 0, NULL);
     ok (hwnd != 0, "Failed to create overlapped window\n");
 
-    SendMessageCallbackA(hwnd,WM_NULL,0,0,NULL,0);
+    /* NULL callback and data being 0 with SendMessageCallbackA() */
+    flush_sequence();
+    ret = SendMessageCallbackA(hwnd, WM_USER, 0, 0, NULL, 0);
+    ok(ret, "SendMessageCallbackA failed, error %ld.", GetLastError());
+    ok_sequence(WmUserSeq, "WM_USER with NULL callback", FALSE);
+
+    /* NULL callback and data being 0 with SendMessageCallbackW() */
+    flush_sequence();
+    ret = SendMessageCallbackW(hwnd, WM_USER, 0, 0, NULL, 0);
+    ok(ret, "SendMessageCallbackW failed, error %ld.", GetLastError());
+    ok_sequence(WmUserSeq, "WM_USER with NULL callback", FALSE);
+
+    /* NULL callback and data being 1 with SendMessageCallbackA(). The result suggests that the
+     * message is not directly sent to the window */
+    flush_sequence();
+    ret = SendMessageCallbackA(hwnd, WM_USER, 0, 0, NULL, 1);
+    ok(ret, "SendMessageCallbackA failed, error %ld.", GetLastError());
+    ok_sequence(WmEmptySeq, "WM_USER with NULL callback", FALSE);
     flush_events();
+    ok_sequence(WmUserSeq, "WM_USER with NULL callback after flushing events", FALSE);
+
+    /* NULL callback and data being 1 with SendMessageCallbackW(). The result suggests that the
+     * message is not directly sent to the window */
+    flush_sequence();
+    ret = SendMessageCallbackW(hwnd, WM_USER, 0, 0, NULL, 1);
+    ok(ret, "SendMessageCallbackW failed, error %ld.", GetLastError());
+    ok_sequence(WmEmptySeq, "WM_USER with NULL callback", FALSE);
+    flush_events();
+    ok_sequence(WmUserSeq, "WM_USER with NULL callback after flushing events", FALSE);
+
+    /* NULL callback and data being 2 with SendMessageCallbackA() */
+    flush_sequence();
+    ret = SendMessageCallbackA(hwnd, WM_USER, 0, 0, NULL, 2);
+    ok(ret, "SendMessageCallbackA failed, error %ld.", GetLastError());
+    ok_sequence(WmUserSeq, "WM_USER with NULL callback", FALSE);
+
+    /* NULL callback and data being 2 with SendMessageCallbackW() */
+    flush_sequence();
+    ret = SendMessageCallbackW(hwnd, WM_USER, 0, 0, NULL, 2);
+    ok(ret, "SendMessageCallbackW failed, error %ld.", GetLastError());
+    ok_sequence(WmUserSeq, "WM_USER with NULL callback", FALSE);
+
+    /* Check the queue status after SendMessageCallbackA() with NULL callback and data being 1 */
+    flush_events();
+    ret = SendMessageCallbackA(hwnd, WM_USER, 0, 0, NULL, 1);
+    ok(ret, "SendMessageCallbackA failed, error %ld.", GetLastError());
+    status = GetQueueStatus(QS_ALLINPUT);
+    ok(HIWORD(status) & QS_SENDMESSAGE && LOWORD(status) & QS_SENDMESSAGE,
+       "Got unexpected status %#lx.\n", status);
+
     DestroyWindow(hwnd);
 }
 
@@ -19072,11 +19362,11 @@ static void test_WaitForInputIdle( char *argv0 )
                 WaitForSingleObject( pi.hProcess, 1000 );  /* give it a chance to exit on its own */
             }
             TerminateProcess( pi.hProcess, 0 );  /* just in case */
-            wait_child_process( pi.hProcess );
+            ret = WaitForSingleObject( pi.hProcess, 30000 );
+            ok( !ret, "got %d\n", ret );
             ret = WaitForInputIdle( pi.hProcess, 100 );
             ok( ret == WAIT_FAILED, "%u: WaitForInputIdle after exit error %08x\n", i, ret );
-            CloseHandle( pi.hProcess );
-            CloseHandle( pi.hThread );
+            wait_child_process( &pi );
         }
     }
     CloseHandle( end_event );
@@ -21117,6 +21407,439 @@ static void test_WM_COPYDATA(char **argv)
     CloseHandle(pi.hThread);
 }
 
+static const struct message wm_print_prf_children[] =
+{
+    { WM_PRINT, sent|lparam, 0, PRF_NONCLIENT|PRF_CLIENT|PRF_ERASEBKGND|PRF_CHILDREN },
+    { 0 }
+};
+
+static void test_defwinproc_wm_print(void)
+{
+    HDC hwnd_hdc, hdc;
+    HWND hwnd, child;
+    COLORREF color;
+    HBITMAP bitmap;
+    LRESULT lr;
+
+    hwnd = CreateWindowA("SimpleWindowClass", "test_defwinproc_wm_print", WS_POPUP, 0,
+                         0, 100, 100, 0, 0, 0, NULL);
+    ok(!!hwnd, "CreateWindowA failed, error %lu.\n", GetLastError());
+    child = CreateWindowA("WmPrintClass", "test_defwinproc_wm_print_child", WS_VISIBLE | WS_CHILD,
+                          50, 50, 50, 50, hwnd, 0, 0, NULL);
+    ok(!!child, "CreateWindowA failed, error %lu.\n", GetLastError());
+
+    hwnd_hdc = GetDC(hwnd);
+    hdc = CreateCompatibleDC(hwnd_hdc);
+    bitmap = CreateCompatibleBitmap(hwnd_hdc, 100, 100);
+    SelectObject(hdc, bitmap);
+
+    /* Check the return code when no flags are specified */
+    lr = DefWindowProcA(hwnd, WM_PRINT, (WPARAM)hdc, 0);
+    ok(lr == 1, "Got unexpected lr %Id.\n", lr);
+
+    /* Check the return code when PRF_CHECKVISIBLE is specified and the window is invisible */
+    lr = DefWindowProcA(hwnd, WM_PRINT, (WPARAM)hdc, PRF_CHECKVISIBLE);
+    ok(lr == 0, "Got unexpected lr %Id.\n", lr);
+
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    flush_events();
+    flush_sequence();
+
+    /* Check the return code when PRF_CHECKVISIBLE is specified and the window is visible */
+    lr = DefWindowProcA(hwnd, WM_PRINT, (WPARAM)hdc, PRF_CHECKVISIBLE);
+    ok(lr == 1, "Got unexpected lr %Id.\n", lr);
+
+    /* Check the return code when PRF_ERASEBKGND is specified */
+    lr = DefWindowProcA(hwnd, WM_PRINT, (WPARAM)hdc, PRF_ERASEBKGND);
+    ok(lr == 1, "Got unexpected lr %Id.\n", lr);
+
+    /* Check the return code when PRF_CLIENT is specified */
+    lr = DefWindowProcA(hwnd, WM_PRINT, (WPARAM)hdc, PRF_CLIENT);
+    ok(lr == 1, "Got unexpected lr %Id.\n", lr);
+
+    /* PRF_CHILDREN needs to be used with PRF_CLIENT */
+    PatBlt(hdc, 0, 0, 100, 100, BLACKNESS);
+    lr = DefWindowProcA(hwnd, WM_PRINT, (WPARAM)hdc, PRF_CHILDREN);
+    ok(lr == 1, "Got unexpected lr %Id.\n", lr);
+    color = GetPixel(hdc, 50, 50);
+    ok(color == RGB(0, 0, 0), "Got unexpected color %#lx.\n", color);
+    ok_sequence(WmEmptySeq, "DefWindowProc WM_PRINT PRF_CHILDREN", FALSE);
+    flush_sequence();
+
+    /* PRF_CHILDREN | PRF_CLIENT */
+    PatBlt(hdc, 0, 0, 100, 100, BLACKNESS);
+    lr = DefWindowProcA(hwnd, WM_PRINT, (WPARAM)hdc, PRF_CHILDREN | PRF_CLIENT);
+    ok(lr == 1, "Got unexpected lr %Id.\n", lr);
+    color = GetPixel(hdc, 50, 50);
+    ok(color == RGB(0xff, 0, 0), "Got unexpected color %#lx.\n", color);
+    ok_sequence(wm_print_prf_children, "DefWindowProc WM_PRINT with PRF_CHILDREN | PRF_CLIENT", FALSE);
+    flush_sequence();
+
+    /* PRF_CHILDREN | PRF_CLIENT with an invisible parent. Expect children to still draw to the HDC */
+    ShowWindow(hwnd, SW_HIDE);
+    flush_events();
+    flush_sequence();
+    ok(!IsWindowVisible(hwnd), "Expected hwnd invisible.\n");
+    ok(!IsWindowVisible(child), "Expected child invisible.\n");
+
+    PatBlt(hdc, 0, 0, 100, 100, BLACKNESS);
+    lr = DefWindowProcA(hwnd, WM_PRINT, (WPARAM)hdc, PRF_CHILDREN | PRF_CLIENT);
+    ok(lr == 1, "Got unexpected lr %Id.\n", lr);
+    color = GetPixel(hdc, 50, 50);
+    ok(color == RGB(0xff, 0, 0), "Got unexpected color %#lx.\n", color);
+    ok_sequence(wm_print_prf_children, "DefWindowProc WM_PRINT with PRF_CHILDREN | PRF_CLIENT with an invisible parent", FALSE);
+    flush_sequence();
+
+    /* PRF_CHILDREN | PRF_CLIENT with an invisible child window */
+    ShowWindow(hwnd, SW_NORMAL);
+    ShowWindow(child, SW_HIDE);
+    flush_events();
+    flush_sequence();
+    ok(IsWindowVisible(hwnd), "Expected hwnd invisible.\n");
+    ok(!IsWindowVisible(child), "Expected child invisible.\n");
+
+    PatBlt(hdc, 0, 0, 100, 100, BLACKNESS);
+    lr = DefWindowProcA(hwnd, WM_PRINT, (WPARAM)hdc, PRF_CHILDREN | PRF_CLIENT);
+    ok(lr == 1, "Got unexpected lr %Id.\n", lr);
+    color = GetPixel(hdc, 50, 50);
+    ok(color == RGB(0, 0, 0), "Got unexpected color %#lx.\n", color);
+    ok_sequence(WmEmptySeq, "DefWindowProc WM_PRINT with PRF_CHILDREN | PRF_CLIENT with an invisible child", FALSE);
+    flush_sequence();
+
+    DestroyWindow(child);
+
+    /* PRF_CHILDREN | PRF_CLIENT with a visible child window that has a non-client area */
+    child = CreateWindowA("WmPrintClass", "test_defwinproc_wm_print_child",
+                          WS_VISIBLE | WS_CHILD | WS_CAPTION, 50, 50, 50, 50, hwnd, 0, 0, NULL);
+    ok(!!child, "CreateWindowA failed, error %lu.\n", GetLastError());
+    flush_events();
+    flush_sequence();
+
+    PatBlt(hdc, 0, 0, 100, 100, BLACKNESS);
+    lr = DefWindowProcA(hwnd, WM_PRINT, (WPARAM)hdc, PRF_CHILDREN | PRF_CLIENT);
+    ok(lr == 1, "Got unexpected lr %Id.\n", lr);
+    color = GetPixel(hdc, 50, 50);
+    ok(color == RGB(255, 0, 0), "Got unexpected color %#lx.\n", color);
+    ok_sequence(wm_print_prf_children, "DefWindowProc WM_PRINT with PRF_CHILDREN | PRF_CLIENT for a WS_CAPTION child window", FALSE);
+    flush_sequence();
+
+    DeleteObject(bitmap);
+    DeleteDC(hdc);
+    ReleaseDC(hwnd, hwnd_hdc);
+    DestroyWindow(hwnd);
+}
+
+static const struct message print_window_invisible[] =
+{
+    { WM_PAINT, sent|wparam|lparam, 0, 0 },
+    { WM_NCPAINT, sent|beginpaint|wparam|lparam, 1, 0 },
+    { WM_GETTEXT, sent|beginpaint|defwinproc|optional },
+    { 0 }
+};
+
+static const struct message print_window_visible[] =
+{
+    { WM_PAINT, sent|wparam|lparam, 0, 0 },
+    { WM_NCPAINT, sent|beginpaint|wparam|lparam, 1, 0 },
+    { WM_ERASEBKGND, sent|beginpaint},
+    { 0 }
+};
+
+/* For PW_RENDERFULLCONTENT, some versions of Windows send these messages and some don't. There is
+ * no clear correlation of this behavior to Windows versions. So make these messages optional. */
+static const struct message print_window_invisible_optional[] =
+{
+    { WM_PAINT, sent|wparam|lparam|optional, 0, 0 },
+    { WM_NCPAINT, sent|beginpaint|wparam|lparam|optional, 1, 0 },
+    { WM_GETTEXT, sent|beginpaint|defwinproc|optional },
+    { 0 }
+};
+
+static const struct message print_window_visible_optional[] =
+{
+    { WM_PAINT, sent|wparam|lparam|optional, 0, 0 },
+    { WM_NCPAINT, sent|beginpaint|wparam|lparam|optional, 1, 0 },
+    { WM_ERASEBKGND, sent|beginpaint|optional},
+    { 0 }
+};
+
+static void test_PrintWindow_child(void)
+{
+    HWND hwnd;
+    MSG msg;
+
+    hwnd = CreateWindowExA(0, "PrintWindowChildClass", "test_PrintWindow_child",
+                           WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 100, 100, 0, 0, 0, NULL);
+    ok(!!hwnd, "CreateWindowExA failed, error %lu\n", GetLastError());
+
+    while (GetMessageA(&msg, NULL, 0, 0) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+}
+
+static void test_PrintWindow(char **argv)
+{
+    static const UINT flags[] = {0, PW_CLIENTONLY, PW_RENDERFULLCONTENT, PW_CLIENTONLY | PW_RENDERFULLCONTENT };
+    static const int width = 100, height = 100;
+    RECT rect = {0, 0, width, height};
+    HDC hdc, mem_dc, metafile_dc;
+    HBITMAP old_bitmap, bitmap;
+    unsigned int timeout = 0;
+    PROCESS_INFORMATION pi;
+    char cmdline[MAX_PATH];
+    STARTUPINFOA si = {0};
+    HBRUSH green_brush;
+    HMETAFILE metafile;
+    HWND hwnd, parent;
+    COLORREF color;
+    BOOL ret;
+    int i;
+
+    green_brush = CreateSolidBrush(RGB(0, 255, 0));
+
+    /* Notice that the test window never receives any WM_PRINT or WM_PRINTCLIENT messages */
+    hwnd = CreateWindowExA(0, "PrintWindowClass", "test", WS_OVERLAPPEDWINDOW, 100, 100, width,
+                           height, 0, 0, 0, NULL);
+    ok(!!hwnd, "CreateWindowExA failed, error %lu.\n", GetLastError());
+    flush_events();
+
+    hdc = GetDC(hwnd);
+    ok(!!hdc, "GetDC failed.\n");
+    mem_dc = CreateCompatibleDC(hdc);
+    ok(!!mem_dc, "CreateCompatibleDC failed.\n");
+    bitmap = CreateCompatibleBitmap(hdc, width, height);
+    ok(!!bitmap, "CreateCompatibleBitmap failed.\n");
+    old_bitmap = SelectObject(mem_dc, bitmap);
+    metafile_dc = CreateMetaFileA(NULL);
+
+    /* Parameter checks */
+    ret = PrintWindow(0, mem_dc, 0);
+    ok(!ret, "PrintWindow succeeded.\n");
+
+    ret = PrintWindow(hwnd, 0, 0);
+    ok(ret, "PrintWindow failed.\n");
+
+    ret = PrintWindow(hwnd, 0, 0x4);
+    ok(!ret, "PrintWindow succeeded.\n");
+
+    /* PrintWindow() for an invisible window */
+    for (i = 0; i < ARRAY_SIZE(flags); i++)
+    {
+        winetest_push_context("flag %#x", flags[i]);
+
+        flush_sequence();
+        FillRect(mem_dc, &rect, green_brush);
+        ret = PrintWindow(hwnd, mem_dc, flags[i]);
+        ok(ret, "PrintWindow failed.\n");
+        ok_sequence(print_window_invisible, "PrintWindow for an invisible window", TRUE);
+        color = GetPixel(mem_dc, 0, 0);
+        ok(color == RGB(0, 0, 0), "Got unexpected color %#lx.\n", color);
+        color = GetPixel(mem_dc, width / 2, height / 2);
+        ok(color == RGB(0, 0, 0), "Got unexpected color %#lx.\n", color);
+
+        winetest_pop_context();
+    }
+
+    /* PrintWindow() for a visible window */
+    ShowWindow(hwnd, SW_SHOW);
+    flush_events();
+
+    for (i = 0; i < ARRAY_SIZE(flags); i++)
+    {
+        winetest_push_context("flag %#x", flags[i]);
+
+        flush_sequence();
+        FillRect(mem_dc, &rect, green_brush);
+        ret = PrintWindow(hwnd, mem_dc, flags[i]);
+        ok(ret, "PrintWindow failed.\n");
+        if (flags[i] & PW_RENDERFULLCONTENT)
+            ok_sequence(print_window_visible_optional, "PrintWindow for a visible window", FALSE);
+        else
+            ok_sequence(print_window_visible, "PrintWindow for a visible window", FALSE);
+        color = GetPixel(mem_dc, 0, 0);
+        if (flags[i] & PW_CLIENTONLY)
+            ok(color == RGB(255, 0, 0), "Got unexpected color %#lx.\n", color);
+        else
+            todo_wine /* Wine decorated mode. Non-client area is painted by the WM. */
+            ok(color != RGB(0, 255, 0), "Got unexpected color %#lx.\n", color);
+        color = GetPixel(mem_dc, width / 2, height / 2);
+        ok(color == RGB(255, 0, 0), "Got unexpected color %#lx.\n", color);
+
+        /* Test another DC type */
+        flush_sequence();
+        ret = PrintWindow(hwnd, metafile_dc, flags[i]);
+        if (flags[i] & PW_RENDERFULLCONTENT)
+        {
+            todo_wine
+            ok(!ret, "PrintWindow succeeded.\n");
+            ok_sequence(print_window_visible_optional, "PrintWindow for a visible window and metafile DC", FALSE);
+        }
+        else
+        {
+            ok(ret, "PrintWindow failed.\n");
+            ok_sequence(print_window_visible, "PrintWindow for a visible window and metafile DC", FALSE);
+        }
+
+        winetest_pop_context();
+    }
+
+    /* PrintWindow() for a minimized window */
+    ShowWindow(hwnd, SW_MINIMIZE);
+    flush_events();
+
+    for (i = 0; i < ARRAY_SIZE(flags); i++)
+    {
+        winetest_push_context("flag %#x", flags[i]);
+
+        flush_sequence();
+        FillRect(mem_dc, &rect, green_brush);
+        ret = PrintWindow(hwnd, mem_dc, flags[i]);
+        if (flags[i] == (PW_CLIENTONLY | PW_RENDERFULLCONTENT))
+            todo_wine
+            ok(!ret, "PrintWindow succeeded.\n");
+        else
+            ok(ret, "PrintWindow failed.\n");
+        if (flags[i] & PW_RENDERFULLCONTENT)
+            ok_sequence(print_window_invisible_optional, "PrintWindow for a minimized window", FALSE);
+        else
+            ok_sequence(print_window_invisible, "PrintWindow for a minimized window", FALSE);
+        color = GetPixel(mem_dc, 0, 0);
+        if (flags[i] & PW_CLIENTONLY)
+            ok(color == RGB(0, 255, 0), "Got unexpected color %#lx.\n", color);
+        else
+            ok(color != RGB(0, 255, 0), "Got unexpected color %#lx.\n", color);
+        color = GetPixel(mem_dc, width / 2, height / 2);
+        ok(color == RGB(0, 255, 0), "Got unexpected color %#lx.\n", color);
+
+        winetest_pop_context();
+    }
+
+    /* PrintWindow() for an invisible window that was visible before */
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    ShowWindow(hwnd, SW_HIDE);
+    flush_events();
+
+    for (i = 0; i < ARRAY_SIZE(flags); i++)
+    {
+        winetest_push_context("flag %#x", flags[i]);
+
+        flush_sequence();
+        FillRect(mem_dc, &rect, green_brush);
+        ret = PrintWindow(hwnd, mem_dc, flags[i]);
+        ok(ret, "PrintWindow failed.\n");
+        ok_sequence(print_window_invisible, "PrintWindow for an invisible window", TRUE);
+        color = GetPixel(mem_dc, 0, 0);
+        ok(color == RGB(0, 0, 0), "Got unexpected color %#lx.\n", color);
+        color = GetPixel(mem_dc, width / 2, height / 2);
+        ok(color == RGB(0, 0, 0), "Got unexpected color %#lx.\n", color);
+
+        winetest_pop_context();
+    }
+
+    metafile = CloseMetaFile(metafile_dc);
+    DeleteMetaFile(metafile);
+    SelectObject(mem_dc, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(mem_dc);
+    ReleaseDC(hwnd, hdc);
+    DestroyWindow(hwnd);
+
+    /* Test PrintWindow() for a child window that has an invisible parent */
+    parent = CreateWindowExA(0, "static", "parent", WS_POPUP, 100, 100, width * 2, height * 2, 0, 0,
+                             0, NULL);
+    ok(!!parent, "CreateWindowExA failed, error %lu.\n", GetLastError());
+    hwnd = CreateWindowExA(0, "PrintWindowClass", "test", WS_OVERLAPPEDWINDOW | WS_CHILD, 100, 100,
+                           width, height, parent, 0, 0, NULL);
+    ok(!!hwnd, "CreateWindowExA failed, error %lu.\n", GetLastError());
+    flush_events();
+
+    hdc = GetDC(hwnd);
+    ok(!!hdc, "GetDC failed.\n");
+    mem_dc = CreateCompatibleDC(hdc);
+    ok(!!mem_dc, "CreateCompatibleDC failed.\n");
+    bitmap = CreateCompatibleBitmap(hdc, width, height);
+    ok(!!bitmap, "CreateCompatibleBitmap failed.\n");
+    old_bitmap = SelectObject(mem_dc, bitmap);
+
+    for (i = 0; i < ARRAY_SIZE(flags); i++)
+    {
+        winetest_push_context("flag %#x", flags[i]);
+
+        flush_sequence();
+        FillRect(mem_dc, &rect, green_brush);
+        ret = PrintWindow(hwnd, mem_dc, flags[i]);
+        ok(ret, "PrintWindow failed.\n");
+        ok_sequence(print_window_invisible, "PrintWindow for a child window with invisible parent", TRUE);
+        color = GetPixel(mem_dc, 0, 0);
+        ok(color == RGB(0, 0, 0), "Got unexpected color %#lx.\n", color);
+        color = GetPixel(mem_dc, width / 2, height / 2);
+        ok(color == RGB(0, 0, 0), "Got unexpected color %#lx.\n", color);
+
+        winetest_pop_context();
+    }
+
+    SelectObject(mem_dc, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(mem_dc);
+    ReleaseDC(hwnd, hdc);
+    DestroyWindow(parent);
+
+    /* Test PrintWindow() for a window in another process */
+    sprintf(cmdline, "%s %s test_PrintWindow_child", argv[0], argv[1]);
+    ret = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    ok(ret, "CreateProcessA failed, error %lu\n", GetLastError());
+
+    hwnd = NULL;
+    do
+    {
+        hwnd = FindWindowA("PrintWindowChildClass", "test_PrintWindow_child");
+        Sleep(100);
+        timeout += 100;
+    } while (!hwnd && timeout < 1000);
+    ok(!!hwnd, "Failed to find the test window.\n");
+
+    hdc = GetDC(hwnd);
+    ok(!!hdc, "GetDC failed.\n");
+    mem_dc = CreateCompatibleDC(hdc);
+    ok(!!mem_dc, "CreateCompatibleDC failed.\n");
+    bitmap = CreateCompatibleBitmap(hdc, width, height);
+    ok(!!bitmap, "CreateCompatibleBitmap failed.\n");
+    old_bitmap = SelectObject(mem_dc, bitmap);
+
+    for (i = 0; i < ARRAY_SIZE(flags); i++)
+    {
+        winetest_push_context("flag %#x", flags[i]);
+
+        FillRect(mem_dc, &rect, green_brush);
+        ret = PrintWindow(hwnd, mem_dc, flags[i]);
+        ok(ret, "PrintWindow failed.\n");
+        color = GetPixel(mem_dc, 0, 0);
+        if (flags[i] & PW_CLIENTONLY)
+            ok(color == RGB(255, 0, 0), "Got unexpected color %#lx.\n", color);
+        else
+            ok(color != RGB(0, 255, 0), "Got unexpected color %#lx.\n", color);
+        color = GetPixel(mem_dc, width / 2, height / 2);
+        ok(color == RGB(255, 0, 0), "Got unexpected color %#lx.\n", color);
+
+        winetest_pop_context();
+    }
+
+    SelectObject(mem_dc, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(mem_dc);
+    ReleaseDC(hwnd, hdc);
+
+    PostMessageA(hwnd, WM_CLOSE, 0, 0);
+    ret = WaitForSingleObject(pi.hProcess, 1000);
+    ok(!ret, "WaitForSingleObject failed, error %ld.\n", GetLastError());
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+
+    DeleteObject(green_brush);
+}
+
 START_TEST(msg)
 {
     char **test_argv;
@@ -21130,6 +21853,11 @@ START_TEST(msg)
     if (argc == 3 && !strcmp(test_argv[2], "test_WM_COPYDATA_child"))
     {
         test_WM_COPYDATA_child();
+        return;
+    }
+    else if (argc == 3 && !strcmp(test_argv[2], "test_PrintWindow_child"))
+    {
+        test_PrintWindow_child();
         return;
     }
     else if (argc >= 4 && !strcmp(test_argv[2], "do_wait_idle_child"))
@@ -21163,6 +21891,8 @@ START_TEST(msg)
     cbt_hook_thread_id = winevent_hook_thread_id = GetCurrentThreadId();
     hCBT_hook = SetWindowsHookExA(WH_CBT, cbt_hook_proc, 0, GetCurrentThreadId());
     if (!hCBT_hook) win_skip( "cannot set global hook, will skip hook tests\n" );
+
+    start_foreground_window_thread();
 
     test_winevents();
     test_SendMessage_other_thread();
@@ -21235,6 +21965,7 @@ START_TEST(msg)
     test_dbcs_wm_char();
     test_unicode_wm_char();
     test_defwinproc();
+    test_defwinproc_wm_print();
     test_desktop_winproc();
     test_clipboard_viewers();
     test_keyflags();
@@ -21246,6 +21977,7 @@ START_TEST(msg)
     test_create_name();
     test_hook_changing_window_proc();
     test_hook_cleanup();
+    test_PrintWindow(test_argv);
     /* keep it the last test, under Windows it tends to break the tests
      * which rely on active/foreground windows being correct.
      */

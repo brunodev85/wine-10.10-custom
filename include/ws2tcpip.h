@@ -58,11 +58,7 @@ typedef struct WS(addrinfoW)
 typedef WINELIB_NAME_AW(ADDRINFO) ADDRINFOT, *PADDRINFOT;
 #endif
 
-#ifdef USE_WS_PREFIX
-typedef int WS_socklen_t;
-#else
-#define socklen_t int  /* avoid conflicts with the system's socklen_t typedef */
-#endif
+typedef int WS(socklen_t);
 
 typedef ADDRINFOA ADDRINFO, *LPADDRINFO;
 
@@ -149,6 +145,7 @@ static inline char *gai_strerrorA(int errcode)
 
     /* FIXME: should format message from system, ignoring inserts in neutral
      * language */
+    UNREFERENCED_PARAMETER(errcode);
     buffer[0] = '\0';
 
     return buffer;
@@ -160,6 +157,7 @@ static inline WCHAR *gai_strerrorW(int errcode)
 
     /* FIXME: should format message from system, ignoring inserts in neutral
      * language */
+    UNREFERENCED_PARAMETER(errcode);
     buffer[0] = '\0';
 
     return buffer;
@@ -190,7 +188,7 @@ int WINAPI  GetAddrInfoExA(const char*,const char*,DWORD,GUID*,const ADDRINFOEXA
                            OVERLAPPED*,LPLOOKUPSERVICE_COMPLETION_ROUTINE,HANDLE*);
 int WINAPI  GetAddrInfoExW(const WCHAR*,const WCHAR*,DWORD,GUID*, const ADDRINFOEXW*,ADDRINFOEXW**,struct WS(timeval)*,
                            OVERLAPPED*,LPLOOKUPSERVICE_COMPLETION_ROUTINE,HANDLE*);
-#define     GetAddrInfoEx WINELIB_NAME_AW(GetAddrInfoExW)
+#define     GetAddrInfoEx WINELIB_NAME_AW(GetAddrInfoEx)
 int WINAPI  GetAddrInfoExOverlappedResult(OVERLAPPED*);
 int WINAPI  GetAddrInfoExCancel(HANDLE*);
 int WINAPI  WS(getnameinfo)(const SOCKADDR*,WS(socklen_t),PCHAR,DWORD,PCHAR,DWORD,INT);
@@ -206,6 +204,11 @@ int WINAPI  WS(inet_pton)(INT,PCSTR,PVOID);
 int WINAPI  InetPtonW(INT,PCWSTR,PVOID);
 #define     InetPton WINELIB_NAME_AW(InetPton)
 
+#ifdef _SECURE_SOCKET_TYPES_DEFINED_
+
+int WINAPI WSASetSocketSecurity(SOCKET,const SOCKET_SECURITY_SETTINGS*, ULONG, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+
+#endif /* _SECURE_SOCKET_TYPES_DEFINED_ */
 /*
  * Ws2tcpip Function Typedefs
  *

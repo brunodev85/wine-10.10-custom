@@ -52,6 +52,10 @@ static HRESULT (WINAPI *pGetThemeIntList)(HTHEME, int, int, int, INTLIST *);
 static HRESULT (WINAPI *pGetThemeTransitionDuration)(HTHEME, int, int, int, int, DWORD *);
 static BOOLEAN (WINAPI *pShouldSystemUseDarkMode)(void);
 static BOOLEAN (WINAPI *pShouldAppsUseDarkMode)(void);
+static DWORD (WINAPI *pGetImmersiveColorFromColorSetEx)(UINT, UINT, BOOL, UINT);
+static UINT (WINAPI *pGetImmersiveColorTypeFromName)(const WCHAR *);
+static int (WINAPI *pGetImmersiveUserColorSetPreference)(BOOL, BOOL);
+static const WCHAR ** (WINAPI *pGetImmersiveColorNamedTypeByIndex)(UINT);
 
 static LONG (WINAPI *pDisplayConfigGetDeviceInfo)(DISPLAYCONFIG_DEVICE_INFO_HEADER *);
 static LONG (WINAPI *pDisplayConfigSetDeviceInfo)(DISPLAYCONFIG_DEVICE_INFO_HEADER *);
@@ -82,6 +86,8 @@ static void init_funcs(void)
     pCloseThemeFile = (void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(3));
     pShouldSystemUseDarkMode = (void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(138));
     pShouldAppsUseDarkMode = (void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(132));
+    pGetImmersiveColorTypeFromName = (void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(96));
+    pGetImmersiveColorNamedTypeByIndex = (void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(100));
 
 #define GET_PROC(module, func)                       \
     p##func = (void *)GetProcAddress(module, #func); \
@@ -100,6 +106,8 @@ static void init_funcs(void)
     GET_PROC(uxtheme, GetThemeTransitionDuration)
     GET_PROC(uxtheme, OpenThemeDataEx)
     GET_PROC(uxtheme, OpenThemeDataForDpi)
+    GET_PROC(uxtheme, GetImmersiveColorFromColorSetEx)
+    GET_PROC(uxtheme, GetImmersiveUserColorSetPreference)
 
     GET_PROC(user32, DisplayConfigGetDeviceInfo)
     GET_PROC(user32, DisplayConfigSetDeviceInfo)
@@ -861,7 +869,12 @@ static void test_GetCurrentThemeName(void)
     hRes = GetCurrentThemeName(currentTheme, ARRAY_SIZE(currentTheme), currentColor,
                                ARRAY_SIZE(currentColor), currentSize,  ARRAY_SIZE(currentSize));
     if (bThemeActive)
+    {
+        WCHAR *p;
         ok( hRes == S_OK, "Expected S_OK, got 0x%08lx\n", hRes);
+        p = wcsrchr(currentTheme, '\\');
+        ok(p && !wcsicmp(p+1, L"aero.msstyles"), "got %s\n", debugstr_w(currentTheme));
+    }
     else
         ok( hRes == E_PROP_ID_UNSUPPORTED, "Expected E_PROP_ID_UNSUPPORTED, got 0x%08lx\n", hRes);
 }
@@ -1736,6 +1749,14 @@ static void test_DrawThemeParentBackground(void)
     flush_sequences(sequences, NUM_MSG_SEQUENCES);
 
     ReleaseDC(child, hdc);
+
+    hdc = GetDC(parent);
+    hr = DrawThemeParentBackground(parent, hdc, NULL);
+    ok(SUCCEEDED(hr), "DrawThemeParentBackground failed, hr %#lx.\n", hr);
+    ok_sequence(sequences, PARENT_SEQ_INDEX, EmptySeq, "DrawThemeParentBackground", FALSE);
+    flush_sequences(sequences, NUM_MSG_SEQUENCES);
+    ReleaseDC(parent, hdc);
+
     DestroyWindow(parent);
     UnregisterClassA("TestDrawThemeParentBackgroundClass", GetModuleHandleA(0));
 }
@@ -2633,15 +2654,71 @@ static void test_GetThemeBackgroundRegion(void)
     DestroyWindow(hwnd);
 }
 
+struct font_test
+{
+    int part;
+    int point_size;
+};
+
 static void test_theme(BOOL v6)
 {
     static const int scrollbar_width = 200, scrollbar_height = 50;
-    int x, y, white_count = 0, white_percent;
+    int i, j, x, y, white_count = 0, white_percent, em_height;
+    const struct font_test *font_test;
+    LOGFONTW logfont;
     BOOL transparent;
     HTHEME htheme;
     HRESULT hr;
     HWND hwnd;
     HDC hdc;
+
+    static const struct font_test taskdialog_font_tests[] =
+    {
+        {TDLG_MAININSTRUCTIONPANE, 12},
+        {TDLG_CONTENTPANE, 9},
+        {TDLG_EXPANDEDCONTENT, 9},
+        {TDLG_BUTTONSECTION, 9},
+        {TDLG_EXPANDOTEXT, 9},
+        {TDLG_VERIFICATIONTEXT, 9},
+        {TDLG_FOOTNOTEPANE, 9},
+        {TDLG_EXPANDEDFOOTERAREA, 9},
+        {TDLG_RADIOBUTTONPANE, 9},
+    };
+
+    static const struct font_test tooltips_font_tests[] =
+    {
+        {TTP_STANDARD, 9},
+        {TTP_STANDARDTITLE, 9},
+        {TTP_BALLOON, 9},
+        {TTP_BALLOONTITLE, 12},
+    };
+
+    static const struct
+    {
+        const WCHAR *class_name;
+        const struct font_test *tests;
+        int test_count;
+    }
+    font_tests[] =
+    {
+        {L"Taskdialog", taskdialog_font_tests, ARRAY_SIZE(taskdialog_font_tests)},
+        {L"Tooltip", tooltips_font_tests, ARRAY_SIZE(tooltips_font_tests)},
+    };
+
+    static const struct
+    {
+        int font_id;
+        int point_size;
+    }
+    sys_font_tests[] =
+    {
+        {TMT_CAPTIONFONT, 9},
+        {TMT_SMALLCAPTIONFONT, 9},
+        {TMT_MENUFONT, 9},
+        {TMT_STATUSFONT, 9},
+        {TMT_MSGBOXFONT, 9},
+        {TMT_ICONTITLEFONT, 9},
+    };
 
     if (!IsThemeActive())
     {
@@ -2705,6 +2782,63 @@ static void test_theme(BOOL v6)
 
     ReleaseDC(hwnd, hdc);
     DestroyWindow(hwnd);
+
+    /* Test theme part font */
+    for (i = 0; i < ARRAY_SIZE(font_tests); i++)
+    {
+        winetest_push_context("class %s", wine_dbgstr_w(font_tests[i].class_name));
+
+        hwnd = CreateWindowA(WC_STATICA, "", WS_POPUP, 0, 0, 1, 1, 0, 0, 0, NULL);
+        ok(!!hwnd, "CreateWindowA failed, error %#lx.\n", GetLastError());
+        hdc = GetDC(hwnd);
+
+        htheme = OpenThemeData(hwnd, font_tests[i].class_name);
+        ok(!!htheme, "OpenThemeData failed.\n");
+
+        for (j = 0; j < font_tests[i].test_count; j++)
+        {
+            font_test = &font_tests[i].tests[j];
+
+            winetest_push_context("part %d", font_test->part);
+
+            hr = GetThemeFont(htheme, hdc, font_test->part, 0, TMT_FONT, &logfont);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+            em_height = -MulDiv(font_test->point_size, GetDeviceCaps(hdc, LOGPIXELSY), 72);
+            ok(logfont.lfHeight == em_height, "Expected lfHeight %d, got %ld.\n", em_height, logfont.lfHeight);
+
+            winetest_pop_context();
+        }
+
+        CloseThemeData(htheme);
+        ReleaseDC(hwnd, hdc);
+        DestroyWindow(hwnd);
+        winetest_pop_context();
+    }
+
+    /* Test system font */
+    hwnd = CreateWindowA(WC_STATICA, "", WS_POPUP, 0, 0, 1, 1, 0, 0, 0, NULL);
+    ok(!!hwnd, "CreateWindowA failed, error %#lx.\n", GetLastError());
+    hdc = GetDC(hwnd);
+
+    htheme = OpenThemeData(hwnd, L"Button");
+    ok(!!htheme, "OpenThemeData failed.\n");
+
+    for (i = 0; i < ARRAY_SIZE(sys_font_tests); i++)
+    {
+        winetest_push_context("font_id %d", sys_font_tests[i].font_id);
+
+        hr = GetThemeSysFont(htheme, sys_font_tests[i].font_id, &logfont);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        em_height = -MulDiv(sys_font_tests[i].point_size, GetDeviceCaps(hdc, LOGPIXELSY), 72);
+        ok(logfont.lfHeight == em_height, "Expected lfHeight %d, got %ld.\n", em_height, logfont.lfHeight);
+
+        winetest_pop_context();
+    }
+
+    CloseThemeData(htheme);
+    ReleaseDC(hwnd, hdc);
+    DestroyWindow(hwnd);
 }
 
 static void test_ShouldSystemUseDarkMode(void)
@@ -2765,6 +2899,45 @@ static void test_ShouldAppsUseDarkMode(void)
     ok(result == !light_theme, "Expected value %d, got %d\n", !light_theme, result);
 }
 
+static void test_GetImmersiveColors(void)
+{
+    const WCHAR **name;
+    DWORD color;
+    UINT type;
+    int pref;
+
+    if (!pGetImmersiveColorFromColorSetEx || !pGetImmersiveColorTypeFromName
+        || !pGetImmersiveUserColorSetPreference || !pGetImmersiveColorNamedTypeByIndex)
+    {
+        win_skip("Immersive color set functions are unavailable.\n");
+        return;
+    }
+
+    pref = pGetImmersiveUserColorSetPreference(FALSE, FALSE);
+    ok(pref >= 0, "Got unexpected color set preference %d.\n", pref);
+
+    type = pGetImmersiveColorTypeFromName(L"NoSuchImmersiveColorName");
+    ok(type == ~0u, "Got unexpected color type %#x.\n", type);
+
+    color = pGetImmersiveColorFromColorSetEx(pref, 0, FALSE, 0);
+    ok(color != 0, "Got unexpected color %#lx.\n", color);
+
+    name = pGetImmersiveColorNamedTypeByIndex(0);
+    todo_wine ok(!!name, "Got unexpected NULL color type name.\n");
+    if (name)
+    {
+        WCHAR full_name[128];
+
+        ok(*name && (*name)[0], "Got an empty color type name.\n");
+
+        /* Color type names are returned without their "Immersive" prefix. */
+        lstrcpyW(full_name, L"Immersive");
+        lstrcatW(full_name, *name);
+        type = pGetImmersiveColorTypeFromName(full_name);
+        ok(type != ~0u, "Got unexpected color type %#x for %s.\n", type, wine_dbgstr_w(full_name));
+    }
+}
+
 static void test_DrawThemeEdge(void)
 {
     HTHEME htheme;
@@ -2786,10 +2959,55 @@ static void test_DrawThemeEdge(void)
     hdc = GetDC(hwnd);
 
     /* Test BF_ADJUST with NULL content rect pointer */
+    SetRect(&rect, 0, 0, 1, 1);
     hr = DrawThemeEdge(htheme, hdc, BP_PUSHBUTTON, PBS_NORMAL, &rect, BF_ADJUST, BF_RIGHT, NULL);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
     hr = DrawThemeEdge(htheme, hdc, BP_PUSHBUTTON, PBS_NORMAL, &rect, BF_DIAGONAL | BF_ADJUST, BF_RIGHT, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    ReleaseDC(hwnd, hdc);
+    CloseThemeData(htheme);
+    DestroyWindow(hwnd);
+}
+
+static void test_DrawThemeTextEx(void)
+{
+    DTTOPTS options;
+    HTHEME htheme;
+    HRESULT hr;
+    RECT rect;
+    HWND hwnd;
+    HDC hdc;
+
+    hwnd = CreateWindowA(WC_STATICA, "", WS_POPUP, 0, 0, 1, 1, 0, 0, 0, NULL);
+    ok(hwnd != NULL, "CreateWindowA failed, error %#lx.\n", GetLastError());
+    htheme = OpenThemeData(hwnd, L"Button");
+    if (!htheme)
+    {
+        skip("Theming is inactive.\n");
+        DestroyWindow(hwnd);
+        return;
+    }
+
+    hdc = GetDC(hwnd);
+    SetRect(&rect, 0, 0, 1, 1);
+
+    hr = DrawThemeTextEx(NULL, hdc, 0, 0, L"Wine", -1, DT_CENTER, &rect, NULL);
+    ok(hr == E_HANDLE, "Got unexpected hr %#lx.\n", hr);
+
+    hr = DrawThemeTextEx(htheme, hdc, 0, 0, L"Wine", -1, DT_CENTER, &rect, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    options.dwSize = sizeof(options);
+    options.dwFlags = DTT_FONTPROP;
+    options.iFontPropId = TMT_BODYFONT;
+    hr = DrawThemeTextEx(htheme, hdc, 0, 0, L"Wine", -1, DT_CENTER, &rect, &options);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    options.dwFlags = DTT_TEXTCOLOR;
+    options.crText = RGB(100, 100, 100);
+    hr = DrawThemeTextEx(htheme, hdc, 0, 0, L"Wine", -1, DT_CENTER, &rect, &options);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
     ReleaseDC(hwnd, hdc);
@@ -2825,7 +3043,9 @@ START_TEST(system)
     test_theme(FALSE);
     test_ShouldSystemUseDarkMode();
     test_ShouldAppsUseDarkMode();
+    test_GetImmersiveColors();
     test_DrawThemeEdge();
+    test_DrawThemeTextEx();
 
     if (load_v6_module(&ctx_cookie, &ctx))
     {

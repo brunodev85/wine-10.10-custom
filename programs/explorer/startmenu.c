@@ -34,6 +34,9 @@ struct menu_item
 {
     struct list entry;
     LPWSTR displayname;
+    HIMAGELIST icon_himl;
+    int icon_i;
+    HICON custom_icon;  /* Winlator icon for well-known entries */
 
     /* parent information */
     struct menu_item* parent;
@@ -44,7 +47,6 @@ struct menu_item
     struct menu_item* base;
     HMENU menuhandle;
     BOOL menu_filled;
-    HBITMAP hbitmap;
 };
 
 static struct list items = LIST_INIT(items);
@@ -52,9 +54,6 @@ static struct list items = LIST_INIT(items);
 static struct menu_item root_menu;
 static struct menu_item public_startmenu;
 static struct menu_item user_startmenu;
-
-extern IShellLinkW *load_shelllink(const WCHAR *path);
-extern HICON extract_icon(IShellLinkW *link, BOOL large_icon);
 
 #define MENU_ID_RUN 1
 #define MENU_ID_EXIT 2
@@ -180,73 +179,32 @@ static BOOL shell_folder_is_empty(IShellFolder* folder)
     return TRUE;
 }
 
-static HBITMAP icon_to_bitmap(HICON hicon) 
-{
-    ICONINFO iconInfo;
-    BITMAP bitmapInfo;
-    HBITMAP hbitmap;
-    HBITMAP hOldBitmap;
-    HDC hdc = NULL;
-    RECT rect;
-
-    GetIconInfo(hicon, &iconInfo);
-    GetObjectW(iconInfo.hbmColor, sizeof(BITMAP), &bitmapInfo);
-
-    hdc = CreateCompatibleDC(NULL);
-    hbitmap = CreateBitmap(bitmapInfo.bmWidth, bitmapInfo.bmHeight, 1, 32, NULL);
-    hOldBitmap = SelectObject(hdc, hbitmap);
-
-    SetRect(&rect, 0, 0, bitmapInfo.bmWidth, bitmapInfo.bmHeight);
-    FillRect(hdc, &rect, (HBRUSH)(COLOR_MENU + 1));
-    DrawIconEx(hdc, 0, 0, hicon, bitmapInfo.bmWidth, bitmapInfo.bmHeight, 0, 0, DI_NORMAL);
-
-    SelectObject(hdc, hOldBitmap);
-    DeleteDC(hdc);
-    DestroyIcon(hicon);
-    return hbitmap;
-}
-
-static int get_icon_index(WCHAR *name, BOOL folder)
-{
-    int iconIndex;
-
-    if (!lstrcmpW(L"Control Panel", name))
-    {
-        iconIndex = 36;
-    }
-    else if (!lstrcmpW(L"Programs", name))
-    {
-        iconIndex = 513;
-    }
-    else if (!lstrcmpW(L"Internet Settings", name))
-    {
-        iconIndex = 14;
-    }
-    else if (!lstrcmpW(L"System Tools", name))
-    {
-        iconIndex = 37;
-    }
-    else if (!lstrcmpW(L"Game Controllers", name))
-    {
-        iconIndex = 514;
-    }
-    else if (!lstrcmpW(L"Add/Remove Programs", name))
-    {
-        iconIndex = 148;
-    }
-    else if (!lstrcmpW(L"Display Settings", name))
-    {
-        iconIndex = 177;
-    }
-    else
-    {
-        iconIndex = folder ? 4 : 30;
-    }
-
-    return -iconIndex;
-}
-
 /* add an individual file or folder to the menu, takes ownership of pidl */
+/* shell32 icons that Winlator shows for particular start menu entries */
+static HICON load_winlator_icon( const WCHAR *name )
+{
+    static const struct { const WCHAR *name; int id; } icons[] =
+    {
+        { L"Control Panel", 36 },
+        { L"Programs", 513 },
+        { L"Internet Settings", 14 },
+        { L"System Tools", 37 },
+        { L"Game Controllers", 514 },
+        { L"Add/Remove Programs", 148 },
+    };
+    HICON icon = NULL;
+    unsigned int i;
+
+    if (!name) return NULL;
+    for (i = 0; i < ARRAY_SIZE(icons); i++)
+        if (!lstrcmpW( name, icons[i].name ))
+        {
+            ExtractIconExW( L"shell32.dll", -icons[i].id, NULL, &icon, 1 );
+            break;
+        }
+    return icon;
+}
+
 static struct menu_item* add_shell_item(struct menu_item* parent, LPITEMIDLIST pidl)
 {
     struct menu_item* item;
@@ -255,6 +213,8 @@ static struct menu_item* add_shell_item(struct menu_item* parent, LPITEMIDLIST p
     int existing_item_count, i;
     BOOL match = FALSE;
     SFGAOF flags;
+    SHFILEINFOW sfi;
+    HIMAGELIST himl;
 
     item = calloc( 1, sizeof(struct menu_item) );
 
@@ -276,6 +236,13 @@ static struct menu_item* add_shell_item(struct menu_item* parent, LPITEMIDLIST p
             IShellFolder_BindToObject(parent->folder, pidl, NULL, &IID_IShellFolder, (void *)&item->folder);
     }
 
+    himl = (HIMAGELIST)SHGetFileInfoW((LPCWSTR)pidl, 0, &sfi, sizeof(sfi), SHGFI_PIDL|SHGFI_SYSICONINDEX|SHGFI_SMALLICON);
+    if (himl)
+    {
+        item->icon_himl = himl;
+        item->icon_i = sfi.iIcon;
+    }
+
     if (item->folder && shell_folder_is_empty(item->folder))
     {
         IShellFolder_Release(item->folder);
@@ -285,11 +252,12 @@ static struct menu_item* add_shell_item(struct menu_item* parent, LPITEMIDLIST p
         return NULL;
     }
 
+    item->custom_icon = load_winlator_icon( item->displayname );
+
     parent_menu = parent->menuhandle;
 
     item->parent = parent;
     item->pidl = pidl;
-    item->hbitmap = NULL;
 
     existing_item_count = GetMenuItemCount(parent_menu);
     mii.cbSize = sizeof(mii);
@@ -333,19 +301,14 @@ static struct menu_item* add_shell_item(struct menu_item* parent, LPITEMIDLIST p
 
     if (!match)
     {
-        HICON hicon = NULL;
-        WCHAR wszPath[MAX_PATH];
-        LPITEMIDLIST abs_pidl;
-        IShellLinkW *link;        
-
         /* no existing item with the same name; just add it */
-        mii.fMask = MIIM_STRING|MIIM_DATA|MIIM_BITMAP;
+        mii.fMask = MIIM_STRING|MIIM_DATA;
         mii.dwTypeData = item->displayname;
         mii.dwItemData = (ULONG_PTR)item;
-
-        abs_pidl = build_pidl(item);
-        SHGetPathFromIDListW(abs_pidl, wszPath);
-        CoTaskMemFree(abs_pidl);
+        if (item->icon_himl || item->custom_icon) {
+            mii.fMask |= MIIM_BITMAP;
+            mii.hbmpItem = HBMMENU_CALLBACK;
+        }
 
         if (item->folder)
         {
@@ -356,24 +319,11 @@ static struct menu_item* add_shell_item(struct menu_item* parent, LPITEMIDLIST p
 
             mi.cbSize = sizeof(mi);
             mi.fMask = MIM_MENUDATA|MIM_STYLE;
-            mi.dwStyle = MNS_CHECKORBMP;
+            mi.dwStyle = MNS_NOTIFYBYPOS|MNS_NOCHECK;
             mi.dwMenuData = (ULONG_PTR)item;
             SetMenuInfo(item->menuhandle, &mi);
         }
-        else if ((link = load_shelllink(wszPath))) 
-        {
-            hicon = extract_icon(link, FALSE);
-            IShellLinkW_Release(link);
-        }        
 
-        if (!hicon)
-        {
-            int iconIndex = get_icon_index(item->displayname, item->folder ? TRUE : FALSE);
-            ExtractIconExA("shell32.dll", iconIndex, NULL, &hicon, 1);
-        }
-
-        item->hbitmap = icon_to_bitmap(hicon);
-        mii.hbmpItem = item->hbitmap;
         InsertMenuItemW(parent->menuhandle, i, TRUE, &mii);
 
         list_add_tail(&items, &item->entry);
@@ -390,8 +340,7 @@ static struct menu_item* add_shell_item(struct menu_item* parent, LPITEMIDLIST p
         SetMenuItemInfoW(parent_menu, i, TRUE, &mii);
 
         mi.cbSize = sizeof(mi);
-        mi.fMask = MIM_MENUDATA|MIM_STYLE;
-        mi.dwStyle = MNS_CHECKORBMP;
+        mi.fMask = MIM_MENUDATA;
         mi.dwMenuData = (ULONG_PTR)item;
         SetMenuInfo(item->menuhandle, &mi);
 
@@ -433,12 +382,6 @@ static void destroy_menus(void)
     DestroyMenu(root_menu.menuhandle);
     root_menu.menuhandle = NULL;
 
-    if (root_menu.hbitmap)
-    {
-        DeleteObject(root_menu.hbitmap);
-        root_menu.hbitmap = NULL;
-    }    
-
     while (!list_empty(&items))
     {
         struct menu_item* item;
@@ -447,12 +390,6 @@ static void destroy_menus(void)
 
         if (item->folder)
             IShellFolder_Release(item->folder);
-
-        if (item->hbitmap)
-        {
-            DeleteObject(item->hbitmap);
-            item->hbitmap = NULL;            
-        }
 
         CoTaskMemFree(item->pidl);
         CoTaskMemFree(item->displayname);
@@ -545,6 +482,24 @@ LRESULT menu_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 
             return 0;
         }
+
+    case WM_MEASUREITEM:
+        ((MEASUREITEMSTRUCT*)lparam)->itemWidth = GetSystemMetrics(SM_CXSMICON) + 5;
+        ((MEASUREITEMSTRUCT*)lparam)->itemHeight = GetSystemMetrics(SM_CYSMICON);
+        return TRUE;
+
+    case WM_DRAWITEM:
+        {
+            DRAWITEMSTRUCT *dis = (DRAWITEMSTRUCT*)lparam;
+            struct menu_item* item = (struct menu_item*)dis->itemData;
+
+            if (item->custom_icon)
+                DrawIconEx( dis->hDC, dis->rcItem.left - 2, dis->rcItem.top, item->custom_icon,
+                            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0, NULL, DI_NORMAL );
+            else
+                ImageList_Draw(item->icon_himl, item->icon_i, dis->hDC, dis->rcItem.left - 2, dis->rcItem.top, ILD_NORMAL);
+            return TRUE;
+        }
     }
 
     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -557,7 +512,6 @@ void do_startmenu(HWND hwnd)
     MENUITEMINFOW mii;
     RECT rc={0,0,0,0};
     TPMPARAMS tpm;
-    HICON hicon = NULL;
     WCHAR label[64];
 
     destroy_menus();
@@ -599,13 +553,9 @@ void do_startmenu(HWND hwnd)
 
     LoadStringW(NULL, IDS_RUN, label, ARRAY_SIZE(label));
     mii.cbSize = sizeof(mii);
-    mii.fMask = MIIM_STRING|MIIM_ID|MIIM_BITMAP;
+    mii.fMask = MIIM_STRING|MIIM_ID;
     mii.dwTypeData = label;
     mii.wID = MENU_ID_RUN;
-
-    ExtractIconExA("shell32.dll", -515, NULL, &hicon, 1);
-    root_menu.hbitmap = icon_to_bitmap(hicon);
-    mii.hbmpItem = root_menu.hbitmap;
     InsertMenuItemW(root_menu.menuhandle, -1, TRUE, &mii);
 
     mii.fMask = MIIM_FTYPE;
@@ -613,18 +563,14 @@ void do_startmenu(HWND hwnd)
     InsertMenuItemW(root_menu.menuhandle, -1, TRUE, &mii);
 
     LoadStringW(NULL, IDS_EXIT_LABEL, label, ARRAY_SIZE(label));
-    mii.fMask = MIIM_STRING|MIIM_ID|MIIM_BITMAP;
+    mii.fMask = MIIM_STRING|MIIM_ID;
     mii.dwTypeData = label;
     mii.wID = MENU_ID_EXIT;
-
-    ExtractIconExA("shell32.dll", -28, NULL, &hicon, 1);
-    root_menu.hbitmap = icon_to_bitmap(hicon);
-    mii.hbmpItem = root_menu.hbitmap;
     InsertMenuItemW(root_menu.menuhandle, -1, TRUE, &mii);
 
     mi.cbSize = sizeof(mi);
     mi.fMask = MIM_STYLE;
-    mi.dwStyle = MNS_NOTIFYBYPOS|MNS_CHECKORBMP;
+    mi.dwStyle = MNS_NOTIFYBYPOS|MNS_NOCHECK;
     SetMenuInfo(root_menu.menuhandle, &mi);
 
     GetWindowRect(hwnd, &rc);

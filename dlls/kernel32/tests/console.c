@@ -2328,6 +2328,326 @@ static void test_WriteConsoleInputW(HANDLE input_handle)
     ok(ret == TRUE, "Expected SetConsoleMode to return TRUE, got %d\n", ret);
 }
 
+static void test_PeekConsoleInputW(HANDLE input_handle)
+{
+    DWORD no_of_events = 0;
+    INPUT_RECORD buffer[4] = {};
+    INPUT_RECORD rand_buffer[4] =
+        {
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'A', 0x41, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'B', 0x42, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'C', 0x43, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'D', 0x44, {0} } },
+        };
+    const size_t buf_len = 4;
+    BOOL ret = FALSE;
+
+    ret = FlushConsoleInputBuffer(input_handle);
+    ok(ret == TRUE, "Expected FlushConsoleInout to return TRUE, got %d\n", ret);
+
+    ret = PeekConsoleInputW(input_handle, buffer, buf_len, &no_of_events);
+    ok(no_of_events == 0, "Expected number of events read to be 0, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected PeekConsoleInputW to return TRUE, got %d\n", ret);
+
+    ret = WriteConsoleInputW(input_handle, rand_buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected WriteConsoleInputW to return TRUE, got %d\n", ret);
+
+    ret = PeekConsoleInputW(input_handle, buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected PeekConsoleInputW to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+    ret = GetNumberOfConsoleInputEvents(input_handle, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected GetNumberOfConsoleInputEvents to return TRUE, got %d\n", ret);
+
+    ret = ReadConsoleInputW(input_handle, buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputW to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+}
+
+static void test_PeekConsoleInputA(HANDLE input_handle)
+{
+    DWORD no_of_events = 0;
+    INPUT_RECORD buffer[4] = {};
+    INPUT_RECORD rand_buffer[4] =
+        {
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'A', 0x41, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'B', 0x42, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'C', 0x43, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'D', 0x44, {0} } },
+        };
+    const size_t buf_len = 4;
+    BOOL ret = FALSE;
+
+    ret = FlushConsoleInputBuffer(input_handle);
+    ok(ret == TRUE, "Expected FlushConsoleInout to return TRUE, got %d\n", ret);
+
+    ret = PeekConsoleInputA(input_handle, buffer, buf_len, &no_of_events);
+    ok(no_of_events == 0, "Expected number of events read to be 0, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected PeekConsoleInputA to return TRUE, got %d\n", ret);
+
+    ret = WriteConsoleInputA(input_handle, rand_buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected WriteConsoleInputA to return TRUE, got %d\n", ret);
+
+    ret = PeekConsoleInputA(input_handle, buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected PeekConsoleInputA to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+    ret = GetNumberOfConsoleInputEvents(input_handle, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected GetNumberOfConsoleInputEvents to return TRUE, got %d\n", ret);
+
+    ret = ReadConsoleInputA(input_handle, buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputA to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+}
+
+static void test_ReadConsoleInputW(HANDLE input_handle)
+{
+    DWORD no_of_events = 0;
+    INPUT_RECORD buffer[4] = {};
+    INPUT_RECORD rand_buffer[4] =
+        {
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'A', 0x41, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'B', 0x42, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'C', 0x43, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'D', 0x44, {0} } },
+        };
+    const size_t buf_len = 4;
+    BOOL ret = FALSE;
+
+    ret = FlushConsoleInputBuffer(input_handle);
+    ok(ret == TRUE, "Expected FlushConsoleInout to return TRUE, got %d\n", ret);
+
+    ret = WriteConsoleInputW(input_handle, rand_buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected WriteConsoleInputW to return TRUE, got %d\n", ret);
+
+    ret = ReadConsoleInputW(input_handle, buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputW to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+    ret = GetNumberOfConsoleInputEvents(input_handle, &no_of_events);
+    ok(no_of_events == 0, "Expected number of events read to be 0, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected GetNumberOfConsoleInputEvents to return TRUE, got %d\n", ret);
+}
+
+static void test_ReadConsoleInputA(HANDLE input_handle)
+{
+    DWORD no_of_events = 0;
+    INPUT_RECORD buffer[4] = {};
+    INPUT_RECORD rand_buffer[4] =
+        {
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'A', 0x41, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'B', 0x42, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'C', 0x43, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'D', 0x44, {0} } },
+        };
+    const size_t buf_len = 4;
+    BOOL ret = FALSE;
+
+    ret = FlushConsoleInputBuffer(input_handle);
+    ok(ret == TRUE, "Expected FlushConsoleInout to return TRUE, got %d\n", ret);
+
+    ret = WriteConsoleInputA(input_handle, rand_buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected WriteConsoleInputA to return TRUE, got %d\n", ret);
+
+    ret = ReadConsoleInputA(input_handle, buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputA to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+    ret = GetNumberOfConsoleInputEvents(input_handle, &no_of_events);
+    ok(no_of_events == 0, "Expected number of events read to be 0, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected GetNumberOfConsoleInputEvents to return TRUE, got %d\n", ret);
+}
+
+static void test_ReadConsoleInputExW(HANDLE input_handle)
+{
+
+    const USHORT CONSOLE_READ_NOREMOVE = 0x0001;
+    const USHORT CONSOLE_READ_NOWAIT = 0x0002;
+
+    DWORD no_of_events = 0;
+    INPUT_RECORD buffer[4] = {};
+    INPUT_RECORD rand_buffer[4] =
+        {
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'A', 0x41, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'B', 0x42, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'C', 0x43, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'D', 0x44, {0} } },
+        };
+    const size_t buf_len = 4;
+    BOOL ret = FALSE;
+
+    /* wFlags = CONSOLE_READ_NOWAIT and empty input buffer */
+    ret = FlushConsoleInputBuffer(input_handle);
+    ok(ret == TRUE, "Expected FlushConsoleInout to return TRUE, got %d\n", ret);
+
+    ret = ReadConsoleInputExW(input_handle, &buffer[0], buf_len, &no_of_events, CONSOLE_READ_NOWAIT);
+    ok(no_of_events == 0, "Expected number of events read to be 0, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputExW to return TRUE, got %d\n", ret);
+
+    /* wFlags = 0 */
+    ret = WriteConsoleInputW(input_handle, rand_buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected WriteConsoleInputW to return TRUE, got %d\n", ret);
+
+    ret = ReadConsoleInputExW(input_handle, buffer, buf_len, &no_of_events, 0);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputExW to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+    ret = GetNumberOfConsoleInputEvents(input_handle, &no_of_events);
+    ok(no_of_events == 0, "Expected number of events read to be 0, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected GetNumberOfConsoleInputEvents to return TRUE, got %d\n", ret);
+
+    /* wFlags = CONSOLE_READ_NOWAIT */
+    ret = WriteConsoleInputW(input_handle, rand_buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected WriteConsoleInputW to return TRUE, got %d\n", ret);
+
+    ret = ReadConsoleInputExW(input_handle, buffer, buf_len, &no_of_events, CONSOLE_READ_NOWAIT);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputExW to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+    /* wFlags = CONSOLE_READ_NOREMOVE */
+    ret = WriteConsoleInputW(input_handle, rand_buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected WriteConsoleInputW to return TRUE, got %d\n", ret);
+
+    ret = ReadConsoleInputExW(input_handle, buffer, buf_len, &no_of_events, CONSOLE_READ_NOREMOVE);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputExW to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+    ret = GetNumberOfConsoleInputEvents(input_handle, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected GetNumberOfConsoleInputEvents to return TRUE, got %d\n", ret);
+
+    /* wFlags = CONSOLE_READ_NOWAIT | CONSOLE_READ_NOREMOVE */
+    ret = ReadConsoleInputExW(input_handle, buffer, buf_len, &no_of_events, CONSOLE_READ_NOWAIT | CONSOLE_READ_NOREMOVE);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputExW to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+    ret = GetNumberOfConsoleInputEvents(input_handle, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected GetNumberOfConsoleInputEvents to return TRUE, got %d\n", ret);
+
+}
+
+static void test_ReadConsoleInputExA(HANDLE input_handle)
+{
+
+    const USHORT CONSOLE_READ_NOREMOVE = 0x0001;
+    const USHORT CONSOLE_READ_NOWAIT = 0x0002;
+
+    DWORD no_of_events = 0;
+    INPUT_RECORD buffer[4] = {};
+    INPUT_RECORD rand_buffer[4] =
+        {
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'A', 0x41, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'B', 0x42, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'C', 0x43, {0} } },
+            { .EventType = KEY_EVENT,
+              .Event.KeyEvent = { TRUE, 1, 'D', 0x44, {0} } },
+        };
+    const size_t buf_len = 4;
+    BOOL ret = FALSE;
+
+    /* wFlags = CONSOLE_READ_NOWAIT and empty input buffer */
+    ret = FlushConsoleInputBuffer(input_handle);
+    ok(ret == TRUE, "Expected FlushConsoleInout to return TRUE, got %d\n", ret);
+
+    ret = ReadConsoleInputExA(input_handle, &buffer[0], buf_len, &no_of_events, CONSOLE_READ_NOWAIT);
+    ok(no_of_events == 0, "Expected number of events read to be 0, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputExA to return TRUE, got %d\n", ret);
+
+    /* wFlags = 0 */
+    ret = WriteConsoleInputA(input_handle, rand_buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected WriteConsoleInputA to return TRUE, got %d\n", ret);
+
+    ret = ReadConsoleInputExA(input_handle, buffer, buf_len, &no_of_events, 0);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputExA to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+    ret = GetNumberOfConsoleInputEvents(input_handle, &no_of_events);
+    ok(no_of_events == 0, "Expected number of events read to be 0, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected GetNumberOfConsoleInputEvents to return TRUE, got %d\n", ret);
+
+    /* wFlags = CONSOLE_READ_NOWAIT */
+    ret = WriteConsoleInputA(input_handle, rand_buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected WriteConsoleInputA to return TRUE, got %d\n", ret);
+
+    ret = ReadConsoleInputExA(input_handle, buffer, buf_len, &no_of_events, CONSOLE_READ_NOWAIT);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputExA to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+    /* wFlags = CONSOLE_READ_NOREMOVE */
+    ret = WriteConsoleInputA(input_handle, rand_buffer, buf_len, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected WriteConsoleInputA to return TRUE, got %d\n", ret);
+
+    ret = ReadConsoleInputExA(input_handle, buffer, buf_len, &no_of_events, CONSOLE_READ_NOREMOVE);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputExA to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+    ret = GetNumberOfConsoleInputEvents(input_handle, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected GetNumberOfConsoleInputEvents to return TRUE, got %d\n", ret);
+
+    /* wFlags = CONSOLE_READ_NOWAIT | CONSOLE_READ_NOREMOVE */
+    ret = ReadConsoleInputExA(input_handle, buffer, buf_len, &no_of_events, CONSOLE_READ_NOWAIT | CONSOLE_READ_NOREMOVE);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected ReadConsoleInputExA to return TRUE, got %d\n", ret);
+    ok(memcmp(rand_buffer, buffer, sizeof(buffer)) == 0, "Expected values of memory written and then read to be same");
+
+    ret = GetNumberOfConsoleInputEvents(input_handle, &no_of_events);
+    ok(no_of_events == buf_len, "Expected number of events read to be 4, got %lu", no_of_events);
+    ok(ret == TRUE, "Expected GetNumberOfConsoleInputEvents to return TRUE, got %d\n", ret);
+
+}
+
 static void test_FlushConsoleInputBuffer(HANDLE input, HANDLE output)
 {
     INPUT_RECORD record;
@@ -4312,9 +4632,7 @@ static void test_FreeConsole(HANDLE input, HANDLE orig_output)
     /* Test that our handles are now designaled in the child. */
     SetEvent(parent_event);
 
-    CloseHandle(info.hThread);
-    wait_child_process(info.hProcess);
-    CloseHandle(info.hProcess);
+    wait_child_process(&info);
 
     ret = WriteConsoleInputW(input, &ir, 1, &size);
     ok(ret, "got error %lu\n", GetLastError());
@@ -4622,17 +4940,13 @@ static void test_GetConsoleOriginalTitle(void)
     si.lpTitle = title;
     ret = CreateProcessA(NULL, buf, NULL, NULL, TRUE, CREATE_NEW_CONSOLE, NULL, NULL, &si, &info);
     ok(ret, "CreateProcess failed: %lu\n", GetLastError());
-    CloseHandle(info.hThread);
-    wait_child_process(info.hProcess);
-    CloseHandle(info.hProcess);
+    wait_child_process(&info);
 
     strcat(buf, " empty");
     title[0] = 0;
     ret = CreateProcessA(NULL, buf, NULL, NULL, TRUE, CREATE_NEW_CONSOLE, NULL, NULL, &si, &info);
     ok(ret, "CreateProcess failed: %lu\n", GetLastError());
-    CloseHandle(info.hThread);
-    wait_child_process(info.hProcess);
-    CloseHandle(info.hProcess);
+    wait_child_process(&info);
 }
 
 static void test_GetConsoleTitleA(void)
@@ -4907,10 +5221,7 @@ static void test_AttachConsole(HANDLE console)
     sprintf(buf, "\"%s\" console attach_console %lx", argv[0], GetCurrentProcessId());
     res = CreateProcessA(NULL, buf, NULL, NULL, TRUE, 0, NULL, NULL, &si, &info);
     ok(res, "CreateProcess failed: %lu\n", GetLastError());
-    CloseHandle(info.hThread);
-
-    wait_child_process(info.hProcess);
-    CloseHandle(info.hProcess);
+    wait_child_process(&info);
 
     res = ReadConsoleOutputCharacterA(console, buf, 5, c, &len);
     ok(res, "ReadConsoleOutputCharacterA failed: %lu\n", GetLastError());
@@ -5003,9 +5314,7 @@ static void test_AllocConsole(void)
     sprintf(buf, "\"%s\" console alloc_console", argv[0]);
     res = CreateProcessA(NULL, buf, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, NULL, &si, &info);
     ok(res, "CreateProcess failed: %lu\n", GetLastError());
-    CloseHandle(info.hThread);
-    wait_child_process(info.hProcess);
-    CloseHandle(info.hProcess);
+    wait_child_process(&info);
 
     res = CreatePipe(&pipe_read, &pipe_write, &inheritable_attr, 0);
     ok(res, "CreatePipe failed: %lu\n", GetLastError());
@@ -5014,9 +5323,7 @@ static void test_AllocConsole(void)
     si.hStdError = pipe_write;
     res = CreateProcessA(NULL, buf, NULL, NULL, TRUE, CREATE_NEW_CONSOLE, NULL, NULL, &si, &info);
     ok(res, "CreateProcess failed: %lu\n", GetLastError());
-    CloseHandle(info.hThread);
-    wait_child_process(info.hProcess);
-    CloseHandle(info.hProcess);
+    wait_child_process(&info);
 
     CloseHandle(pipe_read);
     CloseHandle(pipe_write);
@@ -5155,10 +5462,8 @@ static void test_pseudo_console(void)
     ret = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &startup.StartupInfo, &info);
     ok(ret, "CreateProcessW failed: %lu\n", GetLastError());
 
-    CloseHandle(info.hThread);
     HeapFree(GetProcessHeap(), 0, startup.lpAttributeList);
-    wait_child_process(info.hProcess);
-    CloseHandle(info.hProcess);
+    wait_child_process(&info);
 
     pClosePseudoConsole(pseudo_console);
 }
@@ -5997,6 +6302,12 @@ START_TEST(console)
     test_GetNumberOfConsoleInputEvents(hConIn);
     test_WriteConsoleInputA(hConIn);
     test_WriteConsoleInputW(hConIn);
+    test_PeekConsoleInputW(hConIn);
+    test_PeekConsoleInputA(hConIn);
+    test_ReadConsoleInputW(hConIn);
+    test_ReadConsoleInputA(hConIn);
+    test_ReadConsoleInputExW(hConIn);
+    test_ReadConsoleInputExA(hConIn);
     test_FlushConsoleInputBuffer(hConIn, hConOut);
     test_WriteConsoleOutputCharacterA(hConOut);
     test_WriteConsoleOutputCharacterW(hConOut);

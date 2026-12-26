@@ -235,28 +235,15 @@ static const IDOMDocumentTypeVtbl DocumentTypeVtbl = {
     DocumentType_get_internalSubset
 };
 
-static inline DocumentType *DocumentType_from_HTMLDOMNode(HTMLDOMNode *iface)
-{
-    return CONTAINING_RECORD(iface, DocumentType, node);
-}
-
 static inline DocumentType *DocumentType_from_DispatchEx(DispatchEx *iface)
 {
     return CONTAINING_RECORD(iface, DocumentType, node.event_target.dispex);
-}
-
-static HRESULT DocumentType_clone(HTMLDOMNode *iface, nsIDOMNode *nsnode, HTMLDOMNode **ret)
-{
-    DocumentType *This = DocumentType_from_HTMLDOMNode(iface);
-
-    return create_doctype_node(This->node.doc, nsnode, ret);
 }
 
 static const cpc_entry_t DocumentType_cpc[] = {{NULL}};
 
 static const NodeImplVtbl DocumentTypeImplVtbl = {
     .cpc_entries           = DocumentType_cpc,
-    .clone                 = DocumentType_clone
 };
 
 static void *DocumentType_query_interface(DispatchEx *dispex, REFIID riid)
@@ -626,21 +613,19 @@ static HRESULT WINAPI HTMLDocument_get_anchors(IHTMLDocument2 *iface, IHTMLEleme
         return E_UNEXPECTED;
     }
 
-    if(!This->html_document) {
-        FIXME("Not implemented for XML document\n");
-        return E_NOTIMPL;
+    if(This->html_document) {
+        nsres = nsIDOMHTMLDocument_GetAnchors(This->html_document, &nscoll);
+        if(NS_FAILED(nsres)) {
+            ERR("GetAnchors failed: %08lx\n", nsres);
+            return E_FAIL;
+        }
+    }else {
+        FIXME("Not implemented for XML document, returning empty list\n");
     }
 
-    nsres = nsIDOMHTMLDocument_GetAnchors(This->html_document, &nscoll);
-    if(NS_FAILED(nsres)) {
-        ERR("GetAnchors failed: %08lx\n", nsres);
-        return E_FAIL;
-    }
-
-    if(nscoll) {
-        *p = create_collection_from_htmlcol(nscoll, &This->node.event_target.dispex);
+    *p = create_collection_from_htmlcol(nscoll, &This->node.event_target.dispex);
+    if(nscoll)
         nsIDOMHTMLCollection_Release(nscoll);
-    }
 
     return S_OK;
 }
@@ -663,6 +648,11 @@ static HRESULT WINAPI HTMLDocument_put_title(IHTMLDocument2 *iface, BSTR v)
     nsAString_Finish(&nsstr);
     if(NS_FAILED(nsres))
         ERR("SetTitle failed: %08lx\n", nsres);
+
+    if(This->doc_obj)
+        call_property_onchanged(&This->doc_obj->cp_container, DISPID_IHTMLDOCUMENT2_TITLE);
+    else
+        call_property_onchanged(&This->cp_container, DISPID_IHTMLDOCUMENT2_TITLE);
 
     return S_OK;
 }
@@ -723,7 +713,7 @@ static HRESULT WINAPI HTMLDocument_get_scripts(IHTMLDocument2 *iface, IHTMLEleme
 
     nsres = nsIDOMHTMLDocument_GetScripts(This->html_document, &nscoll);
     if(NS_FAILED(nsres)) {
-        ERR("GetImages failed: %08lx\n", nsres);
+        ERR("GetScripts failed: %08lx\n", nsres);
         return E_FAIL;
     }
 
@@ -838,15 +828,42 @@ static HRESULT WINAPI HTMLDocument_get_plugins(IHTMLDocument2 *iface, IHTMLEleme
 static HRESULT WINAPI HTMLDocument_put_alinkColor(IHTMLDocument2 *iface, VARIANT v)
 {
     HTMLDocumentNode *This = impl_from_IHTMLDocument2(iface);
-    FIXME("(%p)->(%s)\n", This, debugstr_variant(&v));
-    return E_NOTIMPL;
+    nsAString nsstr;
+    nsresult nsres;
+    HRESULT hres;
+
+    TRACE("(%p)->(%s)\n", This, debugstr_variant(&v));
+
+    if(!This->html_document) {
+        FIXME("Not implemented for XML document\n");
+        return E_NOTIMPL;
+    }
+
+    hres = variant_to_nsstr(&v, FALSE, &nsstr);
+    if(FAILED(hres))
+        return hres;
+
+    nsres = nsIDOMHTMLDocument_SetAlinkColor(This->html_document, &nsstr);
+    nsAString_Finish(&nsstr);
+    return map_nsresult(nsres);
 }
 
 static HRESULT WINAPI HTMLDocument_get_alinkColor(IHTMLDocument2 *iface, VARIANT *p)
 {
     HTMLDocumentNode *This = impl_from_IHTMLDocument2(iface);
-    FIXME("(%p)->(%p)\n", This, p);
-    return E_NOTIMPL;
+    nsAString nsstr;
+    nsresult nsres;
+
+    TRACE("(%p)->(%p)\n", This, p);
+
+    if(!This->html_document) {
+        FIXME("Not implemented for XML document\n");
+        return E_NOTIMPL;
+    }
+
+    nsAString_Init(&nsstr, NULL);
+    nsres = nsIDOMHTMLDocument_GetAlinkColor(This->html_document, &nsstr);
+    return return_nsstr_variant(nsres, &nsstr, NSSTR_COLOR, p);
 }
 
 static HRESULT WINAPI HTMLDocument_put_bgColor(IHTMLDocument2 *iface, VARIANT v)
@@ -929,29 +946,83 @@ static HRESULT WINAPI HTMLDocument_get_fgColor(IHTMLDocument2 *iface, VARIANT *p
 static HRESULT WINAPI HTMLDocument_put_linkColor(IHTMLDocument2 *iface, VARIANT v)
 {
     HTMLDocumentNode *This = impl_from_IHTMLDocument2(iface);
-    FIXME("(%p)->(%s)\n", This, debugstr_variant(&v));
-    return E_NOTIMPL;
+    nsAString nsstr;
+    nsresult nsres;
+    HRESULT hres;
+
+    TRACE("(%p)->(%s)\n", This, debugstr_variant(&v));
+
+    if(!This->html_document) {
+        FIXME("Not implemented for XML document\n");
+        return E_NOTIMPL;
+    }
+
+    hres = variant_to_nsstr(&v, FALSE, &nsstr);
+    if(FAILED(hres))
+        return hres;
+
+    nsres = nsIDOMHTMLDocument_SetLinkColor(This->html_document, &nsstr);
+    nsAString_Finish(&nsstr);
+    return map_nsresult(nsres);
 }
 
 static HRESULT WINAPI HTMLDocument_get_linkColor(IHTMLDocument2 *iface, VARIANT *p)
 {
     HTMLDocumentNode *This = impl_from_IHTMLDocument2(iface);
-    FIXME("(%p)->(%p)\n", This, p);
-    return E_NOTIMPL;
+    nsAString nsstr;
+    nsresult nsres;
+
+    TRACE("(%p)->(%p)\n", This, p);
+
+    if(!This->html_document) {
+        FIXME("Not implemented for XML document\n");
+        return E_NOTIMPL;
+    }
+
+    nsAString_Init(&nsstr, NULL);
+    nsres = nsIDOMHTMLDocument_GetLinkColor(This->html_document, &nsstr);
+    return return_nsstr_variant(nsres, &nsstr, NSSTR_COLOR, p);
 }
 
 static HRESULT WINAPI HTMLDocument_put_vlinkColor(IHTMLDocument2 *iface, VARIANT v)
 {
     HTMLDocumentNode *This = impl_from_IHTMLDocument2(iface);
-    FIXME("(%p)->(%s)\n", This, debugstr_variant(&v));
-    return E_NOTIMPL;
+    nsAString nsstr;
+    nsresult nsres;
+    HRESULT hres;
+
+    TRACE("(%p)->(%s)\n", This, debugstr_variant(&v));
+
+    if(!This->html_document) {
+        FIXME("Not implemented for XML document\n");
+        return E_NOTIMPL;
+    }
+
+    hres = variant_to_nsstr(&v, FALSE, &nsstr);
+    if(FAILED(hres))
+        return hres;
+
+    nsres = nsIDOMHTMLDocument_SetVlinkColor(This->html_document, &nsstr);
+    nsAString_Finish(&nsstr);
+    return map_nsresult(nsres);
 }
 
 static HRESULT WINAPI HTMLDocument_get_vlinkColor(IHTMLDocument2 *iface, VARIANT *p)
 {
     HTMLDocumentNode *This = impl_from_IHTMLDocument2(iface);
-    FIXME("(%p)->(%p)\n", This, p);
-    return E_NOTIMPL;
+    nsAString nsstr;
+    nsresult nsres;
+
+    TRACE("(%p)->(%p)\n", This, p);
+
+    if(!This->html_document) {
+        FIXME("Not implemented for XML document\n");
+        return E_NOTIMPL;
+    }
+
+    nsAString_Init(&nsstr, NULL);
+    nsres = nsIDOMHTMLDocument_GetVlinkColor(This->html_document, &nsstr);
+    return return_nsstr_variant(nsres, &nsstr, NSSTR_COLOR, p);
 }
 
 static HRESULT WINAPI HTMLDocument_get_referrer(IHTMLDocument2 *iface, BSTR *p)
@@ -1201,6 +1272,7 @@ static HRESULT WINAPI HTMLDocument_get_mimeType(IHTMLDocument2 *iface, BSTR *p)
     nsAString nsstr;
     nsresult nsres;
     HRESULT hres;
+    size_t len;
 
     TRACE("(%p)->(%p)\n", This, p);
 
@@ -1215,6 +1287,12 @@ static HRESULT WINAPI HTMLDocument_get_mimeType(IHTMLDocument2 *iface, BSTR *p)
         return map_nsresult(nsres);
 
     nsAString_GetData(&nsstr, &content_type);
+
+    /* Unknown content types with +xml are reported as XML */
+    if((len = wcslen(content_type)) >= 4 && !memcmp(content_type + len - 4, L"+xml", 4 * sizeof(WCHAR)) &&
+       wcscmp(content_type, L"application/xhtml+xml") && wcscmp(content_type, L"image/svg+xml"))
+        content_type = L"text/xml";
+
     hres = get_mime_type_display_name(content_type, p);
     nsAString_Finish(&nsstr);
     return hres;
@@ -1384,6 +1462,8 @@ static HRESULT WINAPI HTMLDocument_open(IHTMLDocument2 *iface, BSTR url, VARIANT
        || V_VT(&features) != VT_ERROR || V_VT(&replace) != VT_ERROR)
         FIXME("unsupported args\n");
 
+    nsIDOMHTMLDocument_Close(This->html_document);
+
     nsres = nsIDOMHTMLDocument_Open(This->html_document, NULL, NULL, NULL,
             get_context_from_document(This->dom_document), 0, &tmp);
     if(NS_FAILED(nsres)) {
@@ -1393,6 +1473,11 @@ static HRESULT WINAPI HTMLDocument_open(IHTMLDocument2 *iface, BSTR url, VARIANT
 
     if(tmp)
         nsISupports_Release(tmp);
+
+    /* Open resets all document event handlers. Reflect this in the DOM event target and reinitialize
+     * our Gecko listeners. */
+    release_event_target(&This->node.event_target);
+    doc_init_events(This);
 
     *pomWindowResult = (IDispatch*)&This->window->base.outer_window->base.IHTMLWindow2_iface;
     IHTMLWindow2_AddRef(&This->window->base.outer_window->base.IHTMLWindow2_iface);
@@ -2638,7 +2723,7 @@ static HRESULT WINAPI HTMLDocument3_getElementsByTagName(IHTMLDocument3 *iface, 
         nsres = nsIDOMDocument_GetElementsByTagName(This->dom_document, &id_str, &nslist);
         nsAString_Finish(&id_str);
         if(FAILED(nsres)) {
-            ERR("GetElementByName failed: %08lx\n", nsres);
+            ERR("GetElementsByTagName failed: %08lx\n", nsres);
             return E_FAIL;
         }
     }else {
@@ -3040,7 +3125,7 @@ static HRESULT WINAPI HTMLDocument5_createComment(IHTMLDocument5 *iface, BSTR bs
     nsres = nsIDOMDocument_CreateComment(This->dom_document, &str, &nscomment);
     nsAString_Finish(&str);
     if(NS_FAILED(nsres)) {
-        ERR("CreateTextNode failed: %08lx\n", nsres);
+        ERR("CreateComment failed: %08lx\n", nsres);
         return E_FAIL;
     }
 
@@ -3452,13 +3537,35 @@ static HRESULT WINAPI HTMLDocument7_createElement(IHTMLDocument7 *iface, BSTR bs
     return IHTMLDocument2_createElement(&This->IHTMLDocument2_iface, bstrTag, newElem);
 }
 
-static HRESULT WINAPI HTMLDocument7_createAttribute(IHTMLDocument7 *iface, BSTR bstrAttrName, IHTMLDOMAttribute **ppAttribute)
+static HRESULT WINAPI HTMLDocument7_createAttribute(IHTMLDocument7 *iface, BSTR name, IHTMLDOMAttribute **p)
 {
     HTMLDocumentNode *This = impl_from_IHTMLDocument7(iface);
+    HTMLDOMAttribute *attr;
+    nsIDOMAttr *nsattr;
+    nsAString nsstr;
+    nsresult nsres;
+    HRESULT hres;
 
-    TRACE("(%p)->(%s %p)\n", This, debugstr_w(bstrAttrName), ppAttribute);
+    TRACE("(%p)->(%s %p)\n", This, debugstr_w(name), p);
 
-    return IHTMLDocument5_createAttribute(&This->IHTMLDocument5_iface, bstrAttrName, ppAttribute);
+    if(!This->dom_document) {
+        FIXME("NULL dom_document\n");
+        return E_FAIL;
+    }
+
+    nsAString_InitDepend(&nsstr, name);
+    nsres = nsIDOMDocument_CreateAttribute(This->dom_document, &nsstr, &nsattr);
+    nsAString_Finish(&nsstr);
+    if(NS_FAILED(nsres))
+        return map_nsresult(nsres);
+
+    hres = create_attr_node(This, nsattr, &attr);
+    nsIDOMAttr_Release(nsattr);
+    if(FAILED(hres))
+        return hres;
+
+    *p = &attr->IHTMLDOMAttribute_iface;
+    return S_OK;
 }
 
 static HRESULT WINAPI HTMLDocument7_getElementsByClassName(IHTMLDocument7 *iface, BSTR v, IHTMLElementCollection **pel)
@@ -4966,43 +5073,91 @@ static const IMarkupServicesVtbl MarkupServicesVtbl = {
 };
 
 /**********************************************************
- * IMarkupContainer implementation
+ * IMarkupContainer2 implementation
  */
-static inline HTMLDocumentNode *impl_from_IMarkupContainer(IMarkupContainer *iface)
+static inline HTMLDocumentNode *impl_from_IMarkupContainer2(IMarkupContainer2 *iface)
 {
-    return CONTAINING_RECORD(iface, HTMLDocumentNode, IMarkupContainer_iface);
+    return CONTAINING_RECORD(iface, HTMLDocumentNode, IMarkupContainer2_iface);
 }
 
-static HRESULT WINAPI MarkupContainer_QueryInterface(IMarkupContainer *iface, REFIID riid, void **ppvObject)
+static HRESULT WINAPI MarkupContainer2_QueryInterface(IMarkupContainer2 *iface, REFIID riid, void **ppvObject)
 {
-    HTMLDocumentNode *This = impl_from_IMarkupContainer(iface);
+    HTMLDocumentNode *This = impl_from_IMarkupContainer2(iface);
     return IHTMLDOMNode_QueryInterface(&This->node.IHTMLDOMNode_iface, riid, ppvObject);
 }
 
-static ULONG WINAPI MarkupContainer_AddRef(IMarkupContainer *iface)
+static ULONG WINAPI MarkupContainer2_AddRef(IMarkupContainer2 *iface)
 {
-    HTMLDocumentNode *This = impl_from_IMarkupContainer(iface);
+    HTMLDocumentNode *This = impl_from_IMarkupContainer2(iface);
     return IHTMLDOMNode_AddRef(&This->node.IHTMLDOMNode_iface);
 }
 
-static ULONG WINAPI MarkupContainer_Release(IMarkupContainer *iface)
+static ULONG WINAPI MarkupContainer2_Release(IMarkupContainer2 *iface)
 {
-    HTMLDocumentNode *This = impl_from_IMarkupContainer(iface);
+    HTMLDocumentNode *This = impl_from_IMarkupContainer2(iface);
     return IHTMLDOMNode_Release(&This->node.IHTMLDOMNode_iface);
 }
 
-static HRESULT WINAPI MarkupContainer_OwningDoc(IMarkupContainer *iface, IHTMLDocument2 **ppDoc)
+static HRESULT WINAPI MarkupContainer2_OwningDoc(IMarkupContainer2 *iface, IHTMLDocument2 **ppDoc)
 {
-    HTMLDocumentNode *This = impl_from_IMarkupContainer(iface);
+    HTMLDocumentNode *This = impl_from_IMarkupContainer2(iface);
     FIXME("(%p)->(%p)\n", This, ppDoc);
     return E_NOTIMPL;
 }
 
-static const IMarkupContainerVtbl MarkupContainerVtbl = {
-    MarkupContainer_QueryInterface,
-    MarkupContainer_AddRef,
-    MarkupContainer_Release,
-    MarkupContainer_OwningDoc
+static HRESULT WINAPI MarkupContainer2_CreateChangeLog(IMarkupContainer2 *iface, IHTMLChangeSink *pChangeSink, IHTMLChangeLog **ppChangeLog, BOOL fforward, BOOL fBackward)
+{
+    HTMLDocumentNode *This = impl_from_IMarkupContainer2(iface);
+    FIXME("(%p)->(%p %p %d %d)\n", This, pChangeSink, ppChangeLog, fforward, fBackward);
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI MarkupContainer2_RegisterForDirtyRange(IMarkupContainer2 *iface, IHTMLChangeSink *pChangeSink, DWORD *pdwCookie)
+{
+    HTMLDocumentNode *This = impl_from_IMarkupContainer2(iface);
+    FIXME("(%p)->(%p %p)\n", This, pChangeSink, pdwCookie);
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI MarkupContainer2_UnRegisterForDirtyRange(IMarkupContainer2 *iface, DWORD dwCookie)
+{
+    HTMLDocumentNode *This = impl_from_IMarkupContainer2(iface);
+    FIXME("(%p)->(%08lx)\n", This, dwCookie);
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI MarkupContainer2_GetAndClearDirtyRange(IMarkupContainer2 *iface, DWORD dwCookie, IMarkupPointer *pIPointerBegin, IMarkupPointer *pIPointerEnd)
+{
+    HTMLDocumentNode *This = impl_from_IMarkupContainer2(iface);
+    FIXME("(%p)->(%08lx %p %p)\n", This, dwCookie, pIPointerBegin, pIPointerEnd);
+    return E_NOTIMPL;
+}
+
+static LONG WINAPI MarkupContainer2_GetVersionNumber(IMarkupContainer2 *iface)
+{
+    HTMLDocumentNode *This = impl_from_IMarkupContainer2(iface);
+    FIXME("(%p)\n", This);
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI MarkupContainer2_GetMasterElement(IMarkupContainer2 *iface, IHTMLElement **ppElementMaster)
+{
+    HTMLDocumentNode *This = impl_from_IMarkupContainer2(iface);
+    FIXME("(%p)->(%p)\n", This, ppElementMaster);
+    return E_NOTIMPL;
+}
+
+static const IMarkupContainer2Vtbl MarkupContainer2Vtbl = {
+    MarkupContainer2_QueryInterface,
+    MarkupContainer2_AddRef,
+    MarkupContainer2_Release,
+    MarkupContainer2_OwningDoc,
+    MarkupContainer2_CreateChangeLog,
+    MarkupContainer2_RegisterForDirtyRange,
+    MarkupContainer2_UnRegisterForDirtyRange,
+    MarkupContainer2_GetAndClearDirtyRange,
+    MarkupContainer2_GetVersionNumber,
+    MarkupContainer2_GetMasterElement
 };
 
 /**********************************************************
@@ -5250,8 +5405,8 @@ static void *HTMLDocumentNode_query_interface(DispatchEx *dispex, REFIID riid)
         return &This->IProvideMultipleClassInfo_iface;
     if(IsEqualGUID(&IID_IMarkupServices, riid))
         return &This->IMarkupServices_iface;
-    if(IsEqualGUID(&IID_IMarkupContainer, riid))
-        return &This->IMarkupContainer_iface;
+    if(IsEqualGUID(&IID_IMarkupContainer, riid) || IsEqualGUID(&IID_IMarkupContainer2, riid))
+        return &This->IMarkupContainer2_iface;
     if(IsEqualGUID(&IID_IDisplayServices, riid))
         return &This->IDisplayServices_iface;
     if(IsEqualGUID(&IID_IDocumentRange, riid))
@@ -5542,7 +5697,7 @@ static HTMLInnerWindow *HTMLDocumentNode_get_script_global(DispatchEx *dispex, d
     if(This->node.vtbl != &HTMLDocumentNodeImplVtbl)
         *dispex_data = &DocumentFragment_dispex;
     else
-        *dispex_data = This->document_mode < COMPAT_MODE_IE11 ? &Document_dispex : &HTMLDocument_dispex;
+        *dispex_data = This->document_mode < COMPAT_MODE_IE11 ? &Document_dispex : This->html_document ? &HTMLDocument_dispex : &XMLDocument_dispex;
     return This->script_global;
 }
 
@@ -5764,7 +5919,7 @@ dispex_static_data_t Document_dispex = {
     .disp_tid     = DispHTMLDocument_tid,
     .iface_tids   = HTMLDocumentNode_iface_tids,
     .init_info    = HTMLDocumentNode_init_dispex_info,
-    .js_flags     = HOSTOBJ_VOLATILE_FILL,
+    .js_flags     = HOSTOBJ_VOLATILE_FILL | HOSTOBJ_VOLATILE_PROPS,
 };
 
 dispex_static_data_t HTMLDocument_dispex = {
@@ -5774,7 +5929,18 @@ dispex_static_data_t HTMLDocument_dispex = {
     .disp_tid     = DispHTMLDocument_tid,
     .iface_tids   = HTMLDocumentNode_iface_tids,
     .init_info    = HTMLDocumentNode_init_dispex_info,
-    .js_flags     = HOSTOBJ_VOLATILE_FILL,
+    .js_flags     = HOSTOBJ_VOLATILE_FILL | HOSTOBJ_VOLATILE_PROPS,
+    .min_compat_mode = COMPAT_MODE_IE11,
+};
+
+dispex_static_data_t XMLDocument_dispex = {
+    .id           = OBJID_XMLDocument,
+    .prototype_id = OBJID_Document,
+    .vtbl         = &HTMLDocument_event_target_vtbl.dispex_vtbl,
+    .disp_tid     = DispHTMLDocument_tid,
+    .iface_tids   = HTMLDocumentNode_iface_tids,
+    .init_info    = HTMLDocumentNode_init_dispex_info,
+    .js_flags     = HOSTOBJ_VOLATILE_FILL | HOSTOBJ_VOLATILE_PROPS,
     .min_compat_mode = COMPAT_MODE_IE11,
 };
 
@@ -5797,7 +5963,7 @@ static HTMLDocumentNode *alloc_doc_node(HTMLDocumentObj *doc_obj, HTMLInnerWindo
     doc->ISupportErrorInfo_iface.lpVtbl = &SupportErrorInfoVtbl;
     doc->IProvideMultipleClassInfo_iface.lpVtbl = &ProvideMultipleClassInfoVtbl;
     doc->IMarkupServices_iface.lpVtbl = &MarkupServicesVtbl;
-    doc->IMarkupContainer_iface.lpVtbl = &MarkupContainerVtbl;
+    doc->IMarkupContainer2_iface.lpVtbl = &MarkupContainer2Vtbl;
     doc->IDisplayServices_iface.lpVtbl = &DisplayServicesVtbl;
     doc->IDocumentRange_iface.lpVtbl = &DocumentRangeVtbl;
 
@@ -5829,6 +5995,7 @@ static HTMLDocumentNode *alloc_doc_node(HTMLDocumentObj *doc_obj, HTMLInnerWindo
 HRESULT create_document_node(nsIDOMDocument *nsdoc, GeckoBrowser *browser, HTMLInnerWindow *window,
                              HTMLInnerWindow *script_global, compat_mode_t parent_mode, HTMLDocumentNode **ret)
 {
+    dispex_static_data_t *dispex = &XMLDocument_dispex;
     HTMLDocumentObj *doc_obj = browser->doc;
     HTMLDocumentNode *doc;
 
@@ -5849,12 +6016,13 @@ HRESULT create_document_node(nsIDOMDocument *nsdoc, GeckoBrowser *browser, HTMLI
     if(NS_SUCCEEDED(nsIDOMDocument_QueryInterface(nsdoc, &IID_nsIDOMHTMLDocument, (void**)&doc->html_document))) {
         doc->dom_document = (nsIDOMDocument*)doc->html_document;
         nsIDOMHTMLDocument_Release(doc->html_document);
+        dispex = &HTMLDocument_dispex;
     }else {
         doc->dom_document = nsdoc;
         doc->html_document = NULL;
     }
 
-    HTMLDOMNode_Init(doc, &doc->node, (nsIDOMNode*)doc->dom_document, &HTMLDocument_dispex);
+    HTMLDOMNode_Init(doc, &doc->node, (nsIDOMNode*)doc->dom_document, dispex);
 
     init_document_mutation(doc);
     doc_init_events(doc);
@@ -5875,6 +6043,10 @@ HRESULT create_document_node(nsIDOMDocument *nsdoc, GeckoBrowser *browser, HTMLI
             ERR("SetDesignMode failed: %08lx\n", nsres);
     }
 
+    /* make sure dispex info is initialized for the prototype */
+    if(parent_mode >= COMPAT_MODE_IE9 && !window)
+        dispex_compat_mode(&doc->node.event_target.dispex);
+
     *ret = doc;
     return S_OK;
 }
@@ -5890,8 +6062,10 @@ static void DocumentFragment_init_dispex_info(dispex_data_t *info, compat_mode_t
     if(mode < COMPAT_MODE_IE9) {
         HTMLDocumentNode_init_dispex_info(info, mode);
         dispex_info_add_interface(info, IHTMLDocument5_tid, NULL);
-    } else if(mode < COMPAT_MODE_IE11) {
-        dispex_info_add_dispids(info, IHTMLDocument3_tid, document3_dispids);
+    } else {
+        HTMLDOMNode_init_dispex_info(info, mode);
+        if(mode < COMPAT_MODE_IE11)
+            dispex_info_add_dispids(info, IHTMLDocument3_tid, document3_dispids);
     }
 }
 
@@ -5908,7 +6082,7 @@ dispex_static_data_t DocumentFragment_dispex = {
     .disp_tid     = DispHTMLDocument_tid,
     .iface_tids   = DocumentFragment_iface_tids,
     .init_info    = DocumentFragment_init_dispex_info,
-    .js_flags     = HOSTOBJ_VOLATILE_FILL,
+    .js_flags     = HOSTOBJ_VOLATILE_FILL | HOSTOBJ_VOLATILE_PROPS,
 };
 
 static HRESULT create_document_fragment(nsIDOMNode *nsnode, HTMLDocumentNode *doc_node, HTMLDocumentNode **ret)

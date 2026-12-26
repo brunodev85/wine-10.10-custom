@@ -125,7 +125,7 @@ static const D3DXCONSTANT_DESC ctab_matrices_expected[] = {
 
 static const DWORD ctab_matrices2[] = {
     0xfffe0200,                                                             /* vs_2_0                        */
-    0x0058fffe, FCC_CTAB,                                                   /* CTAB comment                  */
+    0x004efffe, FCC_CTAB,                                                   /* CTAB comment                  */
     0x0000001c, 0x0000012b, 0xfffe0200, 0x00000006, 0x0000001c, 0x00000100, /* Header                        */
     0x00000124,
     0x00000094, 0x00070002, 0x00000003, 0x0000009c, 0x00000000,             /* Constant 1 desc (c2x3)        */
@@ -194,7 +194,7 @@ static const D3DXCONSTANT_DESC ctab_arrays_expected[] = {
 
 static const DWORD ctab_with_default_values[] = {
     0xfffe0200,                                                 /* vs_2_0 */
-    0x007bfffe, FCC_CTAB,                                       /* CTAB comment */
+    0x0071fffe, FCC_CTAB,                                       /* CTAB comment */
     0x0000001c, 0x000001b7, 0xfffe0200, 0x00000005, 0x0000001c, /* header */
     0x00000100, 0x000001b0,
     0x00000080, 0x00080002, 0x00000003, 0x00000084, 0x00000094, /* constant 1 desc (arr) */
@@ -6639,11 +6639,13 @@ static void test_shader_semantics(void)
     },
     invalid_2[] =
     {
-        0xfffe0400
+        0xfffe0400,
+        0x0000ffff
     },
     invalid_3[] =
     {
-        0xfffe0000
+        0xfffe0000,
+        0x0000ffff
     },
     vs_1_1[] =
     {
@@ -6747,6 +6749,8 @@ static void test_shader_semantics(void)
     unsigned int i, j;
     HRESULT hr;
 
+    hr = D3DXGetShaderInputSemantics(NULL, NULL, NULL);
+    ok(hr == D3DERR_INVALIDCALL, "Unexpected hr %#lx.\n", hr);
     hr = D3DXGetShaderInputSemantics(invalid_1, NULL, NULL);
     ok(hr == D3DXERR_INVALIDDATA, "Unexpected hr %#lx.\n", hr);
     hr = D3DXGetShaderInputSemantics(invalid_2, NULL, NULL);

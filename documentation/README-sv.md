@@ -1,7 +1,7 @@
 ## INLEDNING
 
 Wine är ett program som gör det möjligt att köra Windows-program
-(inkluderat DOS, Windows 3.x, Win32 och Win64) i Unix. Det består av en
+(inkluderat Windows 3.x, Win32 och Win64) i Unix. Det består av en
 programstartare som startar och kör Windows-programfiler, samt ett
 bibliotek (kallat Winelib) som implementerar Windows API-anrop med hjälp
 av motsvarande Unix-, X11- eller Mac-anrop. Biblioteket kan också användas
@@ -45,7 +45,7 @@ För att kompilera och köra Wine krävs ett av följande:
 - FreeBSD 12.4 eller senare
 - Solaris x86 9 eller senare
 - NetBSD-current
-- macOS 10.12 eller senare
+- macOS 10.15 eller senare
 
 Wine kräver stöd för trådar på kernelnivå, och därför är det bara
 operativsystemen ovan som stöds. Andra operativsystem som

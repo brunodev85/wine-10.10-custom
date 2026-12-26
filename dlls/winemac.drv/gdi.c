@@ -24,9 +24,7 @@
 #endif
 
 #include "config.h"
-
 #include "macdrv.h"
-#include "winreg.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 
@@ -46,10 +44,9 @@ static inline MACDRV_PDEVICE *get_macdrv_dev(PHYSDEV dev)
 static CGRect desktop_rect;     /* virtual desktop rectangle */
 static int horz_size;           /* horz. size of screen in millimeters */
 static int vert_size;           /* vert. size of screen in millimeters */
-static int bits_per_pixel;      /* pixel depth of screen */
-static int device_data_valid;   /* do the above variables have up-to-date values? */
+static bool device_data_valid;  /* do the above variables have up-to-date values? */
 
-int retina_on = FALSE;
+bool retina_on = false;
 
 static pthread_mutex_t device_data_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -112,7 +109,6 @@ static void device_init(void)
 {
     CGDirectDisplayID mainDisplay = CGMainDisplayID();
     CGSize size_mm = CGDisplayScreenSize(mainDisplay);
-    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(mainDisplay);
 
     check_retina_status();
 
@@ -120,35 +116,16 @@ static void device_init(void)
     horz_size = size_mm.width;
     vert_size = size_mm.height;
 
-    bits_per_pixel = 32;
-    if (mode)
-    {
-        CFStringRef pixelEncoding = CGDisplayModeCopyPixelEncoding(mode);
-
-        if (pixelEncoding)
-        {
-            if (CFEqual(pixelEncoding, CFSTR(IO32BitDirectPixels)))
-                bits_per_pixel = 32;
-            else if (CFEqual(pixelEncoding, CFSTR(IO16BitDirectPixels)))
-                bits_per_pixel = 16;
-            else if (CFEqual(pixelEncoding, CFSTR(IO8BitIndexedPixels)))
-                bits_per_pixel = 8;
-            CFRelease(pixelEncoding);
-        }
-
-        CGDisplayModeRelease(mode);
-    }
-
     compute_desktop_rect();
 
-    device_data_valid = TRUE;
+    device_data_valid = true;
 }
 
 
 void macdrv_reset_device_metrics(void)
 {
     pthread_mutex_lock(&device_data_mutex);
-    device_data_valid = FALSE;
+    device_data_valid = false;
     pthread_mutex_unlock(&device_data_mutex);
 }
 
@@ -174,9 +151,6 @@ static BOOL macdrv_CreateDC(PHYSDEV *pdev, LPCWSTR device, LPCWSTR output, const
 {
     MACDRV_PDEVICE *physDev = create_mac_physdev();
 
-    TRACE("pdev %p hdc %p device %s output %s initData %p\n", pdev,
-          (*pdev)->hdc, debugstr_w(device), debugstr_w(output), initData);
-
     if (!physDev) return FALSE;
 
     push_dc_driver(pdev, &physDev->dev, &macdrv_funcs.dc_funcs);
@@ -190,9 +164,6 @@ static BOOL macdrv_CreateDC(PHYSDEV *pdev, LPCWSTR device, LPCWSTR output, const
 static BOOL macdrv_CreateCompatibleDC(PHYSDEV orig, PHYSDEV *pdev)
 {
     MACDRV_PDEVICE *physDev = create_mac_physdev();
-
-    TRACE("orig %p orig->hdc %p pdev %p pdev->hdc %p\n", orig, (orig ? orig->hdc : NULL), pdev,
-          ((pdev && *pdev) ? (*pdev)->hdc : NULL));
 
     if (!physDev) return FALSE;
 
@@ -208,8 +179,6 @@ static BOOL macdrv_DeleteDC(PHYSDEV dev)
 {
     MACDRV_PDEVICE *physDev = get_macdrv_dev(dev);
 
-    TRACE("hdc %p\n", dev->hdc);
-
     free(physDev);
     return TRUE;
 }
@@ -222,36 +191,22 @@ static INT macdrv_GetDeviceCaps(PHYSDEV dev, INT cap)
 {
     INT ret;
 
-    pthread_mutex_lock(&device_data_mutex);
-
-    if (!device_data_valid) device_init();
-
     switch(cap)
     {
     case HORZSIZE:
-        ret = horz_size;
-        break;
     case VERTSIZE:
-        ret = vert_size;
-        break;
-    case BITSPIXEL:
-        ret = bits_per_pixel;
-        break;
-    case HORZRES:
-    case VERTRES:
-    default:
+        pthread_mutex_lock(&device_data_mutex);
+
+        if (!device_data_valid) device_init();
+        ret = cap == HORZSIZE ? horz_size : vert_size;
+
         pthread_mutex_unlock(&device_data_mutex);
-        dev = GET_NEXT_PHYSDEV( dev, pGetDeviceCaps );
-        ret = dev->funcs->pGetDeviceCaps( dev, cap );
-        if ((cap == HORZRES || cap == VERTRES) && retina_on)
-            ret *= 2;
+        TRACE("cap %d -> %d\n", cap, ret);
         return ret;
+    default:
+        dev = GET_NEXT_PHYSDEV( dev, pGetDeviceCaps );
+        return dev->funcs->pGetDeviceCaps( dev, cap );
     }
-
-    TRACE("cap %d -> %d\n", cap, ret);
-
-    pthread_mutex_unlock(&device_data_mutex);
-    return ret;
 }
 
 
@@ -301,13 +256,15 @@ static const struct user_driver_funcs macdrv_funcs =
     .pUpdateClipboard = macdrv_UpdateClipboard,
     .pUpdateLayeredWindow = macdrv_UpdateLayeredWindow,
     .pVkKeyScanEx = macdrv_VkKeyScanEx,
-    .pImeProcessKey = macdrv_ImeProcessKey,
+    .pImeToAsciiEx = macdrv_ImeToAsciiEx,
     .pNotifyIMEStatus = macdrv_NotifyIMEStatus,
     .pSetIMECompositionRect = macdrv_SetIMECompositionRect,
     .pWindowMessage = macdrv_WindowMessage,
     .pWindowPosChanged = macdrv_WindowPosChanged,
     .pWindowPosChanging = macdrv_WindowPosChanging,
     .pGetWindowStyleMasks = macdrv_GetWindowStyleMasks,
+    .pCreateClientSurface = macdrv_CreateClientSurface,
+    .pCreateD3DKMTResource = macdrv_CreateD3DKMTResource,
     .pCreateWindowSurface = macdrv_CreateWindowSurface,
     .pVulkanInit = macdrv_VulkanInit,
     .pOpenGLInit = macdrv_OpenGLInit,

@@ -309,9 +309,6 @@ extern "C" {
 #define ComboBox_InsertString(hwndCtl, index, lpsz) \
 	((int)SendMessage((hwndCtl), CB_INSERTSTRING, (WPARAM)(int)(index), (LPARAM)(LPCTSTR)(lpsz)))
 
-#define ComboBox_LimitText(hwndCtl, cchLimit) \
-	((int)SendMessage((hwndCtl), CB_LIMITTEXT, (WPARAM)(int)(cchLimit), 0L))
-
 #define ComboBox_ResetContent(hwndCtl) \
 	((int)SendMessage((hwndCtl), CB_RESETCONTENT, 0L, 0L))
 
@@ -1327,7 +1324,7 @@ extern "C" {
 
 /* BOOL Cls_OnDeviceChange(HWND hwnd, UINT uEvent, DWORD dwEventData) */
 #define HANDLE_WM_DEVICECHANGE(hwnd, wParam, lParam, fn) \
-    (LRESULT)(DWORD)(BOOL)(fn)((hwnd), (UINT)(wParam), (DWORD)(wParam))
+    (LRESULT)(DWORD)(BOOL)(fn)((hwnd), (UINT)(wParam), (DWORD)(lParam))
 #define FORWARD_WM_DEVICECHANGE(hwnd, uEvent, dwEventData, fn) \
     (BOOL)(DWORD)(fn)((hwnd), WM_DEVICECHANGE, (WPARAM)(UINT)(uEvent), (LPARAM)(DWORD)(dwEventData))
 

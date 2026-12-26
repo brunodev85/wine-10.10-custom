@@ -82,7 +82,7 @@ static void STDMETHODCALLTYPE d3d11_video_decoder_GetDevice(ID3D11VideoDecoder *
 
     TRACE("iface %p, device %p.\n", iface, device);
 
-    *device = (ID3D11Device *)decoder->device;
+    *device = (ID3D11Device *)&decoder->device->ID3D11Device5_iface;
     ID3D11Device_AddRef(*device);
 }
 
@@ -193,6 +193,7 @@ HRESULT d3d_video_decoder_create(struct d3d_device *device, const D3D11_VIDEO_DE
         else if (config->ConfigBitstreamRaw != 2)
         {
             FIXME("Unsupported ConfigBitstreamRaw value %u.\n", config->ConfigBitstreamRaw);
+            free(object);
             return E_NOTIMPL;
         }
     }

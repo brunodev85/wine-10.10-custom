@@ -18,7 +18,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#import <Carbon/Carbon.h>
+#import "config.h"
+#import "macdrv.h"
 
 #import "cocoa_app.h"
 #import "cocoa_cursorclipping.h"
@@ -27,6 +28,7 @@
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
+WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 
 static NSString* const WineAppWaitQueryResponseMode = @"WineAppWaitQueryResponseMode";
 
@@ -41,9 +43,6 @@ static NSString* const WineAppWillActivateNotification = @"WineAppWillActivateNo
 static NSString* const WineActivatingAppPIDKey = @"ActivatingAppPID";
 static NSString* const WineActivatingAppPrefixKey = @"ActivatingAppPrefix";
 static NSString* const WineActivatingAppConfigDirKey = @"ActivatingAppConfigDir";
-
-
-int macdrv_err_on;
 
 
 #if !defined(MAC_OS_VERSION_14_0) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_VERSION_14_0
@@ -219,6 +218,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             CFRunLoopSourceInvalidate(requestSource);
             CFRelease(requestSource);
         }
+        CGDisplayRemoveReconfigurationCallback(DisplayReconfigCallback, NULL);
         [super dealloc];
     }
 
@@ -307,7 +307,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         }
     }
 
-    - (BOOL) waitUntilQueryDone:(int*)done timeout:(NSDate*)timeout processEvents:(BOOL)processEvents
+    - (BOOL) waitUntilQueryDone:(bool*)done timeout:(NSDate*)timeout processEvents:(BOOL)processEvents
     {
         PerformRequest(NULL);
 
@@ -357,67 +357,42 @@ static NSString* WineLocalizedString(unsigned int stringID)
         return (eventTime + eventTimeAdjustment) * 1000;
     }
 
-    /* Invalidate old focus offers across all queues. */
-    - (void) invalidateGotFocusEvents
-    {
-        WineEventQueue* queue;
-
-        windowFocusSerial++;
-
-        [eventQueuesLock lock];
-        for (queue in eventQueues)
-        {
-            [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_GOT_FOCUS)
-                                   forWindow:nil];
-        }
-        [eventQueuesLock unlock];
-    }
-
     - (void) windowGotFocus:(WineWindow*)window
     {
-        macdrv_event* event;
+        HWND hwnd = macdrv_get_window_hwnd(window);
 
-        [self invalidateGotFocusEvents];
-
-        event = macdrv_create_event(WINDOW_GOT_FOCUS, window);
-        event->window_got_focus.serial = windowFocusSerial;
-        if (triedWindows)
-            event->window_got_focus.tried_windows = [triedWindows retain];
-        else
-            event->window_got_focus.tried_windows = [[NSMutableSet alloc] init];
-        [window.queue postEvent:event];
-        macdrv_release_event(event);
+        if (hwnd && !macdrv_window_got_focus(hwnd))
+            [self windowRejectedFocus:window];
     }
 
-    - (void) windowRejectedFocusEvent:(const macdrv_event*)event
+    - (void) windowRejectedFocus:(WineWindow*)window
     {
-        if (event->window_got_focus.serial == windowFocusSerial)
+        NSMutableArray* windows = [keyWindows mutableCopy];
+        /* makeKeyWindow can recursively reject focus, so each level needs its own reference. */
+        NSMutableSet* tried = triedWindows ? [triedWindows retain] : [[NSMutableSet alloc] init];
+        NSNumber* windowNumber;
+
+        for (windowNumber in [NSWindow windowNumbersWithOptions:NSWindowNumberListAllSpaces])
         {
-            NSMutableArray* windows = [keyWindows mutableCopy];
-            NSNumber* windowNumber;
-            WineWindow* window;
-
-            for (windowNumber in [NSWindow windowNumbersWithOptions:NSWindowNumberListAllSpaces])
-            {
-                window = (WineWindow*)[NSApp windowWithWindowNumber:[windowNumber integerValue]];
-                if ([window isKindOfClass:[WineWindow class]] && [window screen] &&
-                    ![windows containsObject:window])
-                    [windows addObject:window];
-            }
-
-            triedWindows = (NSMutableSet*)event->window_got_focus.tried_windows;
-            [triedWindows addObject:(WineWindow*)event->window];
-            for (window in windows)
-            {
-                if (![triedWindows containsObject:window] && [window canBecomeKeyWindow])
-                {
-                    [window makeKeyWindow];
-                    break;
-                }
-            }
-            triedWindows = nil;
-            [windows release];
+            WineWindow* candidate = (WineWindow*)[NSApp windowWithWindowNumber:[windowNumber integerValue]];
+            if ([candidate isKindOfClass:[WineWindow class]] && [candidate screen] &&
+                ![windows containsObject:candidate])
+                [windows addObject:candidate];
         }
+
+        triedWindows = tried;
+        [tried addObject:window];
+        for (window in windows)
+        {
+            if (![tried containsObject:window] && [window canBecomeKeyWindow])
+            {
+                [window makeKeyWindow];
+                break;
+            }
+        }
+        triedWindows = nil;
+        [tried release];
+        [windows release];
     }
 
     static BOOL EqualInputSource(TISInputSourceRef source1, TISInputSourceRef source2)
@@ -490,6 +465,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) keyboardSelectionDidChange
     {
+        TRACE("\n");
         [self keyboardSelectionDidChange:NO];
     }
 
@@ -504,6 +480,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) enabledKeyboardInputSourcesChanged
     {
+        TRACE("\n");
         macdrv_layout_list_needs_update = TRUE;
     }
 
@@ -581,7 +558,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
         NSUInteger nextFloatingIndex = 0;
         __block NSInteger maxLevel = NSIntegerMin;
         __block NSInteger maxNonfloatingLevel = NSNormalWindowLevel;
-        __block NSInteger minFloatingLevel = NSFloatingWindowLevel;
+        /* Windows with WS_EX_TOPMOST should have a window level higher than the macOS dock */
+        __block NSInteger minFloatingLevel = kCGDockWindowLevel + 1;
         __block WineWindow* prev = nil;
         WineWindow* window;
 
@@ -608,7 +586,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             }
         }
 
-        NSDisableScreenUpdates();
+        [NSAnimationContext beginGrouping];
 
         // Go from back to front so that all windows in front of one which is
         // elevated for full-screen are also elevated.
@@ -661,7 +639,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             prev = window;
         }];
 
-        NSEnableScreenUpdates();
+        [NSAnimationContext endGrouping];
 
         [wineWindows release];
 
@@ -731,6 +709,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) activeSpaceDidChange
     {
+        TRACE("\n");
         [self updateFullscreenWindows];
         [self adjustWindowLevels];
     }
@@ -1093,6 +1072,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) handleCommandTab
     {
+        TRACE("\n");
+
         if ([NSApp isActive])
         {
             NSRunningApplication* thisApp = [NSRunningApplication currentApplication];
@@ -1179,22 +1160,6 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
                 CGAssociateMouseAndMouseCursorPosition(true);
             }
-        }
-
-        if (ret)
-        {
-            WineEventQueue* queue;
-
-            // Discard all pending mouse move events.
-            [eventQueuesLock lock];
-            for (queue in eventQueues)
-            {
-                [queue discardEventsMatchingMask:event_mask_for_type(MOUSE_MOVED_RELATIVE) |
-                                                 event_mask_for_type(MOUSE_MOVED_ABSOLUTE)
-                                       forWindow:nil];
-                [queue resetMouseEventPositions:pos];
-            }
-            [eventQueuesLock unlock];
         }
 
         return ret;
@@ -1307,6 +1272,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
         macdrv_event* event;
         int eventType;
 
+        TRACE("win %p/%p %s\n", macdrv_get_window_hwnd(window), window, begin ? "begin" : "end");
+
         if (begin)
         {
             [windowsBeingDragged addObject:window];
@@ -1355,9 +1322,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         if ([targetWindow isKindOfClass:[WineWindow class]])
         {
+            unsigned long time_ms = [self ticksForEventTime:[anEvent timestamp]];
             CGPoint point = CGEventGetLocation([anEvent CGEvent]);
-            macdrv_event* event;
+            unsigned int flags = MOUSEEVENTF_MOVE_NOCOALESCE;
             BOOL absolute;
+            int x, y;
 
             // If we recently warped the cursor (other than in our cursor-clipping
             // event tap), discard mouse move events until we see an event which is
@@ -1428,10 +1397,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 if (self.clippingCursor)
                     [clipCursorHandler clipCursorLocation:&point];
                 point = cgpoint_win_from_mac(point);
-
-                event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, targetWindow);
-                event->mouse_moved.x = floor(point.x);
-                event->mouse_moved.y = floor(point.y);
+                x = floor(point.x);
+                y = floor(point.y);
+                flags |= MOUSEEVENTF_ABSOLUTE;
 
                 mouseMoveDeltaX = 0;
                 mouseMoveDeltaY = 0;
@@ -1445,24 +1413,15 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 mouseMoveDeltaX += [anEvent deltaX];
                 mouseMoveDeltaY += [anEvent deltaY];
 
-                event = macdrv_create_event(MOUSE_MOVED_RELATIVE, targetWindow);
-                event->mouse_moved.x = mouseMoveDeltaX * scale;
-                event->mouse_moved.y = mouseMoveDeltaY * scale;
+                x = mouseMoveDeltaX * scale;
+                y = mouseMoveDeltaY * scale;
 
                 /* Keep the remainder after integer truncation. */
-                mouseMoveDeltaX -= event->mouse_moved.x / scale;
-                mouseMoveDeltaY -= event->mouse_moved.y / scale;
+                mouseMoveDeltaX -= x / scale;
+                mouseMoveDeltaY -= y / scale;
             }
 
-            if (event->type == MOUSE_MOVED_ABSOLUTE || event->mouse_moved.x || event->mouse_moved.y)
-            {
-                event->mouse_moved.time_ms = [self ticksForEventTime:[anEvent timestamp]];
-                event->mouse_moved.drag = drag;
-
-                [targetWindow.queue postEvent:event];
-            }
-
-            macdrv_release_event(event);
+            macdrv_send_mouse_input(macdrv_get_window_hwnd(targetWindow), flags, x, y, 0, time_ms, NULL);
 
             lastTargetWindow = targetWindow;
         }
@@ -1570,20 +1529,39 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
             if (process)
             {
-                macdrv_event* event;
-
+                unsigned int button = [theEvent buttonNumber], flags = MOUSEEVENTF_ABSOLUTE, data = 0;
+                unsigned long time_ms = [self ticksForEventTime:[theEvent timestamp]];
                 pt = cgpoint_win_from_mac(pt);
 
-                event = macdrv_create_event(MOUSE_BUTTON, window);
-                event->mouse_button.button = [theEvent buttonNumber];
-                event->mouse_button.pressed = pressed;
-                event->mouse_button.x = floor(pt.x);
-                event->mouse_button.y = floor(pt.y);
-                event->mouse_button.time_ms = [self ticksForEventTime:[theEvent timestamp]];
+                if (pressed)
+                {
+                    switch (button)
+                    {
+                    case 0: flags |= MOUSEEVENTF_LEFTDOWN; break;
+                    case 1: flags |= MOUSEEVENTF_RIGHTDOWN; break;
+                    case 2: flags |= MOUSEEVENTF_MIDDLEDOWN; break;
+                    default:
+                        flags |= MOUSEEVENTF_XDOWN;
+                        data = 1 << (button - 3);
+                        break;
+                    }
+                }
+                else
+                {
+                    switch (button)
+                    {
+                    case 0: flags |= MOUSEEVENTF_LEFTUP; break;
+                    case 1: flags |= MOUSEEVENTF_RIGHTUP; break;
+                    case 2: flags |= MOUSEEVENTF_MIDDLEUP; break;
+                    default:
+                        flags |= MOUSEEVENTF_XUP;
+                        data = 1 << (button - 3);
+                        break;
+                    }
+                }
 
-                [window.queue postEvent:event];
-
-                macdrv_release_event(event);
+                macdrv_send_mouse_input(macdrv_get_window_hwnd(window), flags, floor(pt.x), floor(pt.y),
+                                        data, time_ms, NULL);
             }
         }
 
@@ -1623,6 +1601,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) handleScrollWheel:(NSEvent*)theEvent
     {
+        int x_scroll = 0, y_scroll = 0;
         WineWindow* window;
 
         if (mouseCaptureWindow)
@@ -1632,6 +1611,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         if ([window isKindOfClass:[WineWindow class]])
         {
+            unsigned long time_ms = [self ticksForEventTime:[theEvent timestamp]];
             CGEventRef cgevent = [theEvent CGEvent];
             CGPoint pt = CGEventGetLocation(cgevent);
             BOOL process;
@@ -1651,16 +1631,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
             if (process)
             {
-                macdrv_event* event;
                 double x, y;
                 BOOL continuous = FALSE;
 
                 pt = cgpoint_win_from_mac(pt);
-
-                event = macdrv_create_event(MOUSE_SCROLL, window);
-                event->mouse_scroll.x = floor(pt.x);
-                event->mouse_scroll.y = floor(pt.y);
-                event->mouse_scroll.time_ms = [self ticksForEventTime:[theEvent timestamp]];
 
                 if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
                 {
@@ -1702,8 +1676,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
                 if (use_precise_scrolling)
                 {
-                    event->mouse_scroll.x_scroll = x;
-                    event->mouse_scroll.y_scroll = y;
+                    x_scroll = x;
+                    y_scroll = y;
 
                     if (!continuous)
                     {
@@ -1713,15 +1687,15 @@ static NSString* WineLocalizedString(unsigned int stringID)
                            scroll distance, the user is sure to get some action out of each click.
                            For example, this is important for rotating though weapons in a
                            first-person shooter. */
-                        if (0 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 120)
-                            event->mouse_scroll.x_scroll = 120;
-                        else if (-120 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 0)
-                            event->mouse_scroll.x_scroll = -120;
+                        if (0 < x_scroll && x_scroll < 120)
+                            x_scroll = 120;
+                        else if (-120 < x_scroll && x_scroll < 0)
+                            x_scroll = -120;
 
-                        if (0 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 120)
-                            event->mouse_scroll.y_scroll = 120;
-                        else if (-120 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 0)
-                            event->mouse_scroll.y_scroll = -120;
+                        if (0 < y_scroll && y_scroll < 120)
+                            y_scroll = 120;
+                        else if (-120 < y_scroll && y_scroll < 0)
+                            y_scroll = -120;
                     }
                 }
                 else
@@ -1750,22 +1724,26 @@ static NSString* WineLocalizedString(unsigned int stringID)
                     accumScrollY += y;
 
                     if (accumScrollX > 0 && x > 0)
-                        event->mouse_scroll.x_scroll = 120 * ceil(accumScrollX / 120);
+                        x_scroll = 120 * ceil(accumScrollX / 120);
                     if (accumScrollX < 0 && x < 0)
-                        event->mouse_scroll.x_scroll = 120 * -ceil(-accumScrollX / 120);
+                        x_scroll = 120 * -ceil(-accumScrollX / 120);
                     if (accumScrollY > 0 && y > 0)
-                        event->mouse_scroll.y_scroll = 120 * ceil(accumScrollY / 120);
+                        y_scroll = 120 * ceil(accumScrollY / 120);
                     if (accumScrollY < 0 && y < 0)
-                        event->mouse_scroll.y_scroll = 120 * -ceil(-accumScrollY / 120);
+                        y_scroll = 120 * -ceil(-accumScrollY / 120);
 
-                    accumScrollX -= event->mouse_scroll.x_scroll;
-                    accumScrollY -= event->mouse_scroll.y_scroll;
+                    accumScrollX -= x_scroll;
+                    accumScrollY -= y_scroll;
                 }
 
-                if (event->mouse_scroll.x_scroll || event->mouse_scroll.y_scroll)
-                    [window.queue postEvent:event];
-
-                macdrv_release_event(event);
+                if (y_scroll)
+                    macdrv_send_mouse_input(macdrv_get_window_hwnd(window),
+                                            MOUSEEVENTF_WHEEL | MOUSEEVENTF_ABSOLUTE,
+                                            floor(pt.x), floor(pt.y), y_scroll, time_ms, NULL);
+                if (x_scroll)
+                    macdrv_send_mouse_input(macdrv_get_window_hwnd(window),
+                                            MOUSEEVENTF_HWHEEL | MOUSEEVENTF_ABSOLUTE,
+                                            floor(pt.x), floor(pt.y), x_scroll, time_ms, NULL);
 
                 // Since scroll wheel events deliver absolute cursor position, the
                 // accumulating delta from move events is invalidated.  Make sure next
@@ -1859,6 +1837,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
                          queue:nil
                     usingBlock:^(NSNotification *note){
             NSWindow* window = [note object];
+            TRACE("NSWindowDidBecomeKeyNotification win %p\n", window);
             [keyWindows removeObjectIdenticalTo:window];
             [keyWindows insertObject:window atIndex:0];
         }];
@@ -1868,6 +1847,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note){
             NSWindow* window = [note object];
+            TRACE("NSWindowWillCloseNotification win %p\n", window);
             if ([window isKindOfClass:[WineWindow class]] && [(WineWindow*)window isFakingClose])
                 return;
             [keyWindows removeObjectIdenticalTo:window];
@@ -1949,6 +1929,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
         pid_t otherPID;
         NSString *ourConfigDir, *otherConfigDir, *ourPrefix, *otherPrefix;
         NSRunningApplication *otherApp;
+
+        TRACE("\n");
 
         /* No point in yielding if we're not the foreground app. */
         if (![NSApp isActive]) return;
@@ -2098,6 +2080,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) releaseMouseCapture
     {
+        TRACE("\n");
+
         // This might be invoked on a background thread by the distributed
         // notification center.  Shunt it to the main thread.
         if (![NSThread isMainThread])
@@ -2138,7 +2122,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [bestOption deminiaturize:self];
     }
 
-    - (void) setRetinaMode:(int)mode
+    - (void) setRetinaMode:(BOOL)mode
     {
         retina_on = mode;
 
@@ -2155,10 +2139,57 @@ static NSString* WineLocalizedString(unsigned int stringID)
     /*
      * ---------- NSApplicationDelegate methods ----------
      */
+    - (void)cgDisplay:(CGDirectDisplayID)display wasReconfiguredWithFlags:(CGDisplayChangeSummaryFlags)flags
+    {
+        NSDictionary *userInfo;
+
+        TRACE("display %u flags %x\n", display, flags);
+
+        primaryScreenHeightValid = FALSE;
+        [self sendDisplaysChanged:FALSE];
+        [self adjustWindowLevels];
+
+        /* When the display configuration changes, the cursor position may jump.
+           Accumulated mouse movement deltas are invalidated.  Make sure the
+           next mouse move event starts over from an absolute baseline. */
+        forceNextMouseMoveAbsolute = TRUE;
+
+        userInfo = @{
+            WineDisplayConfigurationNotificationDisplayIDKey: @(display),
+            WineDisplayConfigurationNotificationFlagsKey: @(flags)
+        };
+        [NSNotificationCenter.defaultCenter postNotificationName:WineDisplayConfigurationChangedNotification
+                                                          object:NSApp
+                                                        userInfo:userInfo];
+    }
+
+    static void DisplayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo)
+    {
+        /* A callback with flag == kCGDisplayBeginConfigurationFlag is
+           documented to be sent at the beginning of a change set. We should
+           ignore it; the actual changes will come in separate callbacks. */
+        if (flags == kCGDisplayBeginConfigurationFlag)
+            return;
+
+        /* We're called back on an internal CG thread, so kick this over to the
+           main thread. */
+        OnMainThreadAsync(^{
+            [WineApplicationController.sharedController cgDisplay:display wasReconfiguredWithFlags:flags];
+        });
+    }
+
+    - (void)applicationDidFinishLaunching:(NSNotification *)notification
+    {
+        TRACE("\n");
+        CGDisplayRegisterReconfigurationCallback(DisplayReconfigCallback, NULL);
+    }
+
     - (void)applicationDidBecomeActive:(NSNotification *)notification
     {
         NSNumber* displayID;
         NSDictionary* modesToRealize = [latentDisplayModes autorelease];
+
+        TRACE("\n");
 
         latentDisplayModes = [[NSMutableDictionary alloc] init];
         for (displayID in modesToRealize)
@@ -2192,39 +2223,32 @@ static NSString* WineLocalizedString(unsigned int stringID)
         forceNextMouseMoveAbsolute = TRUE;
     }
 
-    - (void)applicationDidChangeScreenParameters:(NSNotification *)notification
-    {
-        primaryScreenHeightValid = FALSE;
-        [self sendDisplaysChanged:FALSE];
-        [self adjustWindowLevels];
-
-        // When the display configuration changes, the cursor position may jump.
-        // Accumulated mouse movement deltas are invalidated.  Make sure the next
-        // mouse move event starts over from an absolute baseline.
-        forceNextMouseMoveAbsolute = TRUE;
-    }
-
     - (void)applicationDidResignActive:(NSNotification *)notification
     {
-        macdrv_event* event;
-        WineEventQueue* queue;
+        HWND foreground = NtUserGetForegroundWindow();
+        WineWindow* window;
 
-        [self invalidateGotFocusEvents];
+        TRACE("\n");
 
-        event = macdrv_create_event(APP_DEACTIVATED, nil);
+        NtUserClipCursor(NULL);
 
-        [eventQueuesLock lock];
-        for (queue in eventQueues)
-            [queue postEvent:event];
-        [eventQueuesLock unlock];
-
-        macdrv_release_event(event);
+        for (window in [NSApp windows])
+        {
+            if ([window isKindOfClass:[WineWindow class]] &&
+                macdrv_get_window_hwnd(window) == foreground)
+            {
+                TRACE("setting fg to desktop\n");
+                NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
+                break;
+            }
+        }
 
         [self releaseMouseCapture];
     }
 
     - (void) applicationDidUnhide:(NSNotification*)aNotification
     {
+        TRACE("\n");
         [self adjustWindowLevels];
     }
 
@@ -2232,6 +2256,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
     {
         // Note that "flag" is often wrong.  WineWindows are NSPanels and NSPanels
         // don't count as "visible windows" for this purpose.
+        TRACE("\n");
         [self unminimizeWindowIfNoneVisible];
         return YES;
     }
@@ -2243,6 +2268,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
         NSAppleEventDescriptor* desc = [m currentAppleEvent];
         macdrv_event* event;
         WineEventQueue* queue;
+
+        TRACE("\n");
 
         event = macdrv_create_event(APP_QUIT_REQUESTED, nil);
         event->deliver = 1;
@@ -2281,19 +2308,13 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void)applicationWillBecomeActive:(NSNotification *)notification
     {
-        macdrv_event* event = macdrv_create_event(APP_ACTIVATED, nil);
-        event->deliver = 1;
-
-        [eventQueuesLock lock];
-        for (WineEventQueue* queue in eventQueues)
-            [queue postEvent:event];
-        [eventQueuesLock unlock];
-
-        macdrv_release_event(event);
+        TRACE("\n");
+        macdrv_update_clipboard_async();
     }
 
     - (void)applicationWillResignActive:(NSNotification *)notification
     {
+        TRACE("\n");
         [self adjustWindowLevels:NO];
     }
 
@@ -2356,48 +2377,11 @@ void OnMainThreadAsync(dispatch_block_t block)
 @end
 
 /***********************************************************************
- *              LogError
- */
-void LogError(const char* func, NSString* format, ...)
-{
-    va_list args;
-    va_start(args, format);
-    LogErrorv(func, format, args);
-    va_end(args);
-}
-
-/***********************************************************************
- *              LogErrorv
- */
-void LogErrorv(const char* func, NSString* format, va_list args)
-{
-@autoreleasepool
-{
-    NSString* message = [[NSString alloc] initWithFormat:format arguments:args];
-    fprintf(stderr, "err:%s:%s", func, [message UTF8String]);
-    [message release];
-}
-}
-
-/***********************************************************************
- *              macdrv_window_rejected_focus
- *
- * Pass focus to the next window that hasn't already rejected this same
- * WINDOW_GOT_FOCUS event.
- */
-void macdrv_window_rejected_focus(const macdrv_event *event)
-{
-    OnMainThread(^{
-        [[WineApplicationController sharedController] windowRejectedFocusEvent:event];
-    });
-}
-
-/***********************************************************************
  *              macdrv_get_input_source_info
  *
  * Returns the keyboard layout uchr data, keyboard type and input source.
  */
-void macdrv_get_input_source_info(CFDataRef* uchr, CGEventSourceKeyboardType* keyboard_type, int* is_iso, TISInputSourceRef* input_source)
+void macdrv_get_input_source_info(CFDataRef* uchr, CGEventSourceKeyboardType* keyboard_type, bool* is_iso, TISInputSourceRef* input_source)
 {
     OnMainThread(^{
         TISInputSourceRef inputSourceLayout;
@@ -2433,13 +2417,12 @@ void macdrv_beep(void)
 /***********************************************************************
  *              macdrv_set_display_mode
  */
-int macdrv_set_display_mode(const struct macdrv_display* display,
-                            CGDisplayModeRef display_mode)
+int macdrv_set_display_mode(CGDirectDisplayID displayID, CGDisplayModeRef display_mode)
 {
     __block int ret;
 
     OnMainThread(^{
-        ret = [[WineApplicationController sharedController] setMode:display_mode forDisplay:display->displayID];
+        ret = [[WineApplicationController sharedController] setMode:display_mode forDisplay:displayID];
     });
 
     return ret;
@@ -2611,9 +2594,9 @@ void macdrv_quit_reply(int reply)
 /***********************************************************************
  *              macdrv_using_input_method
  */
-int macdrv_using_input_method(void)
+bool macdrv_using_input_method(void)
 {
-    __block BOOL ret;
+    __block bool ret;
 
     OnMainThread(^{
         ret = [[WineApplicationController sharedController] inputSourceIsInputMethod];
@@ -2625,14 +2608,12 @@ int macdrv_using_input_method(void)
 /***********************************************************************
  *              macdrv_set_mouse_capture_window
  */
-void macdrv_set_mouse_capture_window(macdrv_window window)
+void macdrv_set_mouse_capture_window(WineWindow *window)
 {
-    WineWindow* w = (WineWindow*)window;
-
-    [w.queue discardEventsMatchingMask:event_mask_for_type(RELEASE_CAPTURE) forWindow:w];
+    [window.queue discardEventsMatchingMask:event_mask_for_type(RELEASE_CAPTURE) forWindow:window];
 
     OnMainThread(^{
-        [[WineApplicationController sharedController] setMouseCaptureWindow:w];
+        [[WineApplicationController sharedController] setMouseCaptureWindow:window];
     });
 }
 
@@ -2685,9 +2666,9 @@ CFArrayRef macdrv_create_input_source_list(void)
     return ret;
 }
 
-int macdrv_select_input_source(TISInputSourceRef input_source)
+bool macdrv_select_input_source(TISInputSourceRef input_source)
 {
-    __block int ret = FALSE;
+    __block bool ret = false;
 
     OnMainThread(^{
         ret = (TISSelectInputSource(input_source) == noErr);
@@ -2696,20 +2677,24 @@ int macdrv_select_input_source(TISInputSourceRef input_source)
     return ret;
 }
 
-void macdrv_set_cocoa_retina_mode(int new_mode)
+bool macdrv_get_ime_open_status(TISInputSourceRef input_source)
+{
+    __block bool ret;
+
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        CFStringRef type = TISGetInputSourceProperty(input_source, kTISPropertyInputSourceType);
+        CFStringRef mode = TISGetInputSourceProperty(input_source, kTISPropertyInputModeID);
+
+        ret = !CFEqual(type, kTISTypeKeyboardLayout) &&
+              (!mode || !CFEqual(mode, CFSTR("com.apple.inputmethod.Roman")));
+    });
+
+    return ret;
+}
+
+void macdrv_set_cocoa_retina_mode(bool new_mode)
 {
     OnMainThread(^{
         [[WineApplicationController sharedController] setRetinaMode:new_mode];
     });
-}
-
-int macdrv_is_any_wine_window_visible(void)
-{
-    __block int ret = FALSE;
-
-    OnMainThread(^{
-        ret = [[WineApplicationController sharedController] isAnyWineWindowVisible];
-    });
-
-    return ret;
 }

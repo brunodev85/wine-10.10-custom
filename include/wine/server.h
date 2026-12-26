@@ -53,6 +53,20 @@ NTSYSAPI unsigned int CDECL wine_server_call( void *req_ptr );
 NTSYSAPI NTSTATUS CDECL wine_server_fd_to_handle( int fd, unsigned int access, unsigned int attributes, HANDLE *handle );
 NTSYSAPI NTSTATUS CDECL wine_server_handle_to_fd( HANDLE handle, unsigned int access, int *unix_fd, unsigned int *options );
 
+#if defined(__WINESRC__) && defined(WINE_UNIX_LIB)
+NTSYSAPI void wine_server_send_fd( int fd );
+NTSYSAPI unsigned int wine_server_alloc_object_attributes( const OBJECT_ATTRIBUTES *attr, struct object_attributes **ret,
+                                                           data_size_t *ret_len );
+
+#ifdef __APPLE__
+# include <mach/mach_port.h>
+# include <mach/mach_init.h>
+NTSYSAPI void wine_server_send_mach_port( mach_port_t port );
+NTSYSAPI NTSTATUS wine_server_handle_to_mach_port( HANDLE handle, unsigned int access, mach_port_t *port );
+#endif /* __APPLE__ */
+
+#endif
+
 /* do a server call and set the last error code */
 static inline unsigned int wine_server_call_err( void *req_ptr )
 {

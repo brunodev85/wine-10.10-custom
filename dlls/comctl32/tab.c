@@ -63,8 +63,6 @@
 #include "winnls.h"
 #include "commctrl.h"
 #include "comctl32.h"
-#include "uxtheme.h"
-#include "vssym32.h"
 #include "wine/debug.h"
 #include <math.h>
 
@@ -149,8 +147,6 @@ typedef struct
  */
 #define TAB_HOTTRACK_TIMER            1
 #define TAB_HOTTRACK_TIMER_INTERVAL   100   /* milliseconds */
-
-static const WCHAR themeClass[] = L"Tab";
 
 static inline TAB_ITEM* TAB_GetItem(const TAB_INFO *infoPtr, INT i)
 {
@@ -275,18 +271,22 @@ static inline LRESULT TAB_SetCurSel (TAB_INFO *infoPtr, INT iItem)
   return prevItem;
 }
 
-static LRESULT TAB_SetCurFocus (TAB_INFO *infoPtr, INT iItem)
+static LRESULT TAB_SetCurFocus (TAB_INFO *infoPtr, INT iItem, BOOL notify)
 {
-  TRACE("(%p %d)\n", infoPtr, iItem);
+  TRACE("(%p %d %d)\n", infoPtr, iItem, notify);
 
   if (iItem < 0) {
-      infoPtr->uFocus = -1;
-      if (infoPtr->iSelected != -1) {
-          infoPtr->iSelected = -1;
-          TAB_SendSimpleNotify(infoPtr, TCN_SELCHANGE);
-          TAB_InvalidateTabArea(infoPtr);
-          if (!(infoPtr->dwStyle & TCS_BUTTONS))
-            NotifyWinEvent(EVENT_OBJECT_SELECTION, infoPtr->hwnd, OBJID_CLIENT, 0);
+      if (!(infoPtr->dwStyle & TCS_BUTTONS))
+      {
+          infoPtr->uFocus = -1;
+          if (infoPtr->iSelected != -1) {
+              infoPtr->iSelected = -1;
+              if (notify)
+                TAB_SendSimpleNotify(infoPtr, TCN_SELCHANGE);
+              TAB_InvalidateTabArea(infoPtr);
+              if (notify && !(infoPtr->dwStyle & TCS_BUTTONS))
+                NotifyWinEvent(EVENT_OBJECT_SELECTION, infoPtr->hwnd, OBJID_CLIENT, 0);
+          }
       }
   }
   else if (iItem < infoPtr->uNumItem) {
@@ -306,24 +306,32 @@ static LRESULT TAB_SetCurFocus (TAB_INFO *infoPtr, INT iItem)
         if (TAB_InternalGetItemRect(infoPtr, iItem, &r, NULL))
             InvalidateRect(infoPtr->hwnd, &r, FALSE);
 
-        TAB_SendSimpleNotify(infoPtr, TCN_FOCUSCHANGE);
-        NotifyWinEvent(EVENT_OBJECT_FOCUS, infoPtr->hwnd, OBJID_CLIENT, iItem + 1);
-      }
-    } else {
-      INT oldFocus = infoPtr->uFocus;
-      if (infoPtr->iSelected != iItem || oldFocus == -1 ) {
-        infoPtr->uFocus = iItem;
-        if (oldFocus != -1) {
-          if (!TAB_SendSimpleNotify(infoPtr, TCN_SELCHANGING))  {
-            infoPtr->iSelected = iItem;
-            TAB_SendSimpleNotify(infoPtr, TCN_SELCHANGE);
-          }
-          else
-            infoPtr->iSelected = iItem;
-          TAB_EnsureSelectionVisible(infoPtr);
-          TAB_InvalidateTabArea(infoPtr);
-          NotifyWinEvent(EVENT_OBJECT_SELECTION, infoPtr->hwnd, OBJID_CLIENT, iItem + 1);
+        if (notify)
+        {
+          TAB_SendSimpleNotify(infoPtr, TCN_FOCUSCHANGE);
+          NotifyWinEvent(EVENT_OBJECT_FOCUS, infoPtr->hwnd, OBJID_CLIENT, iItem + 1);
         }
+      }
+    }
+    else
+    {
+      infoPtr->uFocus = iItem;
+      if (infoPtr->iSelected != iItem)
+      {
+        if (infoPtr->iSelected != -1)
+          TAB_GetItem(infoPtr, infoPtr->iSelected)->dwState &= ~TCIS_BUTTONPRESSED;
+        TAB_GetItem(infoPtr, iItem)->dwState |= TCIS_BUTTONPRESSED;
+        if (notify && !TAB_SendSimpleNotify(infoPtr, TCN_SELCHANGING))
+        {
+          infoPtr->iSelected = iItem;
+          TAB_SendSimpleNotify(infoPtr, TCN_SELCHANGE);
+        }
+        else
+          infoPtr->iSelected = iItem;
+        TAB_EnsureSelectionVisible(infoPtr);
+        TAB_InvalidateTabArea(infoPtr);
+        if (notify)
+          NotifyWinEvent(EVENT_OBJECT_SELECTION, infoPtr->hwnd, OBJID_CLIENT, iItem + 1);
       }
     }
   }
@@ -527,7 +535,7 @@ static LRESULT TAB_KeyDown(TAB_INFO* infoPtr, WPARAM keyCode, LPARAM lParam)
 
   /* If we changed to a valid item, change focused item */
   if (newItem >= 0 && newItem < infoPtr->uNumItem && infoPtr->uFocus != newItem)
-      TAB_SetCurFocus(infoPtr, newItem);
+      TAB_SetCurFocus(infoPtr, newItem, TRUE);
 
   return 0;
 }
@@ -746,7 +754,7 @@ static inline void hottrack_refresh(const TAB_INFO *infoPtr, int tabIndex)
 {
     if (tabIndex == -1) return;
 
-    if (GetWindowTheme (infoPtr->hwnd))
+    if (COMCTL32_IsThemed(infoPtr->hwnd))
     {
         RECT rect;
         TAB_InternalGetItemRect(infoPtr, tabIndex, &rect, NULL);
@@ -836,7 +844,7 @@ TAB_RecalcHotTrack
   if (out_redrawEnter != NULL)
     *out_redrawEnter = -1;
 
-  if ((infoPtr->dwStyle & TCS_HOTTRACK) || GetWindowTheme(infoPtr->hwnd))
+  if ((infoPtr->dwStyle & TCS_HOTTRACK) || COMCTL32_IsThemed(infoPtr->hwnd))
   {
     POINT pt;
     UINT  flags;
@@ -1520,7 +1528,7 @@ TAB_EraseTabInterior(const TAB_INFO *infoPtr, HDC hdc, INT iItem, const RECT *dr
     else /* !TCS_BUTTONS */
     {
         InflateRect(&rTemp, -2, -2);
-        if (!GetWindowTheme (infoPtr->hwnd))
+        if (!COMCTL32_IsThemed(infoPtr->hwnd))
 	    FillRect(hdc, &rTemp, hbr);
     }
 
@@ -1692,7 +1700,7 @@ TAB_DrawItemInterior(const TAB_INFO *infoPtr, HDC hdc, INT iItem, RECT *drawRect
    * Setup for text output
   */
   oldBkMode = SetBkMode(hdc, TRANSPARENT);
-  if (!GetWindowTheme (infoPtr->hwnd) || (infoPtr->dwStyle & TCS_BUTTONS))
+  if (!COMCTL32_IsThemed(infoPtr->hwnd) || (infoPtr->dwStyle & TCS_BUTTONS))
   {
     if ((infoPtr->dwStyle & TCS_HOTTRACK) && (iItem == infoPtr->iHotTracked) &&
         !(infoPtr->dwStyle & TCS_FLATBUTTONS))
@@ -1709,12 +1717,9 @@ TAB_DrawItemInterior(const TAB_INFO *infoPtr, HDC hdc, INT iItem, RECT *drawRect
   if ((infoPtr->dwStyle & TCS_OWNERDRAWFIXED) && IsWindow(infoPtr->hwndNotify))
   {
     DRAWITEMSTRUCT dis;
+    RECT clipRect;
+    HRGN hrgn;
     UINT id;
-
-    drawRect->top += 2;
-    drawRect->right -= 1;
-    if ( iItem == infoPtr->iSelected )
-        InflateRect(drawRect, -1, 0);
 
     id = (UINT)GetWindowLongPtrW( infoPtr->hwnd, GWLP_ID );
 
@@ -1743,8 +1748,17 @@ TAB_DrawItemInterior(const TAB_INFO *infoPtr, HDC hdc, INT iItem, RECT *drawRect
         memcpy(&dis.itemData, (ULONG_PTR*)TAB_GetItem(infoPtr, iItem)->extra, 4);
     }
 
+    /* Avoid overwriting the background */
+    SetRect( &clipRect, drawRect->left, drawRect->top + 2, drawRect->right - 1, drawRect->bottom );
+    if ( iItem == infoPtr->iSelected )
+        InflateRect( &clipRect, -1, 0 );
+    hrgn = set_control_clipping( hdc, &clipRect );
+
     /* draw notification */
     SendMessageW( infoPtr->hwndNotify, WM_DRAWITEM, id, (LPARAM)&dis );
+
+    SelectClipRgn( hdc, hrgn );
+    if (hrgn) DeleteObject( hrgn );
   }
   else
   {
@@ -1949,6 +1963,54 @@ TAB_DrawItemInterior(const TAB_INFO *infoPtr, HDC hdc, INT iItem, RECT *drawRect
   DeleteObject( htextPen );
 }
 
+static void TAB_DrawItemThemeBackground(const TAB_INFO *infoPtr, HDC hdc, INT iItem,
+                                        const RECT *selectedRect, RECT *contentRect)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    static const int partIds[8] =
+    {
+        /* Normal item */
+        TABP_TABITEM,
+        TABP_TABITEMLEFTEDGE,
+        TABP_TABITEMRIGHTEDGE,
+        TABP_TABITEMBOTHEDGE,
+        /* Selected tab */
+        TABP_TOPTABITEM,
+        TABP_TOPTABITEMLEFTEDGE,
+        TABP_TOPTABITEMRIGHTEDGE,
+        TABP_TOPTABITEMBOTHEDGE,
+    };
+    HTHEME theme = GetWindowTheme(infoPtr->hwnd);
+    int partIndex = 0, stateId = TIS_NORMAL;
+    RECT rect;
+
+    /* selected and unselected tabs have different parts */
+    if (iItem == infoPtr->iSelected)
+        partIndex += 4;
+    /* The part also differs on the position of a tab on a line.
+     * "Visually" determining the position works well enough. */
+    GetClientRect(infoPtr->hwnd, &rect);
+    if (selectedRect->left == 0)
+        partIndex += 1;
+    if (selectedRect->right == rect.right)
+        partIndex += 2;
+
+    if (iItem == infoPtr->iSelected)
+        stateId = TIS_SELECTED;
+    else if (iItem == infoPtr->iHotTracked)
+        stateId = TIS_HOT;
+    else if (iItem == infoPtr->uFocus)
+        stateId = TIS_FOCUSED;
+
+    /* Adjust rectangle for bottommost row */
+    if (TAB_GetItem(infoPtr, iItem)->rect.top == infoPtr->uNumRows - 1)
+        contentRect->bottom += 3;
+
+    DrawThemeBackground(theme, hdc, partIds[partIndex], stateId, contentRect, NULL);
+    GetThemeBackgroundContentRect(theme, hdc, partIds[partIndex], stateId, contentRect, contentRect);
+#endif /* __WINE_COMCTL32_VERSION == 6 */
+}
+
 /******************************************************************************
  * TAB_DrawItem
  *
@@ -1963,7 +2025,6 @@ static void TAB_DrawItem(const TAB_INFO *infoPtr, HDC  hdc, INT  iItem)
   INT       clRight = 0;
   INT       clBottom = 0;
   COLORREF  bkgnd, corner;
-  HTHEME    theme;
 
   /*
    * Get the rectangle for the item.
@@ -2049,48 +2110,9 @@ static void TAB_DrawItem(const TAB_INFO *infoPtr, HDC  hdc, INT  iItem)
        * Windows draws even side or bottom tabs themed, with wacky results.
        * However, since in Wine apps may get themed that did not opt in via
        * a manifest avoid theming when we know the result will be wrong */
-      if ((theme = GetWindowTheme (infoPtr->hwnd)) 
-          && ((infoPtr->dwStyle & (TCS_VERTICAL | TCS_BOTTOM)) == 0))
+      if (COMCTL32_IsThemed(infoPtr->hwnd) && ((infoPtr->dwStyle & (TCS_VERTICAL | TCS_BOTTOM)) == 0))
       {
-          static const int partIds[8] = {
-              /* Normal item */
-              TABP_TABITEM,
-              TABP_TABITEMLEFTEDGE,
-              TABP_TABITEMRIGHTEDGE,
-              TABP_TABITEMBOTHEDGE,
-              /* Selected tab */
-              TABP_TOPTABITEM,
-              TABP_TOPTABITEMLEFTEDGE,
-              TABP_TOPTABITEMRIGHTEDGE,
-              TABP_TOPTABITEMBOTHEDGE,
-          };
-          int partIndex = 0;
-          int stateId = TIS_NORMAL;
-
-          /* selected and unselected tabs have different parts */
-          if (iItem == infoPtr->iSelected)
-              partIndex += 4;
-          /* The part also differs on the position of a tab on a line.
-           * "Visually" determining the position works well enough. */
-          GetClientRect(infoPtr->hwnd, &r1);
-          if(selectedRect.left == 0)
-              partIndex += 1;
-          if(selectedRect.right == r1.right)
-              partIndex += 2;
-
-          if (iItem == infoPtr->iSelected)
-              stateId = TIS_SELECTED;
-          else if (iItem == infoPtr->iHotTracked)
-              stateId = TIS_HOT;
-          else if (iItem == infoPtr->uFocus)
-              stateId = TIS_FOCUSED;
-
-          /* Adjust rectangle for bottommost row */
-          if (TAB_GetItem(infoPtr, iItem)->rect.top == infoPtr->uNumRows-1)
-            r.bottom += 3;
-
-          DrawThemeBackground (theme, hdc, partIds[partIndex], stateId, &r, NULL);
-          GetThemeBackgroundContentRect (theme, hdc, partIds[partIndex], stateId, &r, &r);
+          TAB_DrawItemThemeBackground(infoPtr, hdc, iItem, &selectedRect, &r);
       }
       else if(infoPtr->dwStyle & TCS_VERTICAL)
       {
@@ -2295,6 +2317,22 @@ static void TAB_DrawItem(const TAB_INFO *infoPtr, HDC  hdc, INT  iItem)
   }
 }
 
+static void TAB_DrawBorderBackground(const TAB_INFO *infoPtr, HDC hdc, RECT *rect)
+{
+#if __WINE_COMCTL32_VERSION == 6
+  HTHEME theme = GetWindowTheme(infoPtr->hwnd);
+
+  if (theme)
+  {
+      DrawThemeParentBackground(infoPtr->hwnd, hdc, rect);
+      DrawThemeBackground(theme, hdc, TABP_PANE, 0, rect, NULL);
+      return;
+  }
+#endif
+
+  DrawEdge(hdc, rect, EDGE_RAISED, BF_SOFT | BF_RECT);
+}
+
 /******************************************************************************
  * TAB_DrawBorder
  *
@@ -2304,7 +2342,6 @@ static void TAB_DrawItem(const TAB_INFO *infoPtr, HDC  hdc, INT  iItem)
 static void TAB_DrawBorder(const TAB_INFO *infoPtr, HDC hdc)
 {
   RECT rect;
-  HTHEME theme = GetWindowTheme (infoPtr->hwnd);
 
   GetClientRect (infoPtr->hwnd, &rect);
 
@@ -2326,15 +2363,7 @@ static void TAB_DrawBorder(const TAB_INFO *infoPtr, HDC hdc)
 
   TRACE("border=(%s)\n", wine_dbgstr_rect(&rect));
 
-  if (theme)
-  {
-      DrawThemeParentBackground(infoPtr->hwnd, hdc, &rect);
-      DrawThemeBackground (theme, hdc, TABP_PANE, 0, &rect, NULL);
-  }
-  else
-  {
-      DrawEdge(hdc, &rect, EDGE_RAISED, BF_SOFT|BF_RECT);
-  }
+  TAB_DrawBorderBackground(infoPtr, hdc, &rect);
 }
 
 /******************************************************************************
@@ -2655,7 +2684,7 @@ TAB_InsertItemT (TAB_INFO *infoPtr, INT iItem, const TCITEMW *pti, BOOL bUnicode
 
   /* If we haven't set the current focus yet, set it now. */
   if (infoPtr->uFocus == -1)
-    TAB_SetCurFocus(infoPtr, iItem);
+    TAB_SetCurFocus(infoPtr, iItem, FALSE);
 
   return iItem;
 }
@@ -3047,8 +3076,8 @@ static LRESULT TAB_Create (HWND hwnd, LPARAM lParam)
     }
   }
 
-  OpenThemeData (infoPtr->hwnd, themeClass);
-  
+  COMCTL32_OpenThemeForWindow (infoPtr->hwnd, L"Tab");
+
   /*
    * We need to get text information so we need a DC and we need to select
    * a font.
@@ -3109,20 +3138,10 @@ TAB_Destroy (TAB_INFO *infoPtr)
   if (infoPtr->iHotTracked >= 0)
     KillTimer(infoPtr->hwnd, TAB_HOTTRACK_TIMER);
 
-  CloseThemeData (GetWindowTheme (infoPtr->hwnd));
+  COMCTL32_CloseThemeForWindow (infoPtr->hwnd);
 
   Free (infoPtr);
   return 0;
-}
-
-/* update theme after a WM_THEMECHANGED message */
-static LRESULT theme_changed(const TAB_INFO *infoPtr)
-{
-    HTHEME theme = GetWindowTheme (infoPtr->hwnd);
-    CloseThemeData (theme);
-    OpenThemeData (infoPtr->hwnd, themeClass);
-    InvalidateRect (infoPtr->hwnd, NULL, TRUE);
-    return 0;
 }
 
 static LRESULT TAB_NCCalcSize(WPARAM wParam)
@@ -3354,7 +3373,7 @@ TAB_WindowProc (HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
       return TAB_GetCurFocus (infoPtr);
 
     case TCM_SETCURFOCUS:
-      return TAB_SetCurFocus (infoPtr, (INT)wParam);
+      return TAB_SetCurFocus (infoPtr, (INT)wParam, TRUE);
 
     case TCM_SETMINTABWIDTH:
       return TAB_SetMinTabWidth(infoPtr, (INT)lParam);
@@ -3425,7 +3444,7 @@ TAB_WindowProc (HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
       return 0;
 
     case WM_THEMECHANGED:
-      return theme_changed (infoPtr);
+      return COMCTL32_ThemeChanged (infoPtr->hwnd, L"Tab", TRUE, TRUE);
 
     case WM_KILLFOCUS:
       TAB_KillFocus(infoPtr);
@@ -3466,11 +3485,4 @@ TAB_Register (void)
   wndClass.lpszClassName = WC_TABCONTROLW;
 
   RegisterClassW (&wndClass);
-}
-
-
-void
-TAB_Unregister (void)
-{
-    UnregisterClassW (WC_TABCONTROLW, NULL);
 }

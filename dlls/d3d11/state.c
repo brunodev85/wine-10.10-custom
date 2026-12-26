@@ -1588,9 +1588,9 @@ static enum wined3d_texture_filter_type wined3d_texture_filter_min_from_d3d11(en
     return WINED3D_TEXF_POINT;
 }
 
-static BOOL wined3d_texture_compare_from_d3d11(enum D3D11_FILTER f)
+static enum wined3d_filter_reduction_mode wined3d_filter_reduction_mode_from_d3d11(enum D3D11_FILTER f)
 {
-    return D3D11_DECODE_IS_COMPARISON_FILTER(f);
+    return (enum wined3d_filter_reduction_mode)D3D11_DECODE_FILTER_REDUCTION(f);
 }
 
 static HRESULT d3d_sampler_state_init(struct d3d_sampler_state *state, struct d3d_device *device,
@@ -1616,8 +1616,11 @@ static HRESULT d3d_sampler_state_init(struct d3d_sampler_state *state, struct d3
     wined3d_desc.min_lod = desc->MinLOD;
     wined3d_desc.max_lod = max(desc->MinLOD, desc->MaxLOD);
     wined3d_desc.mip_base_level = 0;
-    wined3d_desc.max_anisotropy = D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc->Filter) ? desc->MaxAnisotropy : 1;
-    wined3d_desc.compare = wined3d_texture_compare_from_d3d11(desc->Filter);
+    if (D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc->Filter) && desc->MaxAnisotropy)
+        wined3d_desc.max_anisotropy = desc->MaxAnisotropy;
+    else
+        wined3d_desc.max_anisotropy = 1;
+    wined3d_desc.reduction_mode = wined3d_filter_reduction_mode_from_d3d11(desc->Filter);
     wined3d_desc.comparison_func = wined3d_cmp_func_from_d3d11(desc->ComparisonFunc);
     wined3d_desc.srgb_decode = TRUE;
 

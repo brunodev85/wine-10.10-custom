@@ -332,18 +332,15 @@ static void MSI_FreePackage( MSIOBJECTHDR *arg)
 {
     MSIPACKAGE *package = (MSIPACKAGE *)arg;
 
-    msi_destroy_assembly_caches( package );
-
     if( package->dialog )
         msi_dialog_destroy( package->dialog );
 
     msiobj_release( &package->db->hdr );
     free_package_structures(package);
     CloseHandle( package->log_file );
+
     if (package->rpc_server_started)
         RpcServerUnregisterIf(s_IWineMsiRemote_v0_0_s_ifspec, NULL, FALSE);
-    if (rpc_handle)
-        RpcBindingFree(&rpc_handle);
     if (package->custom_server_32_process)
         custom_stop_server(package->custom_server_32_process, package->custom_server_32_pipe);
     if (package->custom_server_64_process)
@@ -528,7 +525,12 @@ static LPWSTR get_fusion_filename(MSIPACKAGE *package)
         if (!RegQueryValueExW(hkey, L"InstallPath", NULL, &type, (BYTE *)path, &size))
         {
             len = lstrlenW(path) + lstrlenW(L"fusion.dll") + 2;
-            if (!(filename = malloc(len * sizeof(WCHAR)))) return NULL;
+            if (!(filename = malloc(len * sizeof(WCHAR))))
+            {
+                RegCloseKey(hkey);
+                RegCloseKey(netsetup);
+                return NULL;
+            }
 
             lstrcpyW(filename, path);
             lstrcatW(filename, L"\\");
@@ -668,7 +670,10 @@ static VOID set_installer_properties(MSIPACKAGE *package)
     lstrcatW(pth, L"\\");
     msi_set_property( package->db, L"TemplateFolder", pth, -1 );
 
-    SHGetFolderPathW(NULL, CSIDL_DESKTOP, NULL, 0, pth);
+    if (msi_get_property_int( package->db, L"ALLUSERS", 0 ) == 1)
+        SHGetFolderPathW(NULL, CSIDL_COMMON_DESKTOPDIRECTORY, NULL, 0, pth);
+    else
+        SHGetFolderPathW(NULL, CSIDL_DESKTOP, NULL, 0, pth);
     lstrcatW(pth, L"\\");
     msi_set_property( package->db, L"DesktopFolder", pth, -1 );
 
@@ -1249,11 +1254,6 @@ static WCHAR *get_product_code( MSIDATABASE *db )
     return get_property( db, L"ProductCode" );
 }
 
-static WCHAR *get_product_version( MSIDATABASE *db )
-{
-    return get_property( db, L"ProductVersion" );
-}
-
 static UINT get_registered_local_package( const WCHAR *product, WCHAR *localfile )
 {
     MSIINSTALLCONTEXT context;
@@ -1362,7 +1362,7 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
     }
     else
     {
-        WCHAR *product_version = NULL;
+        WCHAR *package_code = NULL;
 
         if ( UrlIsW( szPackage, URLIS_URL ) )
         {
@@ -1417,29 +1417,28 @@ UINT MSI_OpenPackageW(LPCWSTR szPackage, DWORD dwOptions, MSIPACKAGE **pPackage)
             }
         }
         else
-            product_version = get_product_version( db );
+            package_code = msi_get_package_code( db );
         msiobj_release( &db->hdr );
         TRACE("opening package %s\n", debugstr_w( localfile ));
         r = MSI_OpenDatabaseW( localfile, MSIDBOPEN_TRANSACT, &db );
         if (r != ERROR_SUCCESS)
         {
-            free( product_version );
+            free( package_code );
             return r;
         }
 
-        if (product_version)
+        if (package_code)
         {
-            WCHAR *cache_version = get_product_version( db );
-            if (!product_version != !cache_version ||
-                    (product_version && wcscmp(product_version, cache_version)))
+            WCHAR *cache_code = msi_get_package_code( db );
+            if (!cache_code || wcsicmp( package_code, cache_code ))
             {
                 msiobj_release( &db->hdr );
-                free( product_version );
-                free( cache_version );
+                free( package_code );
+                free( cache_code );
                 return ERROR_PRODUCT_VERSION;
             }
-            free( product_version );
-            free( cache_version );
+            free( package_code );
+            free( cache_code );
         }
     }
     package = MSI_CreatePackage( db );

@@ -67,6 +67,20 @@ static int do_getaddrinfo( const char *node, const char *service,
     }
 }
 
+static char *get_canonname( const char *name )
+{
+    DNS_STATUS status;
+    DNS_RECORDA *rec;
+    char *ret;
+
+    status = DnsQuery_A( name, DNS_TYPE_CNAME, DNS_QUERY_NO_NETBT | DNS_QUERY_NO_MULTICAST, NULL, &rec, NULL );
+    if (status != ERROR_SUCCESS) return NULL;
+
+    ret = strdup( rec->Data.CNAME.pNameHost );
+    DnsRecordListFree( (DNS_RECORD *)rec, DnsFreeRecordList );
+    return ret;
+}
+
 static int dns_only_query( const char *node, const struct addrinfo *hints, struct addrinfo **result )
 {
     DNS_STATUS status;
@@ -74,17 +88,25 @@ static int dns_only_query( const char *node, const struct addrinfo *hints, struc
     struct addrinfo *info, *next;
     struct sockaddr_in *addr;
     struct sockaddr_in6 *addr6;
-    ULONG count = 0;
+    ULONG size, extra_size = 0, count = 0;
+    char *canonname = (char *)node;
 
     if (hints->ai_family != AF_INET && hints->ai_family != AF_INET6 && hints->ai_family != AF_UNSPEC)
     {
         FIXME( "unsupported family %u\n", hints->ai_family );
         return EAI_FAMILY;
     }
+
+    if (hints->ai_flags & AI_CANONNAME) canonname = get_canonname( node );
+
     if (hints->ai_family == AF_INET || hints->ai_family == AF_UNSPEC)
     {
         status = DnsQuery_A( node, DNS_TYPE_A, DNS_QUERY_NO_NETBT | DNS_QUERY_NO_MULTICAST, NULL, &rec, NULL );
-        if (status != ERROR_SUCCESS && status != DNS_ERROR_RCODE_NAME_ERROR) return EAI_FAIL;
+        if (status != ERROR_SUCCESS && status != DNS_ERROR_RCODE_NAME_ERROR)
+        {
+            if (canonname != node) free( canonname );
+            return EAI_FAIL;
+        }
     }
     if (hints->ai_family == AF_INET6 || hints->ai_family == AF_UNSPEC)
     {
@@ -92,6 +114,7 @@ static int dns_only_query( const char *node, const struct addrinfo *hints, struc
         if (status != ERROR_SUCCESS && status != DNS_ERROR_RCODE_NAME_ERROR)
         {
             DnsRecordListFree( (DNS_RECORD *)rec, DnsFreeRecordList );
+            if (canonname != node) free( canonname );
             return EAI_FAIL;
         }
     }
@@ -102,22 +125,34 @@ static int dns_only_query( const char *node, const struct addrinfo *hints, struc
     {
         DnsRecordListFree( (DNS_RECORD *)rec, DnsFreeRecordList );
         DnsRecordListFree( (DNS_RECORD *)rec6, DnsFreeRecordList );
+        if (canonname != node) free( canonname );
         return WSAHOST_NOT_FOUND;
     }
-    if (!(info = calloc( count, sizeof(*info) + sizeof(SOCKADDR_STORAGE) )))
+
+    size = count * (sizeof(*info) + sizeof(SOCKADDR_STORAGE));
+    if (canonname) extra_size = strlen(canonname) + 1;
+    if (!(info = calloc( 1, size + extra_size )))
     {
         DnsRecordListFree( (DNS_RECORD *)rec, DnsFreeRecordList );
         DnsRecordListFree( (DNS_RECORD *)rec6, DnsFreeRecordList );
+        if (canonname != node) free( canonname );
         return WSA_NOT_ENOUGH_MEMORY;
     }
-    *result = info;
+    if (canonname)
+    {
+        strcpy( (char *)info + size, canonname );
+        if (canonname != node) free( canonname );
+        canonname = (char *)info + size;
+    }
 
+    *result = info;
     for (ptr = rec; ptr; ptr = ptr->pNext)
     {
         if (ptr->wType != DNS_TYPE_A) continue;
         info->ai_family   = AF_INET;
         info->ai_socktype = hints->ai_socktype;
         info->ai_protocol = hints->ai_protocol;
+        if (hints->ai_flags & AI_CANONNAME) info->ai_canonname = canonname;
         info->ai_addrlen  = sizeof(struct sockaddr_in);
         info->ai_addr     = (struct sockaddr *)(info + 1);
         addr = (struct sockaddr_in *)info->ai_addr;
@@ -133,6 +168,7 @@ static int dns_only_query( const char *node, const struct addrinfo *hints, struc
         info->ai_family   = AF_INET6;
         info->ai_socktype = hints->ai_socktype;
         info->ai_protocol = hints->ai_protocol;
+        if (hints->ai_flags & AI_CANONNAME) info->ai_canonname = canonname;
         info->ai_addrlen  = sizeof(struct sockaddr_in6);
         info->ai_addr     = (struct sockaddr *)(info + 1);
         addr6 = (struct sockaddr_in6 *)info->ai_addr;
@@ -174,7 +210,9 @@ int WINAPI getaddrinfo( const char *node, const char *service,
             if (!(fqdn = get_fqdn())) return WSA_NOT_ENOUGH_MEMORY;
             node = fqdn;
         }
-        else if (!service && hints && (hints->ai_flags == AI_DNS_ONLY || hints->ai_flags == (AI_ALL | AI_DNS_ONLY)))
+        else if (!service && hints &&
+                 (hints->ai_flags == AI_DNS_ONLY || hints->ai_flags == (AI_ALL | AI_DNS_ONLY) ||
+                  hints->ai_flags == (AI_CANONNAME | AI_DNS_ONLY)))
         {
             ret = dns_only_query( node, hints, info );
             goto done;
@@ -802,7 +840,7 @@ static int __cdecl compare_routes_by_metric_asc( const void *left, const void *r
  */
 static struct hostent *get_local_ips( char *hostname )
 {
-    int numroutes = 0, i, j, default_routes = 0;
+    int numroutes = 0, i, j, default_routes = 0, matched_routes = 0;
     IP_ADAPTER_INFO *adapters = NULL, *k;
     struct hostent *hostlist = NULL;
     MIB_IPFORWARDTABLE *routes = NULL;
@@ -876,10 +914,25 @@ static struct hostent *get_local_ips( char *hostname )
             char *ip = k->IpAddressList.IpAddress.String;
 
             if (route_addrs[i].interface == k->Index)
+            {
                 route_addrs[i].addr.s_addr = inet_addr(ip);
+                if (memcmp( &route_addrs[i].addr.s_addr, magic_loopback_addr, 4 )) ++matched_routes;
+            }
         }
     }
 
+    if (matched_routes)
+    {
+        for (i = 0; i < numroutes; ++i)
+        {
+            if (!memcmp( &route_addrs[i].addr.s_addr, magic_loopback_addr, 4 ))
+            {
+                --numroutes;
+                memmove( &route_addrs[i], &route_addrs[i + 1], sizeof(*route_addrs) * (numroutes - i) );
+                --i;
+            }
+        }
+    }
     /* Allocate a hostent and enough memory for all the IPs,
      * including the NULL at the end of the list.
      */
@@ -1242,7 +1295,7 @@ struct protoent * WINAPI getprotobyname( const char *name )
     cursor = file;
     while ((proto = get_next_protocol( &cursor, file + size )))
     {
-        if (!strcasecmp( proto->p_name, name ))
+        if (!stricmp( proto->p_name, name ))
             break;
     }
 
@@ -1437,7 +1490,7 @@ struct servent * WINAPI getservbyname( const char *name, const char *proto )
     cursor = file;
     while ((serv = get_next_service( &cursor, file + size )))
     {
-        if (!strcasecmp( serv->s_name, name ) && (!proto || !strcasecmp( serv->s_proto, proto )))
+        if (!stricmp( serv->s_name, name ) && (!proto || !stricmp( serv->s_proto, proto )))
             break;
     }
 
@@ -1467,7 +1520,7 @@ struct servent * WINAPI getservbyport( int port, const char *proto )
     cursor = file;
     while ((serv = get_next_service( &cursor, file + size )))
     {
-        if (serv->s_port == port && (!proto || !strcasecmp( serv->s_proto, proto )))
+        if (serv->s_port == port && (!proto || !stricmp( serv->s_proto, proto )))
             break;
     }
 
@@ -1745,7 +1798,7 @@ int WINAPI WSAStringToAddressW( WCHAR *string, int family, WSAPROTOCOL_INFOW *pr
 int WINAPI WSAAddressToStringA( struct sockaddr *addr, DWORD addr_len,
                                 WSAPROTOCOL_INFOA *info, char *string, DWORD *string_len )
 {
-    char buffer[54]; /* 32 digits + 7':' + '[' + '%" + 5 digits + ']:' + 5 digits + '\0' */
+    char buffer[64];
     DWORD size;
 
     TRACE( "addr %s\n", debugstr_sockaddr(addr) );
@@ -1836,7 +1889,7 @@ int WINAPI WSAAddressToStringW( struct sockaddr *addr, DWORD addr_len,
                                 WSAPROTOCOL_INFOW *info, WCHAR *string, DWORD *string_len )
 {
     INT ret;
-    char buf[54]; /* 32 digits + 7':' + '[' + '%" + 5 digits + ']:' + 5 digits + '\0' */
+    char buf[64];
 
     TRACE( "(%p, %lu, %p, %p, %p)\n", addr, addr_len, info, string, string_len );
 
@@ -2174,8 +2227,26 @@ int WINAPI WSAEnumNameSpaceProvidersW( DWORD *len, WSANAMESPACE_INFOW *buffer )
 int WINAPI WSAProviderConfigChange( HANDLE *handle, OVERLAPPED *overlapped,
                                     LPWSAOVERLAPPED_COMPLETION_ROUTINE completion )
 {
+    SOCKET s;
+
     FIXME( "(%p %p %p) Stub!\n", handle, overlapped, completion );
-    return -1;
+
+    if (!handle)
+    {
+        SetLastError( WSAEFAULT );
+        return SOCKET_ERROR;
+    }
+
+    if (*handle != NULL) return 0;
+
+    s = WSASocketW( AF_INET, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED );
+    if (s != INVALID_SOCKET)
+    {
+        *handle = (HANDLE)s;
+        return 0;
+    }
+
+    return SOCKET_ERROR;
 }
 
 
@@ -2315,6 +2386,18 @@ int WINAPI WSCInstallProvider( GUID *provider, const WCHAR *path,
     return 0;
 }
 
+/***********************************************************************
+ *      WSCInstallProvider64_32   (ws2_32.@)
+ */
+int WINAPI WSCInstallProvider64_32( GUID *provider, const WCHAR *path,
+                                    WSAPROTOCOL_INFOW *protocol_info, DWORD count, int *err )
+{
+    FIXME( "(%s, %s, %p, %lu, %p): stub !\n", debugstr_guid(provider),
+           debugstr_w(path), protocol_info, count, err );
+    *err = 0;
+    return 0;
+}
+
 
 /***********************************************************************
  *      WSCDeinstallProvider   (ws2_32.@)
@@ -2344,9 +2427,20 @@ int WINAPI WSCSetApplicationCategory( const WCHAR *path, DWORD len, const WCHAR 
  */
 int WINAPI WSCEnumProtocols( int *protocols, WSAPROTOCOL_INFOW *info, DWORD *len, int *err )
 {
-    int ret = WSAEnumProtocolsW( protocols, info, len );
+    int ret;
 
+    TRACE( "protocols %p, info %p, len %p, err %p.\n", protocols, info, len, err );
+
+    ret = WSAEnumProtocolsW( protocols, info, len );
     if (ret == SOCKET_ERROR) *err = WSAENOBUFS;
-
     return ret;
+}
+
+
+/***********************************************************************
+ *      WSCEnumProtocols32   (ws2_32.@)
+ */
+int WINAPI WSCEnumProtocols32( int *protocols, WSAPROTOCOL_INFOW *info, DWORD *len, int *err )
+{
+    return WSCEnumProtocols( protocols, info, len, err );
 }

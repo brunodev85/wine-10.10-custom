@@ -160,6 +160,16 @@ static BOOL exit_menu = FALSE;
 static SIZE menucharsize;
 static UINT od_item_height; /* default owner drawn item height */
 
+static HMENU get_control_menu( HWND hwnd )
+{
+    return (HMENU)NtUserGetPrivateData( hwnd, 0, sizeof(HMENU) );
+}
+
+static HMENU set_control_menu( HWND hwnd, HMENU menu )
+{
+    return (HMENU)NtUserSetPrivateData( hwnd, 0, sizeof(HMENU), (LONG_PTR)menu );
+}
+
 /**********************************************************************
  *           NtUserCopyAcceleratorTable   (win32u.@)
  */
@@ -525,6 +535,18 @@ static void adjust_menu_item_rect( const struct menu *menu, RECT *rect )
     OffsetRect( rect, menu->items_rect.left, menu->items_rect.top - scroll_offset );
 }
 
+/* Recompute the layout of a menu bar if its height has been invalidated */
+static void update_invalid_menu_bar_layout( struct menu *menu, HWND hwnd )
+{
+    RECT rect = menu->items_rect;
+    HDC hdc;
+
+    if ((menu->wFlags & MF_POPUP) || menu->Height) return;
+    hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_WINDOW );
+    NtUserDrawMenuBarTemp( hwnd, hdc, &rect, 0, 0 );
+    NtUserReleaseDC( hwnd, hdc );
+}
+
 /***********************************************************************
  *           find_item_by_coords
  *
@@ -538,7 +560,7 @@ static void adjust_menu_item_rect( const struct menu *menu, RECT *rect )
  * item that's just outside the items_rect - ie, the one that would
  * be scrolled completely into view.
  */
-static enum hittest find_item_by_coords( const struct menu *menu, POINT pt, UINT *pos )
+static enum hittest find_item_by_coords( struct menu *menu, POINT pt, UINT *pos )
 {
     enum hittest ht = ht_border;
     struct menu_item *item;
@@ -553,6 +575,8 @@ static enum hittest find_item_by_coords( const struct menu *menu, POINT pt, UINT
     if (get_window_long( menu->hWnd, GWL_EXSTYLE ) & WS_EX_LAYOUTRTL) pt.x = rect.right - 1 - pt.x;
     else pt.x -= rect.left;
     pt.y -= rect.top;
+
+    update_invalid_menu_bar_layout( menu, menu->hWnd );
 
     if (!PtInRect( &menu->items_rect, pt ))
     {
@@ -829,6 +853,8 @@ BOOL WINAPI NtUserGetMenuItemRect( HWND hwnd, HMENU handle, UINT item, RECT *rec
         release_menu_ptr( menu );
         return FALSE;
     }
+
+    update_invalid_menu_bar_layout( menu, menu->hWnd );
 
     *rect = menu->items[pos].rect;
     OffsetRect( rect, menu->items_rect.left, menu->items_rect.top );
@@ -1326,7 +1352,10 @@ UINT WINAPI NtUserThunkedMenuItemInfo( HMENU handle, UINT pos, UINT flags, UINT 
         break;
 
     case NtUserSetMenuItemInfo:
-        if (!info || info->cbSize != sizeof(*info))
+        if (!info || info->cbSize != sizeof(*info) ||
+            ((info->fMask & MIIM_CHECKMARKS) &&
+             ((info->hbmpChecked && get_gdi_object_type( info->hbmpChecked ) != NTGDI_OBJ_BITMAP) ||
+              (info->hbmpUnchecked && get_gdi_object_type( info->hbmpUnchecked ) != NTGDI_OBJ_BITMAP))))
         {
             RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
             return FALSE;
@@ -2147,18 +2176,19 @@ static void calc_menu_item_size( HDC hdc, struct menu_item *item, HWND owner, IN
 }
 
 /* Calculate the size of the menu bar */
-static void calc_menu_bar_size( HDC hdc, RECT *rect, struct menu *menu, HWND owner )
+static void calc_menu_bar_size( HDC hdc, POINT pos, UINT width, struct menu *menu, HWND owner )
 {
     UINT start, i, help_pos;
     int org_x, org_y;
     struct menu_item *item;
 
-    if (!rect || !menu || !menu->nItems) return;
+    if (!menu || !menu->nItems) return;
 
-    TRACE( "rect %p %s\n", rect, wine_dbgstr_rect( rect ));
+    TRACE( "pos %s width %u\n", wine_dbgstr_point(&pos), width );
+
     /* Start with a 1 pixel top border.
        This corresponds to the difference between SM_CYMENU and SM_CYMENUSIZE. */
-    SetRect( &menu->items_rect, 0, 0, rect->right - rect->left, 1 );
+    SetRect( &menu->items_rect, 0, 0, width, 1 );
     start = 0;
     help_pos = ~0u;
     menu->textOffset = 0;
@@ -2190,17 +2220,16 @@ static void calc_menu_bar_size( HDC hdc, RECT *rect, struct menu *menu, HWND own
         while (start < i) menu->items[start++].rect.bottom = menu->items_rect.bottom;
     }
 
-    OffsetRect( &menu->items_rect, rect->left, rect->top );
+    OffsetRect( &menu->items_rect, pos.x, pos.y );
     menu->Width = menu->items_rect.right - menu->items_rect.left;
     menu->Height = menu->items_rect.bottom - menu->items_rect.top;
-    rect->bottom = menu->items_rect.bottom;
 
     /* Flush right all items between the MF_RIGHTJUSTIFY and */
     /* the last item (if several lines, only move the last line) */
     if (help_pos == ~0u) return;
     item = &menu->items[menu->nItems-1];
     org_y = item->rect.top;
-    org_x = rect->right - rect->left;
+    org_x = width;
     for (i = menu->nItems - 1; i >= help_pos; i--, item--)
     {
         if (item->rect.top != org_y) break;    /* other line */
@@ -2213,8 +2242,8 @@ static void calc_menu_bar_size( HDC hdc, RECT *rect, struct menu *menu, HWND own
 
 UINT get_menu_bar_height( HWND hwnd, UINT width, INT org_x, INT org_y )
 {
+    POINT pos = { org_x, org_y };
     struct menu *menu;
-    RECT rect_bar;
     HDC hdc;
 
     TRACE( "hwnd %p, width %d, at (%d, %d).\n", hwnd, width, org_x, org_y );
@@ -2223,8 +2252,7 @@ UINT get_menu_bar_height( HWND hwnd, UINT width, INT org_x, INT org_y )
 
     hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_WINDOW );
     NtGdiSelectFont( hdc, get_menu_font(FALSE));
-    SetRect( &rect_bar, org_x, org_y, org_x + width, org_y + get_system_metrics( SM_CYMENU ));
-    calc_menu_bar_size( hdc, &rect_bar, menu, hwnd );
+    calc_menu_bar_size( hdc, pos, width, menu, hwnd );
     NtUserReleaseDC( hwnd, hdc );
     return menu->Height;
 }
@@ -2747,7 +2775,11 @@ DWORD WINAPI NtUserDrawMenuBarTemp( HWND hwnd, HDC hdc, RECT *rect, HMENU handle
 
     prev_font = NtGdiSelectFont( hdc, font );
 
-    if (!menu->Height) calc_menu_bar_size( hdc, rect, menu, hwnd );
+    if (!menu->Height)
+    {
+        POINT pos = { rect->left, rect->top };
+        calc_menu_bar_size( hdc, pos, rect->right - rect->left, menu, hwnd );
+    }
 
     rect->bottom = rect->top + menu->Height;
 
@@ -2906,7 +2938,7 @@ LRESULT popup_menu_window_proc( HWND hwnd, UINT message, WPARAM wparam, LPARAM l
     case WM_CREATE:
         {
             CREATESTRUCTW *cs = (CREATESTRUCTW *)lparam;
-            NtUserSetWindowLongPtr( hwnd, 0, (LONG_PTR)cs->lpCreateParams, FALSE );
+            set_control_menu( hwnd, cs->lpCreateParams );
             return 0;
         }
 
@@ -2917,14 +2949,14 @@ LRESULT popup_menu_window_proc( HWND hwnd, UINT message, WPARAM wparam, LPARAM l
         {
             PAINTSTRUCT ps;
             NtUserBeginPaint( hwnd, &ps );
-            draw_popup_menu( hwnd, ps.hdc, (HMENU)get_window_long_ptr( hwnd, 0, FALSE ));
+            draw_popup_menu( hwnd, ps.hdc, get_control_menu( hwnd ) );
             NtUserEndPaint( hwnd, &ps );
             return 0;
         }
 
     case WM_PRINTCLIENT:
         {
-            draw_popup_menu( hwnd, (HDC)wparam, (HMENU)get_window_long_ptr( hwnd, 0, FALSE ));
+            draw_popup_menu( hwnd, (HDC)wparam, get_control_menu( hwnd ) );
             return 0;
         }
 
@@ -2941,17 +2973,16 @@ LRESULT popup_menu_window_proc( HWND hwnd, UINT message, WPARAM wparam, LPARAM l
         break;
 
     case WM_SHOWWINDOW:
-        if (wparam)
-        {
-            if (!get_window_long_ptr( hwnd, 0, FALSE )) ERR( "no menu to display\n" );
-        }
-        else
-            NtUserSetWindowLongPtr( hwnd, 0, 0, FALSE );
+        if (!wparam) NtUserSetPrivateData( hwnd, 0, sizeof(LONG_PTR), 0 );
+        else if (!get_control_menu( hwnd )) ERR( "no menu to display\n" );
         break;
 
     case MN_GETHMENU:
-        return get_window_long_ptr( hwnd, 0, FALSE );
+        return (LRESULT)get_control_menu( hwnd );
 
+    case WM_NCCREATE:
+        NtUserSetWindowFNID( hwnd, MAKE_FNID(NTUSER_WNDPROC_MENU) );
+        /* fallthrough */
     default:
         return default_window_proc( hwnd, message, wparam, lparam, ansi );
     }
@@ -3174,7 +3205,6 @@ static void select_item( HWND owner, HMENU hmenu, UINT index, BOOL send_select, 
     menu = unsafe_menu_ptr( hmenu );
     if (!menu || !menu->nItems || !menu->hWnd) return;
 
-    if (menu->FocusedItem == index) return;
     if (menu->wFlags & MF_POPUP) hdc = NtUserGetDC( menu->hWnd );
     else hdc = NtUserGetDCEx( menu->hWnd, 0, DCX_CACHE | DCX_WINDOW);
     if (!top_popup)
@@ -3184,6 +3214,13 @@ static void select_item( HWND owner, HMENU hmenu, UINT index, BOOL send_select, 
     }
 
     NtGdiSelectFont( hdc, get_menu_font( FALSE ));
+
+    if (!(menu->wFlags & MF_POPUP) && !menu->Height)
+    {
+        POINT pos = { menu->items_rect.left, menu->items_rect.top };
+        UINT width = menu->items_rect.right - menu->items_rect.left;
+        calc_menu_bar_size( hdc, pos, width, menu, menu->hWnd );
+    }
 
     /* Clear previous highlighted item */
     if (menu->FocusedItem != NO_SELECTED_ITEM)
@@ -3321,7 +3358,8 @@ static void init_sys_menu_popup( HMENU hmenu, DWORD style, DWORD class_style )
 
 static BOOL init_popup( HWND owner, HMENU hmenu, UINT flags )
 {
-    UNICODE_STRING class_name = { .Buffer = MAKEINTRESOURCEW( POPUPMENU_CLASS_ATOM ) };
+    static const WCHAR atomW[] = {'#','3','2','7','6','8',0}; /* POPUPMENU_CLASS_ATOM */
+    UNICODE_STRING class_name = RTL_CONSTANT_STRING(atomW);
     DWORD ex_style = 0;
     struct menu *menu;
 
@@ -3340,10 +3378,10 @@ static BOOL init_popup( HWND owner, HMENU hmenu, UINT flags )
     if (flags & TPM_LAYOUTRTL) ex_style = WS_EX_LAYOUTRTL;
 
     /* NOTE: In Windows, top menu popup is not owned. */
-    menu->hWnd = NtUserCreateWindowEx( ex_style, &class_name, &class_name, NULL,
+    menu->hWnd = NtUserCreateWindowEx( ex_style, &class_name, NULL, NULL,
                                        WS_POPUP, 0, 0, 0, 0, owner, 0,
                                        (HINSTANCE)get_window_long_ptr( owner, GWLP_HINSTANCE, FALSE ),
-                                       (void *)hmenu, 0, NULL, 0, FALSE );
+                                       (void *)hmenu, 0, NULL, (WCHAR *)POPUPMENU_CLASS_ATOM, FALSE );
     return !!menu->hWnd;
 }
 
@@ -4562,11 +4600,8 @@ BOOL WINAPI NtUserHiliteMenuItem( HWND hwnd, HMENU handle, UINT item, UINT hilit
     focused_item = menu->FocusedItem;
     release_menu_ptr(menu);
 
-    if (focused_item != pos)
-    {
-        hide_sub_popups( hwnd, handle_menu, FALSE, 0 );
-        select_item( hwnd, handle_menu, pos, TRUE, 0 );
-    }
+    if (focused_item != pos) hide_sub_popups( hwnd, handle_menu, FALSE, 0 );
+    select_item( hwnd, handle_menu, pos, TRUE, 0 );
 
     return TRUE;
 }
@@ -4595,7 +4630,7 @@ BOOL WINAPI NtUserGetMenuBarInfo( HWND hwnd, LONG id, LONG item, MENUBARINFO *in
             return FALSE;
         }
 
-        hmenu = (HMENU)get_window_long_ptr( hwnd, 0, FALSE );
+        hmenu = get_control_menu( hwnd );
         break;
     case OBJID_MENU:
         hmenu = get_menu( hwnd );

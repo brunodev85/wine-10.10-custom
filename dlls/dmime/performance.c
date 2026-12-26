@@ -20,6 +20,7 @@
 
 #include "dmime_private.h"
 #include "dmusic_midi.h"
+#include "dmksctrl.h"
 #include "wine/rbtree.h"
 #include <math.h>
 
@@ -447,7 +448,8 @@ static ULONG WINAPI performance_Release(IDirectMusicPerformance8 *iface)
   TRACE("(%p): ref=%ld\n", This, ref);
   
   if (ref == 0) {
-    wine_rb_destroy(&This->channel_blocks, channel_block_free, NULL);
+    if (This->channel_blocks.root)
+      WARN("(%p): CloseDown was not called on this performance.\n", This);
     This->safe.DebugInfo->Spare[0] = 0;
     DeleteCriticalSection(&This->safe);
     free(This);
@@ -528,27 +530,27 @@ static HRESULT WINAPI performance_Init(IDirectMusicPerformance8 *iface, IDirectM
 
     if (This->dmusic) return DMUS_E_ALREADY_INITED;
 
-    if ((This->dsound = dsound)) IDirectMusic8_AddRef(This->dsound);
+    if ((This->dsound = dsound)) IDirectSound_AddRef(This->dsound);
     else if (FAILED(hr = performance_init_dsound(This, hwnd))) return hr;
 
     if (dmusic && (This->dmusic = *dmusic)) IDirectMusic_AddRef(This->dmusic);
     else if (FAILED(hr = performance_init_dmusic(This, This->dsound)))
     {
-        IDirectMusicPerformance_CloseDown(iface);
+        IDirectMusicPerformance8_CloseDown(iface);
         return hr;
     }
 
     if (FAILED(hr = IDirectMusic_GetMasterClock(This->dmusic, NULL, &This->master_clock))
             || FAILED(hr = IDirectMusicPerformance8_GetTime(iface, &This->init_time, NULL)))
     {
-        IDirectMusicPerformance_CloseDown(iface);
+        IDirectMusicPerformance8_CloseDown(iface);
         return hr;
     }
 
     if (!(This->message_thread = CreateThread(NULL, 0, message_thread_proc, This, 0, NULL)))
     {
         ERR("Failed to start performance message thread, error %lu\n", GetLastError());
-        IDirectMusicPerformance_CloseDown(iface);
+        IDirectMusicPerformance8_CloseDown(iface);
         return HRESULT_FROM_WIN32(GetLastError());
     }
 
@@ -644,7 +646,7 @@ static BOOL message_needs_flushing(struct message *message, IDirectMusicSegmentS
 
 static void performance_flush_messages(struct performance *This, IDirectMusicSegmentState *state)
 {
-    IDirectMusicPerformance *iface = (IDirectMusicPerformance *)&This->IDirectMusicPerformance8_iface;
+    IDirectMusicPerformance8 *iface = (IDirectMusicPerformance8 *)&This->IDirectMusicPerformance8_iface;
     struct message *message, *next;
     HRESULT hr;
 
@@ -675,58 +677,11 @@ static HRESULT WINAPI performance_Stop(IDirectMusicPerformance8 *iface, IDirectM
         IDirectMusicSegmentState *state, MUSIC_TIME music_time, DWORD flags)
 {
     struct performance *This = impl_from_IDirectMusicPerformance8(iface);
-    struct list states = LIST_INIT(states);
-    struct state_entry *entry, *next;
-    DMUS_PMSG msg = {.mtTime = -1};
-    HRESULT hr;
 
-    FIXME("(%p, %p, %p, %ld, %ld): semi-stub\n", This, segment, state, music_time, flags);
+    TRACE("(%p, %p, %p, %ld, %ld)\n", This, segment, state, music_time, flags);
 
-    if (music_time) FIXME("time parameter %lu not implemented\n", music_time);
-    if (flags != DMUS_SEGF_DEFAULT) FIXME("flags parameter %#lx not implemented\n", flags);
-
-    if (!music_time && FAILED(hr = IDirectMusicPerformance8_GetTime(iface, NULL, &music_time)))
-        return hr;
-
-    EnterCriticalSection(&This->safe);
-
-    if (!state)
-        enum_segment_states(This, segment, &states);
-    else if ((entry = malloc(sizeof(*entry))))
-    {
-        entry->state = state;
-        IDirectMusicSegmentState_AddRef(entry->state);
-        list_add_tail(&states, &entry->entry);
-    }
-
-    if (!segment && !state)
-        performance_flush_messages(This, NULL);
-    else LIST_FOR_EACH_ENTRY(entry, &states, struct state_entry, entry)
-        performance_flush_messages(This, entry->state);
-
-    LIST_FOR_EACH_ENTRY_SAFE(entry, next, &states, struct state_entry, entry)
-    {
-        if (FAILED(hr = performance_send_notification_pmsg(This, music_time, This->notification_segment,
-                GUID_NOTIFICATION_SEGMENT, DMUS_NOTIFICATION_SEGABORT, (IUnknown *)entry->state)))
-            ERR("Failed to send DMUS_NOTIFICATION_SEGABORT, hr %#lx\n", hr);
-        if (FAILED(hr = segment_state_stop(entry->state, iface)))
-            ERR("Failed to stop segment state, hr %#lx\n", hr);
-
-        IDirectMusicSegmentState_Release(entry->state);
-        list_remove(&entry->entry);
-        free(entry);
-    }
-
-    if (!state && !segment)
-    {
-        if (FAILED(hr = performance_send_midi_pmsg(This, &msg, DMUS_PMSGF_MUSICTIME | DMUS_PMSGF_TOOL_IMMEDIATE,
-                MIDI_SYSTEM_RESET, 0, 0)))
-            ERR("Failed to send MIDI_SYSTEM_RESET message, hr %#lx\n", hr);
-    }
-
-    LeaveCriticalSection(&This->safe);
-
-    return S_OK;
+    return IDirectMusicPerformance8_StopEx(iface, state ? (IUnknown *)state : (IUnknown *)segment,
+            music_time, flags & ~DMUS_SEGF_REFTIME);
 }
 
 static HRESULT WINAPI performance_GetSegmentState(IDirectMusicPerformance8 *iface,
@@ -869,7 +824,7 @@ static HRESULT WINAPI performance_MusicToReferenceTime(IDirectMusicPerformance8 
 
     for (tempo = 120.0, duration = tempo_time = 0; music_time > 0; tempo_time += next)
     {
-        if (FAILED(hr = IDirectMusicPerformance_GetParam(iface, &GUID_TempoParam, -1, DMUS_SEG_ALLTRACKS,
+        if (FAILED(hr = IDirectMusicPerformance8_GetParam(iface, &GUID_TempoParam, -1, DMUS_SEG_ALLTRACKS,
                 tempo_time, &next, &param)))
             break;
 
@@ -911,7 +866,7 @@ static HRESULT WINAPI performance_ReferenceToMusicTime(IDirectMusicPerformance8 
 
     for (tempo = 120.0, tempo_time = 0; duration > 0; tempo_time += next, duration -= step)
     {
-        if (FAILED(hr = IDirectMusicPerformance_GetParam(iface, &GUID_TempoParam, -1, DMUS_SEG_ALLTRACKS,
+        if (FAILED(hr = IDirectMusicPerformance8_GetParam(iface, &GUID_TempoParam, -1, DMUS_SEG_ALLTRACKS,
                 tempo_time, &next, &param)))
             break;
 
@@ -929,12 +884,48 @@ static HRESULT WINAPI performance_ReferenceToMusicTime(IDirectMusicPerformance8 
 }
 
 static HRESULT WINAPI performance_IsPlaying(IDirectMusicPerformance8 *iface,
-        IDirectMusicSegment *pSegment, IDirectMusicSegmentState *pSegState)
+        IDirectMusicSegment *segment, IDirectMusicSegmentState *state)
 {
-        struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+    struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+    struct message *message;
+    MUSIC_TIME time;
+    HRESULT hr;
 
-	FIXME("(%p, %p, %p): stub\n", This, pSegment, pSegState);
-	return S_FALSE;
+    TRACE("(%p, %p, %p)\n", This, segment, state);
+
+    if (FAILED(hr = IDirectMusicPerformance_GetTime(iface, NULL, &time)))
+        return hr;
+
+    if (!segment && !state)
+        return E_POINTER;
+
+    EnterCriticalSection(&This->safe);
+
+    LIST_FOR_EACH_ENTRY(message, &This->messages, struct message, entry)
+    {
+        IDirectMusicSegmentState *message_state;
+        MUSIC_TIME start_time;
+
+        if (message->msg.dwType != DMUS_PMSGT_INTERNAL_SEGMENT_TICK
+                && message->msg.dwType != DMUS_PMSGT_INTERNAL_SEGMENT_END)
+            continue;
+
+        message_state = (IDirectMusicSegmentState *)message->msg.punkUser;
+
+        if ((!state || message_state != state)
+               && (!segment || !segment_state_has_segment(message_state, segment)))
+            continue;
+
+        if (FAILED(IDirectMusicSegmentState_GetStartTime(message_state, &start_time))) continue;
+        if (time < start_time) continue;
+
+        LeaveCriticalSection(&This->safe);
+        return S_OK;
+    }
+
+    LeaveCriticalSection(&This->safe);
+
+    return S_FALSE;
 }
 
 static HRESULT WINAPI performance_GetTime(IDirectMusicPerformance8 *iface, REFERENCE_TIME *time, MUSIC_TIME *music_time)
@@ -1137,6 +1128,25 @@ static void performance_update_latency_time(struct performance *This, IDirectMus
     if (FAILED(hr)) ERR("Failed to update performance %p latency, hr %#lx\n", This, hr);
 }
 
+static void set_port_volume(IDirectMusicPort *port, LONG volume)
+{
+    KSPROPERTY volume_prop;
+    IKsControl *control;
+    DWORD volume_size;
+
+    if (FAILED(IDirectMusicPort_QueryInterface(port, &IID_IKsControl, (void **)&control)))
+        return;
+
+    volume_prop.Set = GUID_DMUS_PROP_Volume;
+    volume_prop.Id = 0;
+    volume_prop.Flags = KSPROPERTY_TYPE_SET;
+
+    IKsControl_KsProperty(control, &volume_prop, sizeof(volume_prop), &volume, sizeof(volume),
+            &volume_size);
+
+    IKsControl_Release(control);
+}
+
 static HRESULT perf_dmport_create(struct performance *perf, DMUS_PORTPARAMS *params)
 {
     IDirectMusicPort *port;
@@ -1144,10 +1154,10 @@ static HRESULT perf_dmport_create(struct performance *perf, DMUS_PORTPARAMS *par
     unsigned int i;
     HRESULT hr;
 
-    if (FAILED(hr = IDirectMusic8_GetDefaultPort(perf->dmusic, &guid)))
+    if (FAILED(hr = IDirectMusic_GetDefaultPort(perf->dmusic, &guid)))
         return hr;
 
-    if (FAILED(hr = IDirectMusic8_CreatePort(perf->dmusic, &guid, params, &port, NULL)))
+    if (FAILED(hr = IDirectMusic_CreatePort(perf->dmusic, &guid, params, &port, NULL)))
         return hr;
 
     if (FAILED(hr = IDirectMusicPort_SetDirectSound(port, perf->dsound, NULL))
@@ -1166,6 +1176,7 @@ static HRESULT perf_dmport_create(struct performance *perf, DMUS_PORTPARAMS *par
     }
 
     performance_update_latency_time(perf, port, NULL);
+    set_port_volume(port, perf->lMasterVolume);
     IDirectMusicPort_Release(port);
     return S_OK;
 }
@@ -1196,6 +1207,7 @@ static HRESULT WINAPI performance_AddPort(IDirectMusicPerformance8 *iface, IDire
      */
 
     performance_update_latency_time(This, port, NULL);
+    set_port_volume(port, This->lMasterVolume);
     return S_OK;
 }
 
@@ -1286,7 +1298,7 @@ static HRESULT WINAPI performance_DownloadInstrument(IDirectMusicPerformance8 *i
             note_ranges, note_range_count, port, group, music_channel);
 
     if (!port) port = &tmp_port;
-    if (FAILED(hr = IDirectMusicPerformance_PChannelInfo(iface, port_channel, port, group, music_channel)))
+    if (FAILED(hr = IDirectMusicPerformance8_PChannelInfo(iface, port_channel, port, group, music_channel)))
         return hr;
 
     hr = IDirectMusicPort_DownloadInstrument(*port, instrument, downloaded, note_ranges, note_range_count);
@@ -1356,6 +1368,8 @@ static HRESULT WINAPI performance_SetGlobalParam(IDirectMusicPerformance8 *iface
         void *pParam, DWORD dwSize)
 {
         struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+        struct channel_block *block;
+        int i;
 
 	TRACE("(%p, %s, %p, %ld)\n", This, debugstr_dmguid(rguidType), pParam, dwSize);
 
@@ -1373,6 +1387,11 @@ static HRESULT WINAPI performance_SetGlobalParam(IDirectMusicPerformance8 *iface
 	}
 	if (IsEqualGUID (rguidType, &GUID_PerfMasterVolume)) {
 		memcpy(&This->lMasterVolume, pParam, dwSize);
+		RB_FOR_EACH_ENTRY(block, &This->channel_blocks, struct channel_block, entry)
+		{
+			for (i = 0; i < ARRAYSIZE(block->channels); ++i)
+				set_port_volume(block->channels[i].port, This->lMasterVolume);
+		}
 		TRACE("=> MasterVolume set to %li\n", This->lMasterVolume);
 	}
 
@@ -1454,6 +1473,7 @@ static HRESULT WINAPI performance_CloseDown(IDirectMusicPerformance8 *iface)
 
     performance_set_primary_segment(This, NULL);
     performance_set_control_segment(This, NULL);
+    wine_rb_destroy(&This->channel_blocks, channel_block_free, NULL);
 
     if (This->master_clock)
     {
@@ -1465,8 +1485,8 @@ static HRESULT WINAPI performance_CloseDown(IDirectMusicPerformance8 *iface)
         This->dsound = NULL;
     }
     if (This->dmusic) {
-        IDirectMusic8_SetDirectSound(This->dmusic, NULL, NULL);
-        IDirectMusic8_Release(This->dmusic);
+        IDirectMusic_SetDirectSound(This->dmusic, NULL, NULL);
+        IDirectMusic_Release(This->dmusic);
         This->dmusic = NULL;
     }
     This->audio_paths_enabled = FALSE;
@@ -1545,7 +1565,7 @@ static HRESULT WINAPI performance_InitAudio(IDirectMusicPerformance8 *iface, IDi
                 num_channels, FALSE, &This->pDefaultPath);
         if (FAILED(hr))
         {
-            IDirectMusicPerformance_CloseDown(iface);
+            IDirectMusicPerformance8_CloseDown(iface);
             return hr;
         }
     }
@@ -1618,14 +1638,75 @@ static HRESULT WINAPI performance_PlaySegmentEx(IDirectMusicPerformance8 *iface,
     return hr;
 }
 
-static HRESULT WINAPI performance_StopEx(IDirectMusicPerformance8 *iface, IUnknown *pObjectToStop,
-        __int64 i64StopTime, DWORD dwFlags)
+static HRESULT WINAPI performance_StopEx(IDirectMusicPerformance8 *iface, IUnknown *object,
+        __int64 stop_time, DWORD flags)
 {
-        struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+    struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+    IDirectMusicAudioPath *audio_path = NULL;
+    struct list states = LIST_INIT(states);
+    IDirectMusicSegmentState *state = NULL;
+    IDirectMusicSegment *segment = NULL;
+    struct state_entry *entry, *next;
+    DMUS_PMSG msg = {.mtTime = -1};
+    MUSIC_TIME music_time;
+    HRESULT hr;
 
-	FIXME("(%p, %p, 0x%s, %ld): stub\n", This, pObjectToStop,
-	    wine_dbgstr_longlong(i64StopTime), dwFlags);
-	return S_OK;
+    FIXME("(%p, %p, %I64d, %ld): semi-stub\n", This, object, stop_time, flags);
+
+    if (object)
+    {
+        hr = IUnknown_QueryInterface(object, &IID_IDirectMusicSegment, (void **)&segment);
+        if (FAILED(hr)) hr = IUnknown_QueryInterface(object, &IID_IDirectMusicSegmentState, (void **)&state);
+        if (FAILED(hr)) hr = IUnknown_QueryInterface(object, &IID_IDirectMusicAudioPath, (void **)&audio_path);
+        if (FAILED(hr)) return hr;
+        IUnknown_Release(object);
+    }
+
+    if (audio_path) FIXME("stopping audio path not implemented\n");
+    if (stop_time) FIXME("time parameter %I64d not implemented\n", stop_time);
+    /* NOTE: The time is in music time unless the DMUS_SEGF_REFTIME flag is set. */
+    if (flags != DMUS_SEGF_DEFAULT) FIXME("flags parameter %#lx not implemented\n", flags);
+
+    if ((!(music_time = stop_time) && FAILED(hr = IDirectMusicPerformance8_GetTime(iface, NULL, &music_time))))
+        return hr;
+
+    EnterCriticalSection(&This->safe);
+
+    if (!state)
+        enum_segment_states(This, segment, &states);
+    else if ((entry = malloc(sizeof(*entry))))
+    {
+        entry->state = state;
+        IDirectMusicSegmentState_AddRef(entry->state);
+        list_add_tail(&states, &entry->entry);
+    }
+
+    if (!segment && !state)
+        performance_flush_messages(This, NULL);
+    else LIST_FOR_EACH_ENTRY(entry, &states, struct state_entry, entry)
+        performance_flush_messages(This, entry->state);
+
+    LIST_FOR_EACH_ENTRY_SAFE(entry, next, &states, struct state_entry, entry)
+    {
+        if (FAILED(hr = performance_send_notification_pmsg(This, music_time, This->notification_segment,
+                GUID_NOTIFICATION_SEGMENT, DMUS_NOTIFICATION_SEGABORT, (IUnknown *)entry->state)))
+            ERR("Failed to send DMUS_NOTIFICATION_SEGABORT, hr %#lx\n", hr);
+        if (FAILED(hr = segment_state_stop(entry->state, iface)))
+            ERR("Failed to stop segment state, hr %#lx\n", hr);
+
+        state_entry_destroy(entry);
+    }
+
+    if (!state && !segment)
+    {
+        if (FAILED(hr = performance_send_midi_pmsg(This, &msg, DMUS_PMSGF_MUSICTIME | DMUS_PMSGF_TOOL_IMMEDIATE,
+                MIDI_SYSTEM_RESET, 0, 0)))
+            ERR("Failed to send MIDI_SYSTEM_RESET message, hr %#lx\n", hr);
+    }
+
+    LeaveCriticalSection(&This->safe);
+
+    return S_OK;
 }
 
 static HRESULT WINAPI performance_ClonePMsg(IDirectMusicPerformance8 *iface, DMUS_PMSG *msg, DMUS_PMSG **clone)
@@ -1943,7 +2024,7 @@ static HRESULT WINAPI performance_graph_StampPMsg(IDirectMusicGraph *iface, DMUS
 
     if (msg->pGraph)
     {
-        IDirectMusicTool_Release(msg->pGraph);
+        IDirectMusicGraph_Release(msg->pGraph);
         msg->pGraph = NULL;
     }
 
@@ -1962,7 +2043,7 @@ static HRESULT WINAPI performance_graph_StampPMsg(IDirectMusicGraph *iface, DMUS
     if (SUCCEEDED(hr))
     {
         msg->pGraph = &This->IDirectMusicGraph_iface;
-        IDirectMusicTool_AddRef(msg->pGraph);
+        IDirectMusicGraph_AddRef(msg->pGraph);
     }
 
     return hr;
@@ -2117,7 +2198,7 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
             {
                 msg->mtTime -= note->nOffset;
                 msg->mtTime += max(1, note->mtDuration - 1);
-                if (FAILED(hr = IDirectMusicPerformance8_MusicToReferenceTime(performance, msg->mtTime, &msg->rtTime)))
+                if (FAILED(hr = IDirectMusicPerformance_MusicToReferenceTime(performance, msg->mtTime, &msg->rtTime)))
                     return hr;
                 note->bFlags &= ~DMUS_NOTEF_NOTEON;
                 return DMUS_S_REQUEUE;
@@ -2195,7 +2276,7 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
             msg->dwFlags &= ~DMUS_PMSGF_TOOL_IMMEDIATE;
             msg->dwFlags |= DMUS_PMSGF_TOOL_ATTIME;
 
-            if (FAILED(hr = IDirectMusicPerformance8_SendPMsg(performance, msg)))
+            if (FAILED(hr = IDirectMusicPerformance_SendPMsg(performance, msg)))
             {
                 ERR("Failed to send notification message, hr %#lx\n", hr);
                 return DMUS_S_FREE;
@@ -2221,9 +2302,26 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
     }
 
     case DMUS_PMSGT_WAVE:
+    {
+        DMUS_WAVE_PMSG *wave = (DMUS_WAVE_PMSG *)msg;
+        WAVEFORMATEX format = {0};
+        DWORD pos;
+
+        if (FAILED(hr = IDirectSoundBuffer_GetFormat((IDirectSoundBuffer *)msg->punkUser, &format, sizeof(format),
+                NULL)))
+            WARN("Failed to get wave buffer format, hr %#lx\n", hr);
+
+        IDirectSoundBuffer_Stop((IDirectSoundBuffer *)msg->punkUser);
+
+        pos = wave->rtStartOffset * format.nSamplesPerSec / 10000000 * format.nBlockAlign;
+        if (FAILED(hr = IDirectSoundBuffer_SetCurrentPosition((IDirectSoundBuffer *)msg->punkUser, pos)))
+            WARN("Failed to set wave buffer current position, hr %#lx\n", hr);
+
         if (FAILED(hr = IDirectSoundBuffer_Play((IDirectSoundBuffer *)msg->punkUser, 0, 0, 0)))
             WARN("Failed to play wave buffer, hr %#lx\n", hr);
+
         break;
+    }
 
     case DMUS_PMSGT_INTERNAL_SEGMENT_TICK:
         msg->rtTime += 10000000;
@@ -2303,7 +2401,7 @@ HRESULT create_dmperformance(REFIID iid, void **ret_iface)
     obj->dwPrepareTime  = 1000; /* 1000 ms default */
 
     hr = IDirectMusicPerformance8_QueryInterface(&obj->IDirectMusicPerformance8_iface, iid, ret_iface);
-    IDirectMusicPerformance_Release(&obj->IDirectMusicPerformance8_iface);
+    IDirectMusicPerformance8_Release(&obj->IDirectMusicPerformance8_iface);
     return hr;
 }
 

@@ -1529,7 +1529,7 @@ static struct regsvr_decoder const decoder_list[] = {
 	&GUID_VendorMicrosoft,
 	&GUID_ContainerFormatWmp,
 	"image/jxr",
-	".jxr;.hdp;.wdp",
+	".jxr,.hdp,.wdp",
 	wmp_formats,
 	wmp_patterns
     },
@@ -1667,7 +1667,9 @@ static GUID const * const converter_formats[] = {
     &GUID_WICPixelFormat2bppGray,
     &GUID_WICPixelFormat4bppGray,
     &GUID_WICPixelFormat8bppGray,
+    &GUID_WICPixelFormat8bppAlpha,
     &GUID_WICPixelFormat16bppGray,
+    &GUID_WICPixelFormat16bppGrayHalf,
     &GUID_WICPixelFormat16bppBGR555,
     &GUID_WICPixelFormat16bppBGR565,
     &GUID_WICPixelFormat16bppBGRA5551,
@@ -1683,10 +1685,12 @@ static GUID const * const converter_formats[] = {
     &GUID_WICPixelFormat48bppRGB,
     &GUID_WICPixelFormat48bppRGBHalf,
     &GUID_WICPixelFormat64bppRGBA,
+    &GUID_WICPixelFormat64bppPRGBA,
     &GUID_WICPixelFormat32bppCMYK,
     &GUID_WICPixelFormat96bppRGBFloat,
     &GUID_WICPixelFormat128bppRGBFloat,
     &GUID_WICPixelFormat128bppRGBAFloat,
+    &GUID_WICPixelFormat128bppPRGBAFloat,
     NULL
 };
 
@@ -2265,6 +2269,17 @@ static struct regsvr_pixelformat const pixelformat_list[] = {
         channel_masks_4bit,
         WICPixelFormatNumericRepresentationUnsignedInteger,
         0
+    },
+    {   &GUID_WICPixelFormat8bppAlpha,
+        "The Wine Project",
+        "8bpp Alpha",
+        NULL, /* no version */
+        &GUID_VendorMicrosoft,
+        8, /* bitsperpixel */
+        1, /* channel count */
+        channel_masks_8bit,
+        WICPixelFormatNumericRepresentationUnsignedInteger,
+        1
     },
     {   &GUID_WICPixelFormat8bppGray,
         "The Wine Project",

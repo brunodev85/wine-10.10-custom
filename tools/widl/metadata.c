@@ -108,12 +108,12 @@ metadata_header =
 
 enum
 {
-    STREAM_TABLE,
-    STREAM_STRING,
-    STREAM_USERSTRING,
-    STREAM_GUID,
-    STREAM_BLOB,
-    STREAM_MAX
+    WINMD_STREAM_TABLE,
+    WINMD_STREAM_STRING,
+    WINMD_STREAM_USERSTRING,
+    WINMD_STREAM_GUID,
+    WINMD_STREAM_BLOB,
+    WINMD_STREAM_MAX
 };
 
 static struct
@@ -146,7 +146,7 @@ static void write_headers( UINT image_size )
 
     put_data( &nt_header, sizeof(nt_header) );
 
-    for (i = 0; i < STREAM_MAX; i++)
+    for (i = 0; i < WINMD_STREAM_MAX; i++)
     {
         if (!streams[i].data_size) continue;
         streams_size += streams[i].header_size + streams[i].data_size;
@@ -171,7 +171,7 @@ static void write_headers( UINT image_size )
 
     metadata_header.num_streams = num_streams;
     put_data( &metadata_header, sizeof(metadata_header) );
-    for (i = 0; i < STREAM_MAX; i++)
+    for (i = 0; i < WINMD_STREAM_MAX; i++)
     {
         if (!streams[i].data_size) continue;
         put_data( &streams[i], streams[i].header_size );
@@ -257,8 +257,25 @@ static struct buffer
     UINT  allocated;     /* allocated size in bytes */
     UINT  count;         /* number of entries written */
     BYTE *ptr;
-} strings, strings_idx, userstrings, userstrings_idx, blobs, blobs_idx, guids, tables[TABLE_MAX],
-  tables_idx[TABLE_MAX], tables_disk;
+} tables_disk;
+
+static UINT winmd_count;
+
+static struct winmd
+{
+    struct buffer strings, strings_idx;
+    struct buffer userstrings, userstrings_idx;
+    struct buffer blobs, blobs_idx;
+    struct buffer guids;
+    struct buffer tables[TABLE_MAX], tables_idx[TABLE_MAX], tables_merge_idx[TABLE_MAX];
+    char         *name;
+    char        **imports;
+    UINT          num_imports;
+} **winmd_list, *current_winmd;
+
+#define FOR_EACH_TABLE_ROW(winmd, table, type, cursor) \
+    for (const type *cursor = (const type *)(winmd)->tables[table].ptr; \
+         (BYTE *)cursor < (winmd)->tables[table].ptr + sizeof(type) * (winmd)->tables[table].count; cursor++)
 
 static void *grow_buffer( struct buffer *buf, UINT size )
 {
@@ -370,20 +387,22 @@ static void insert_index( struct buffer *buf_idx, UINT idx, UINT offset, UINT si
 
 static UINT add_string( const char *str )
 {
-    UINT insert_idx, size, offset = strings.offset;
+    struct buffer *strings = &current_winmd->strings;
+    struct buffer *strings_idx = &current_winmd->strings_idx;
+    UINT insert_idx, size, offset = strings->offset;
     const struct index *idx;
 
     if (!str) return 0;
     size = strlen( str ) + 1;
-    if ((idx = find_index( &strings_idx, &strings, (const BYTE *)str, size, FALSE, &insert_idx )))
+    if ((idx = find_index( strings_idx, strings, (const BYTE *)str, size, FALSE, &insert_idx )))
         return idx->offset;
 
-    grow_buffer( &strings, size );
-    memcpy( strings.ptr + offset, str, size );
-    strings.offset += size;
-    strings.count++;
+    grow_buffer( strings, size );
+    memcpy( strings->ptr + offset, str, size );
+    strings->offset += size;
+    strings->count++;
 
-    insert_index( &strings_idx, insert_idx, offset, size );
+    insert_index( strings_idx, insert_idx, offset, size );
     return offset;
 }
 
@@ -394,71 +413,78 @@ static inline int is_special_char( USHORT c )
 
 static UINT add_userstring( const USHORT *str, UINT size )
 {
+    struct buffer *userstrings = &current_winmd->userstrings;
+    struct buffer *userstrings_idx = &current_winmd->userstrings_idx;
     BYTE encoded[4], terminal = 0;
-    UINT i, insert_idx, offset = userstrings.offset, len = encode_int( size + (str ? 1 : 0), encoded );
+    UINT i, insert_idx, offset = userstrings->offset, len = encode_int( size + (str ? 1 : 0), encoded );
     const struct index *idx;
 
     if (!str && offset) return 0;
 
-    if ((idx = find_index( &userstrings_idx, &userstrings, (const BYTE *)str, size, TRUE, &insert_idx )))
+    if ((idx = find_index( userstrings_idx, userstrings, (const BYTE *)str, size, TRUE, &insert_idx )))
         return idx->offset;
 
-    grow_buffer( &userstrings, len + size + 1 );
-    memcpy( userstrings.ptr + userstrings.offset, encoded, len );
-    userstrings.offset += len;
+    grow_buffer( userstrings, len + size + 1 );
+    memcpy( userstrings->ptr + userstrings->offset, encoded, len );
+    userstrings->offset += len;
     if (str)
     {
         for (i = 0; i < size / sizeof(USHORT); i++)
         {
-            *(USHORT *)(userstrings.ptr + userstrings.offset) = str[i];
-            userstrings.offset += sizeof(USHORT);
+            *(USHORT *)(userstrings->ptr + userstrings->offset) = str[i];
+            userstrings->offset += sizeof(USHORT);
             if (is_special_char( str[i] )) terminal = 1;
         }
-        userstrings.ptr[userstrings.offset++] = terminal;
+        userstrings->ptr[userstrings->offset++] = terminal;
     }
-    userstrings.count++;
+    userstrings->count++;
 
-    insert_index( &userstrings_idx, insert_idx, offset, size );
+    insert_index( userstrings_idx, insert_idx, offset, size );
     return offset;
 }
 
 static UINT add_blob( const BYTE *blob, UINT size )
 {
+    struct buffer *blobs = &current_winmd->blobs;
+    struct buffer *blobs_idx = &current_winmd->blobs_idx;
     BYTE encoded[4];
-    UINT insert_idx, offset = blobs.offset, len = encode_int( size, encoded );
+    UINT insert_idx, offset = blobs->offset, len = encode_int( size, encoded );
     const struct index *idx;
 
     if (!blob && offset) return 0;
-    if ((idx = find_index( &blobs_idx, &blobs, blob, size, TRUE, &insert_idx ))) return idx->offset;
+    if ((idx = find_index( blobs_idx, blobs, blob, size, TRUE, &insert_idx ))) return idx->offset;
 
-    grow_buffer( &blobs, len + size );
-    memcpy( blobs.ptr + blobs.offset, encoded, len );
-    blobs.offset += len;
+    grow_buffer( blobs, len + size );
+    memcpy( blobs->ptr + blobs->offset, encoded, len );
+    blobs->offset += len;
     if (blob)
     {
-        memcpy( blobs.ptr + blobs.offset, blob, size );
-        blobs.offset += size;
+        memcpy( blobs->ptr + blobs->offset, blob, size );
+        blobs->offset += size;
     }
-    blobs.count++;
+    blobs->count++;
 
-    insert_index( &blobs_idx, insert_idx, offset, size );
+    insert_index( blobs_idx, insert_idx, offset, size );
     return offset;
 }
 
 static UINT add_guid( const GUID *guid )
 {
-    grow_buffer( &guids, sizeof(*guid) );
-    memcpy( guids.ptr + guids.offset, guid, sizeof(*guid) );
-    guids.offset += sizeof(*guid);
-    return ++guids.count;
+    struct buffer *guids = &current_winmd->guids;
+    grow_buffer( guids, sizeof(*guid) );
+    memcpy( guids->ptr + guids->offset, guid, sizeof(*guid) );
+    guids->offset += sizeof(*guid);
+    return ++guids->count;
 }
 
 /* returns row number */
 static UINT add_row( enum table table, const BYTE *row, UINT row_size )
 {
+    struct buffer *tables = current_winmd->tables;
+    struct buffer *tables_idx = current_winmd->tables_idx;
     const struct index *idx;
     UINT insert_idx, offset = tables[table].offset;
-    BOOL sort = (table != TABLE_PARAM && table != TABLE_FIELD);
+    BOOL sort = (table != TABLE_PARAM && table != TABLE_FIELD && table != TABLE_PROPERTY && table != TABLE_EVENT && table != TABLE_METHODDEF);
 
     if (sort && (idx = find_index( &tables_idx[table], &tables[table], row, row_size, FALSE, &insert_idx )))
         return idx->offset / row_size + 1;
@@ -472,6 +498,58 @@ static UINT add_row( enum table table, const BYTE *row, UINT row_size )
     return tables[table].count;
 }
 
+static inline int cmp_typename( const char *name, const char *namespace, const char *name2, const char *namespace2 )
+{
+    int ret;
+    if ((ret = strcmp( namespace, namespace2 ))) return ret;
+    return strcmp( name, name2 );
+}
+
+static const struct index *find_merge_index( const struct buffer *buf_idx, const struct buffer *buf_data,
+                                             const struct buffer *strings, const char *name, const char *namespace,
+                                             UINT row_offset_name, UINT row_offset_namespace, UINT *insert_idx )
+{
+    int i, c, min = 0, max = buf_idx->count - 1;
+    const struct index *idx, *base = (const struct index *)buf_idx->ptr;
+    const char *name2, *namespace2;
+    UINT offset;
+
+    while (min <= max)
+    {
+        i = (min + max) / 2;
+        idx = &base[i];
+
+        offset = *(UINT *)(buf_data->ptr + idx->offset + row_offset_name);
+        name2 = (const char *)&strings->ptr[offset];
+
+        offset = *(UINT *)(buf_data->ptr + idx->offset + row_offset_namespace);
+        namespace2 = (const char *)&strings->ptr[offset];
+
+        c = cmp_typename( name, namespace, name2, namespace2 );
+
+        if (c < 0) max = i - 1;
+        else if (c > 0) min = i + 1;
+        else return idx;
+    }
+
+    if (insert_idx) *insert_idx = max + 1;
+    return NULL;
+}
+
+/* add index sorted by name and namespace to speed up merge lookups */
+static void add_merge_index( enum table table, UINT name_offset, UINT namespace_offset, UINT row, UINT row_size,
+                             UINT row_offset_name, UINT row_offset_namespace )
+{
+    const char *name = (const char *)&current_winmd->strings.ptr[name_offset];
+    const char *namespace = (const char *)&current_winmd->strings.ptr[namespace_offset];
+    UINT insert_idx;
+
+    if (find_merge_index( &current_winmd->tables_merge_idx[table], &current_winmd->tables[table],
+                          &current_winmd->strings, name, namespace, row_offset_name, row_offset_namespace,
+                          &insert_idx )) return;
+    insert_index( &current_winmd->tables_merge_idx[table], insert_idx, (row - 1) * row_size, row_size );
+}
+
 static void add_bytes( struct buffer *buf, const BYTE *data, UINT size )
 {
     grow_buffer( buf, size );
@@ -479,14 +557,16 @@ static void add_bytes( struct buffer *buf, const BYTE *data, UINT size )
     buf->offset += size;
 }
 
-static void serialize_byte( BYTE value )
+static void serialize_byte( UINT value )
 {
-    add_bytes( &tables_disk, (const BYTE *)&value, sizeof(value) );
+    assert( !(value >> 24) );
+    add_bytes( &tables_disk, (const BYTE *)&value, sizeof(BYTE) );
 }
 
-static void serialize_ushort( USHORT value )
+static void serialize_ushort( UINT value )
 {
-    add_bytes( &tables_disk, (const BYTE *)&value, sizeof(value) );
+    assert( !(value >> 16) );
+    add_bytes( &tables_disk, (const BYTE *)&value, sizeof(USHORT) );
 }
 
 static void serialize_uint( UINT value )
@@ -496,25 +576,25 @@ static void serialize_uint( UINT value )
 
 static void serialize_string_idx( UINT idx )
 {
-    UINT size = strings.offset >> 16 ? sizeof(UINT) : sizeof(USHORT);
+    UINT size = current_winmd->strings.offset >> 16 ? sizeof(UINT) : sizeof(USHORT);
     add_bytes( &tables_disk, (const BYTE *)&idx, size );
 }
 
 static void serialize_guid_idx( UINT idx )
 {
-    UINT size = guids.offset >> 16 ? sizeof(UINT) : sizeof(USHORT);
+    UINT size = current_winmd->guids.offset >> 16 ? sizeof(UINT) : sizeof(USHORT);
     add_bytes( &tables_disk, (const BYTE *)&idx, size );
 }
 
 static void serialize_blob_idx( UINT idx )
 {
-    UINT size = blobs.offset >> 16 ? sizeof(UINT) : sizeof(USHORT);
+    UINT size = current_winmd->blobs.offset >> 16 ? sizeof(UINT) : sizeof(USHORT);
     add_bytes( &tables_disk, (const BYTE *)&idx, size );
 }
 
 static void serialize_table_idx( UINT idx, enum table target )
 {
-    UINT size = tables[target].count >> 16 ? sizeof(UINT) : sizeof(USHORT);
+    UINT size = current_winmd->tables[target].count >> 16 ? sizeof(UINT) : sizeof(USHORT);
     add_bytes( &tables_disk, (const BYTE *)&idx, size );
 }
 
@@ -541,6 +621,16 @@ static enum table typedef_or_ref_to_table( UINT token )
     }
 }
 
+static enum table methoddef_or_ref_to_table( UINT token )
+{
+    switch (token & 0x1)
+    {
+    case 0: return TABLE_METHODDEF;
+    case 1: return TABLE_MEMBERREF;
+    default: assert( 0 );
+    }
+}
+
 static enum table memberref_parent_to_table( UINT token )
 {
     switch (token & 0x7)
@@ -552,6 +642,11 @@ static enum table memberref_parent_to_table( UINT token )
     case 4: return TABLE_TYPESPEC;
     default: assert( 0 );
     }
+}
+
+static UINT memberref_parent_to_row( UINT token )
+{
+    return token >> 3;
 }
 
 static enum table has_constant_to_table( UINT token )
@@ -601,13 +696,23 @@ static enum table customattribute_type_to_table( UINT token )
     }
 }
 
+static enum table has_semantics_to_table( UINT token )
+{
+    switch (token & 0x1)
+    {
+    case 0: return TABLE_EVENT;
+    case 1: return TABLE_PROPERTY;
+    default: assert( 0 );
+    }
+}
+
 struct module_row
 {
-    USHORT generation;
-    UINT   name;
-    UINT   mvid;
-    UINT   encid;
-    UINT   encbaseid;
+    UINT generation;
+    UINT name;
+    UINT mvid;
+    UINT encid;
+    UINT encbaseid;
 };
 
 static UINT add_module_row( UINT name, UINT mvid )
@@ -618,7 +723,7 @@ static UINT add_module_row( UINT name, UINT mvid )
 
 static void serialize_module_table( void )
 {
-    const struct module_row *row = (const struct module_row *)tables[TABLE_MODULE].ptr;
+    const struct module_row *row = (const struct module_row *)current_winmd->tables[TABLE_MODULE].ptr;
 
     serialize_ushort( row->generation );
     serialize_string_idx( row->name );
@@ -637,15 +742,28 @@ struct typeref_row
 static UINT add_typeref_row( UINT scope, UINT name, UINT namespace )
 {
     struct typeref_row row = { scope, name, namespace };
-    return add_row( TABLE_TYPEREF, (const BYTE *)&row, sizeof(row) );
+    UINT rownum = add_row( TABLE_TYPEREF, (const BYTE *)&row, sizeof(row) );
+    add_merge_index( TABLE_TYPEREF, name, namespace, rownum, sizeof(row), FIELD_OFFSET(struct typeref_row, name),
+                     FIELD_OFFSET(struct typeref_row, namespace) );
+    return rownum;
+}
+
+static UINT winmd_find_typeref_row( const struct winmd *winmd, const char *name, const char *namespace )
+{
+    const struct index *idx;
+
+    idx = find_merge_index( &winmd->tables_merge_idx[TABLE_TYPEREF], &winmd->tables[TABLE_TYPEREF], &winmd->strings,
+                            name, namespace, FIELD_OFFSET( struct typeref_row, name ),
+                            FIELD_OFFSET( struct typeref_row, namespace ), NULL );
+    return idx ? idx->offset / sizeof(struct typeref_row) + 1 : 0;
 }
 
 static void serialize_typeref_table( void )
 {
-    const struct typeref_row *row = (const struct typeref_row *)tables[TABLE_TYPEREF].ptr;
+    const struct typeref_row *row = (const struct typeref_row *)current_winmd->tables[TABLE_TYPEREF].ptr;
     UINT i;
 
-    for (i = 0; i < tables[TABLE_TYPEREF].count; i++)
+    for (i = 0; i < current_winmd->tables[TABLE_TYPEREF].count; i++)
     {
         serialize_table_idx( row->scope, resolution_scope_to_table(row->scope) );
         serialize_string_idx( row->name );
@@ -667,19 +785,34 @@ struct typedef_row
 static UINT add_typedef_row( UINT flags, UINT name, UINT namespace, UINT extends, UINT fieldlist, UINT methodlist )
 {
     struct typedef_row row = { flags, name, namespace, extends, fieldlist, methodlist };
+    UINT rownum;
 
-    if (!row.fieldlist) row.fieldlist = tables[TABLE_FIELD].count + 1;
-    if (!row.methodlist) row.methodlist = tables[TABLE_METHODDEF].count + 1;
-    return add_row( TABLE_TYPEDEF, (const BYTE *)&row, sizeof(row) );
+    if (!row.fieldlist) row.fieldlist = current_winmd->tables[TABLE_FIELD].count + 1;
+    if (!row.methodlist) row.methodlist = current_winmd->tables[TABLE_METHODDEF].count + 1;
+
+    rownum = add_row( TABLE_TYPEDEF, (const BYTE *)&row, sizeof(row) );
+    add_merge_index( TABLE_TYPEDEF, name, namespace, rownum, sizeof(row), FIELD_OFFSET(struct typedef_row, name),
+                     FIELD_OFFSET(struct typedef_row, namespace) );
+    return rownum;
+}
+
+static UINT winmd_find_typedef_row( const struct winmd *winmd, const char *name, const char *namespace )
+{
+    const struct index *idx;
+
+    idx = find_merge_index( &winmd->tables_merge_idx[TABLE_TYPEDEF], &winmd->tables[TABLE_TYPEDEF], &winmd->strings,
+                            name, namespace, FIELD_OFFSET( struct typedef_row, name ),
+                            FIELD_OFFSET( struct typedef_row, namespace ), NULL );
+    return idx ? idx->offset / sizeof(struct typedef_row) + 1 : 0;
 }
 
 /* FIXME: enclosing classes should come before enclosed classes */
 static void serialize_typedef_table( void )
 {
-    const struct typedef_row *row = (const struct typedef_row *)tables[TABLE_TYPEDEF].ptr;
+    const struct typedef_row *row = (const struct typedef_row *)current_winmd->tables[TABLE_TYPEDEF].ptr;
     UINT i;
 
-    for (i = 0; i < tables[TABLE_TYPEDEF].count; i++)
+    for (i = 0; i < current_winmd->tables[TABLE_TYPEDEF].count; i++)
     {
         serialize_uint( row->flags );
         serialize_string_idx( row->name );
@@ -693,9 +826,9 @@ static void serialize_typedef_table( void )
 
 struct field_row
 {
-    USHORT flags;
-    UINT   name;
-    UINT   signature;
+    UINT flags;
+    UINT name;
+    UINT signature;
 };
 
 static UINT add_field_row( UINT flags, UINT name, UINT signature )
@@ -706,14 +839,76 @@ static UINT add_field_row( UINT flags, UINT name, UINT signature )
 
 static void serialize_field_table( void )
 {
-    const struct field_row *row = (const struct field_row *)tables[TABLE_FIELD].ptr;
+    const struct field_row *row = (const struct field_row *)current_winmd->tables[TABLE_FIELD].ptr;
     UINT i;
 
-    for (i = 0; i < tables[TABLE_FIELD].count; i++)
+    for (i = 0; i < current_winmd->tables[TABLE_FIELD].count; i++)
     {
         serialize_ushort( row->flags );
         serialize_string_idx( row->name );
         serialize_blob_idx( row->signature );
+        row++;
+    }
+}
+
+struct methoddef_row
+{
+    UINT rva;
+    UINT implflags;
+    UINT flags;
+    UINT name;
+    UINT signature;
+    UINT paramlist;
+};
+
+static UINT add_methoddef_row( UINT implflags, UINT flags, UINT name, UINT signature, UINT paramlist )
+{
+    struct methoddef_row row = { 0, implflags, flags, name, signature, paramlist };
+
+    if (!row.paramlist) row.paramlist = current_winmd->tables[TABLE_PARAM].count + 1;
+    return add_row( TABLE_METHODDEF, (const BYTE *)&row, sizeof(row) );
+}
+
+static void serialize_methoddef_table( void )
+{
+    const struct methoddef_row *row = (const struct methoddef_row *)current_winmd->tables[TABLE_METHODDEF].ptr;
+    UINT i;
+
+    for (i = 0; i < current_winmd->tables[TABLE_METHODDEF].count; i++)
+    {
+        serialize_uint( row->rva );
+        serialize_ushort( row->implflags );
+        serialize_ushort( row->flags );
+        serialize_string_idx( row->name );
+        serialize_blob_idx( row->signature );
+        serialize_table_idx( row->paramlist, TABLE_PARAM );
+        row++;
+    }
+}
+
+struct param_row
+{
+    UINT flags;
+    UINT sequence;
+    UINT name;
+};
+
+static UINT add_param_row( USHORT flags, USHORT sequence, UINT name )
+{
+    struct param_row row = { flags, sequence, name };
+    return add_row( TABLE_PARAM, (const BYTE *)&row, sizeof(row) );
+}
+
+static void serialize_param_table( void )
+{
+    const struct param_row *row = (const struct param_row *)current_winmd->tables[TABLE_PARAM].ptr;
+    UINT i;
+
+    for (i = 0; i < current_winmd->tables[TABLE_PARAM].count; i++)
+    {
+        serialize_ushort( row->flags );
+        serialize_ushort( row->sequence );
+        serialize_string_idx( row->name );
         row++;
     }
 }
@@ -730,6 +925,7 @@ static UINT add_interfaceimpl_row( UINT class, UINT interface )
     return add_row( TABLE_INTERFACEIMPL, (const BYTE *)&row, sizeof(row) );
 }
 
+/* sorted by class, interface */
 static int cmp_interfaceimpl_row( const void *a, const void *b )
 {
     const struct interfaceimpl_row *row = a, *row2 = b;
@@ -740,16 +936,13 @@ static int cmp_interfaceimpl_row( const void *a, const void *b )
     return 0;
 }
 
-/* sorted by class, interface */
 static void serialize_interfaceimpl_table( void )
 {
-    const struct interfaceimpl_row *row = (const struct interfaceimpl_row *)tables[TABLE_INTERFACEIMPL].ptr;
+    const struct interfaceimpl_row *row =
+        (const struct interfaceimpl_row *)current_winmd->tables[TABLE_INTERFACEIMPL].ptr;
     UINT i;
 
-    qsort( tables[TABLE_INTERFACEIMPL].ptr, tables[TABLE_INTERFACEIMPL].count, sizeof(*row),
-           cmp_interfaceimpl_row );
-
-    for (i = 0; i < tables_idx[TABLE_INTERFACEIMPL].count; i++)
+    for (i = 0; i < current_winmd->tables_idx[TABLE_INTERFACEIMPL].count; i++)
     {
         serialize_table_idx( row->class, TABLE_TYPEDEF );
         serialize_table_idx( row->interface, typedef_or_ref_to_table(row->interface) );
@@ -772,10 +965,10 @@ static UINT add_memberref_row( UINT class, UINT name, UINT signature )
 
 static void serialize_memberref_table( void )
 {
-    const struct memberref_row *row = (const struct memberref_row *)tables[TABLE_MEMBERREF].ptr;
+    const struct memberref_row *row = (const struct memberref_row *)current_winmd->tables[TABLE_MEMBERREF].ptr;
     UINT i;
 
-    for (i = 0; i < tables[TABLE_MEMBERREF].count; i++)
+    for (i = 0; i < current_winmd->tables[TABLE_MEMBERREF].count; i++)
     {
         serialize_table_idx( row->class, memberref_parent_to_table(row->class) );
         serialize_string_idx( row->name );
@@ -786,8 +979,8 @@ static void serialize_memberref_table( void )
 
 struct constant_row
 {
-    BYTE type;
-    BYTE padding;
+    UINT type;
+    UINT padding;
     UINT parent;
     UINT value;
 };
@@ -798,6 +991,7 @@ static UINT add_constant_row( BYTE type, UINT parent, UINT value )
     return add_row( TABLE_CONSTANT, (const BYTE *)&row, sizeof(row) );
 }
 
+/* sorted by parent */
 static int cmp_constant_row( const void *a, const void *b )
 {
     const struct constant_row *row = a, *row2 = b;
@@ -806,15 +1000,12 @@ static int cmp_constant_row( const void *a, const void *b )
     return 0;
 }
 
-/* sorted by parent */
 static void serialize_constant_table( void )
 {
-    const struct constant_row *row = (const struct constant_row *)tables[TABLE_CONSTANT].ptr;
+    const struct constant_row *row = (const struct constant_row *)current_winmd->tables[TABLE_CONSTANT].ptr;
     UINT i;
 
-    qsort( tables[TABLE_CONSTANT].ptr, tables[TABLE_CONSTANT].count, sizeof(*row), cmp_constant_row );
-
-    for (i = 0; i < tables_idx[TABLE_CONSTANT].count; i++)
+    for (i = 0; i < current_winmd->tables_idx[TABLE_CONSTANT].count; i++)
     {
         serialize_byte( row->type );
         serialize_byte( row->padding );
@@ -822,6 +1013,15 @@ static void serialize_constant_table( void )
         serialize_blob_idx( row->value );
         row++;
     }
+}
+
+static UINT has_constant( enum table table, UINT row );
+
+static const struct constant_row *winmd_find_constant_row( const struct winmd *winmd, UINT token, enum table table)
+{
+    const struct constant_row key = { .parent = has_constant( table, token ) };
+    return bsearch( &key, winmd->tables[TABLE_CONSTANT].ptr, winmd->tables[TABLE_CONSTANT].count, sizeof(key),
+                    cmp_constant_row );
 }
 
 struct customattribute_row
@@ -837,6 +1037,7 @@ static UINT add_customattribute_row( UINT parent, UINT type, UINT value )
     return add_row( TABLE_CUSTOMATTRIBUTE, (const BYTE *)&row, sizeof(row) );
 }
 
+/* sorted by parent */
 static int cmp_customattribute_row( const void *a, const void *b )
 {
     const struct customattribute_row *row = a, *row2 = b;
@@ -845,16 +1046,13 @@ static int cmp_customattribute_row( const void *a, const void *b )
     return 0;
 }
 
-/* sorted by parent */
 static void serialize_customattribute_table( void )
 {
-    const struct customattribute_row *row = (const struct customattribute_row *)tables[TABLE_CUSTOMATTRIBUTE].ptr;
+    const struct customattribute_row *row =
+        (const struct customattribute_row *)current_winmd->tables[TABLE_CUSTOMATTRIBUTE].ptr;
     UINT i;
 
-    qsort( tables[TABLE_CUSTOMATTRIBUTE].ptr, tables[TABLE_CUSTOMATTRIBUTE].count, sizeof(*row),
-           cmp_customattribute_row );
-
-    for (i = 0; i < tables_idx[TABLE_CUSTOMATTRIBUTE].count; i++)
+    for (i = 0; i < current_winmd->tables_idx[TABLE_CUSTOMATTRIBUTE].count; i++)
     {
         serialize_table_idx( row->parent, has_customattribute_to_table(row->parent) );
         serialize_table_idx( row->type, customattribute_type_to_table(row->type) );
@@ -865,15 +1063,15 @@ static void serialize_customattribute_table( void )
 
 struct assembly_row
 {
-    UINT   hashalgid;
-    USHORT majorversion;
-    USHORT minorversion;
-    USHORT buildnumber;
-    USHORT revisionnumber;
-    UINT   flags;
-    UINT   publickey;
-    UINT   name;
-    UINT   culture;
+    UINT hashalgid;
+    UINT majorversion;
+    UINT minorversion;
+    UINT buildnumber;
+    UINT revisionnumber;
+    UINT flags;
+    UINT publickey;
+    UINT name;
+    UINT culture;
 };
 
 static UINT add_assembly_row( UINT name )
@@ -884,7 +1082,7 @@ static UINT add_assembly_row( UINT name )
 
 static void serialize_assembly_table( void )
 {
-    const struct assembly_row *row = (const struct assembly_row *)tables[TABLE_ASSEMBLY].ptr;
+    const struct assembly_row *row = (const struct assembly_row *)current_winmd->tables[TABLE_ASSEMBLY].ptr;
 
     serialize_uint( row->hashalgid );
     serialize_ushort( row->majorversion );
@@ -899,15 +1097,15 @@ static void serialize_assembly_table( void )
 
 struct assemblyref_row
 {
-    USHORT majorversion;
-    USHORT minorversion;
-    USHORT buildnumber;
-    USHORT revisionnumber;
-    UINT   flags;
-    UINT   publickey;
-    UINT   name;
-    UINT   culture;
-    UINT   hashvalue;
+    UINT majorversion;
+    UINT minorversion;
+    UINT buildnumber;
+    UINT revisionnumber;
+    UINT flags;
+    UINT publickey;
+    UINT name;
+    UINT culture;
+    UINT hashvalue;
 };
 
 static UINT add_assemblyref_row( UINT flags, UINT publickey, UINT name )
@@ -918,10 +1116,10 @@ static UINT add_assemblyref_row( UINT flags, UINT publickey, UINT name )
 
 static void serialize_assemblyref_table( void )
 {
-    const struct assemblyref_row *row = (const struct assemblyref_row *)tables[TABLE_ASSEMBLYREF].ptr;
+    const struct assemblyref_row *row = (const struct assemblyref_row *)current_winmd->tables[TABLE_ASSEMBLYREF].ptr;
     UINT i;
 
-    for (i = 0; i < tables[TABLE_ASSEMBLYREF].count; i++)
+    for (i = 0; i < current_winmd->tables[TABLE_ASSEMBLYREF].count; i++)
     {
         serialize_ushort( row->majorversion );
         serialize_ushort( row->minorversion );
@@ -932,6 +1130,174 @@ static void serialize_assemblyref_table( void )
         serialize_string_idx( row->name );
         serialize_string_idx( row->culture );
         serialize_blob_idx( row->hashvalue );
+        row++;
+    }
+}
+
+struct propertymap_row
+{
+    UINT parent;
+    UINT proplist;
+};
+
+static UINT add_propertymap_row( UINT parent, UINT proplist )
+{
+    struct propertymap_row row = { parent, proplist };
+    return add_row( TABLE_PROPERTYMAP, (const BYTE *)&row, sizeof(row) );
+}
+
+static void serialize_propertymap_table( void )
+{
+    const struct propertymap_row *row = (const struct propertymap_row *)current_winmd->tables[TABLE_PROPERTYMAP].ptr;
+    UINT i;
+
+    for (i = 0; i < current_winmd->tables[TABLE_PROPERTYMAP].count; i++)
+    {
+        serialize_table_idx( row->parent, TABLE_TYPEDEF );
+        serialize_table_idx( row->proplist, TABLE_PROPERTY );
+        row++;
+    }
+}
+
+struct property_row
+{
+    UINT flags;
+    UINT name;
+    UINT type;
+};
+
+static UINT add_property_row( USHORT flags, UINT name, UINT type )
+{
+    struct property_row row = { flags, name, type };
+    return add_row( TABLE_PROPERTY, (const BYTE *)&row, sizeof(row) );
+}
+
+static void serialize_property_table( void )
+{
+    const struct property_row *row = (const struct property_row *)current_winmd->tables[TABLE_PROPERTY].ptr;
+    UINT i;
+
+    for (i = 0; i < current_winmd->tables[TABLE_PROPERTY].count; i++)
+    {
+        serialize_ushort( row->flags );
+        serialize_string_idx( row->name );
+        serialize_blob_idx( row->type );
+        row++;
+    }
+}
+
+struct eventmap_row
+{
+    UINT parent;
+    UINT eventlist;
+};
+
+static UINT add_eventmap_row( UINT parent, UINT eventlist )
+{
+    struct eventmap_row row = { parent, eventlist };
+    return add_row( TABLE_EVENTMAP, (const BYTE *)&row, sizeof(row) );
+}
+
+static void serialize_eventmap_table( void )
+{
+    const struct eventmap_row *row = (const struct eventmap_row *)current_winmd->tables[TABLE_EVENTMAP].ptr;
+    UINT i;
+
+    for (i = 0; i < current_winmd->tables[TABLE_EVENTMAP].count; i++)
+    {
+        serialize_table_idx( row->parent, TABLE_TYPEDEF );
+        serialize_table_idx( row->eventlist, TABLE_EVENT );
+        row++;
+    }
+}
+
+struct event_row
+{
+    UINT flags;
+    UINT name;
+    UINT type;
+};
+
+static UINT add_event_row( USHORT flags, UINT name, UINT type )
+{
+    struct event_row row = { flags, name, type };
+    return add_row( TABLE_EVENT, (const BYTE *)&row, sizeof(row) );
+}
+
+static void serialize_event_table( void )
+{
+    const struct event_row *row = (const struct event_row *)current_winmd->tables[TABLE_EVENT].ptr;
+    UINT i;
+
+    for (i = 0; i < current_winmd->tables[TABLE_EVENT].count; i++)
+    {
+        serialize_ushort( row->flags );
+        serialize_string_idx( row->name );
+        serialize_table_idx( row->type, typedef_or_ref_to_table(row->type) );
+        row++;
+    }
+}
+
+struct methodsemantics_row
+{
+    UINT semantics;
+    UINT method;
+    UINT association;
+};
+
+static UINT add_methodsemantics_row( USHORT flags, UINT name, UINT type )
+{
+    struct methodsemantics_row row = { flags, name, type };
+    return add_row( TABLE_METHODSEMANTICS, (const BYTE *)&row, sizeof(row) );
+}
+
+/* sorted by association */
+static int cmp_methodsemantics_row( const void *a, const void *b )
+{
+    const struct methodsemantics_row *row = a, *row2 = b;
+    if (row->association > row2->association) return 1;
+    if (row->association < row2->association) return -1;
+    return 0;
+}
+
+static void serialize_methodsemantics_table( void )
+{
+    const struct methodsemantics_row *row =
+        (const struct methodsemantics_row *)current_winmd->tables[TABLE_METHODSEMANTICS].ptr;
+    UINT i;
+
+    for (i = 0; i < current_winmd->tables[TABLE_METHODSEMANTICS].count; i++)
+    {
+        serialize_ushort( row->semantics );
+        serialize_table_idx( row->method, TABLE_METHODDEF );
+        serialize_table_idx( row->association, has_semantics_to_table(row->association) );
+        row++;
+    }
+}
+
+struct methodimpl_row
+{
+    UINT class;
+    UINT body;
+    UINT declaration;
+};
+
+static UINT add_methodimpl_row( UINT class, UINT body, UINT declaration )
+{
+    struct methodimpl_row row = { class, body, declaration };
+    return add_row( TABLE_METHODIMPL, (const BYTE *)&row, sizeof(row) );
+}
+
+static void serialize_methodimpl_table( void )
+{
+    const struct methodimpl_row *row = (const struct methodimpl_row *)current_winmd->tables[TABLE_METHODIMPL].ptr;
+    UINT i;
+
+    for (i = 0; i < current_winmd->tables[TABLE_METHODIMPL].count; i++)
+    {
+        serialize_table_idx( row->class, TABLE_TYPEDEF );
+        serialize_table_idx( row->body, methoddef_or_ref_to_table(row->body) );
+        serialize_table_idx( row->declaration, methoddef_or_ref_to_table(row->declaration) );
         row++;
     }
 }
@@ -947,6 +1313,21 @@ static UINT typedef_or_ref( enum table table, UINT row )
     }
 }
 
+static UINT typedef_or_ref_to_row( UINT token )
+{
+    return token >> 2;
+}
+
+static UINT methoddef_or_ref( enum table table, UINT row )
+{
+    switch (table)
+    {
+    case TABLE_METHODDEF: return row << 1;
+    case TABLE_MEMBERREF: return row << 1 | 1;
+    default: assert( 0 );
+    }
+}
+
 static UINT resolution_scope( enum table table, UINT row )
 {
     switch (table)
@@ -957,6 +1338,11 @@ static UINT resolution_scope( enum table table, UINT row )
     case TABLE_TYPEREF: return row << 2 | 3;
     default: assert( 0 );
     }
+}
+
+static UINT resolution_scope_to_row( UINT token )
+{
+    return token >> 2;
 }
 
 static UINT has_constant( enum table table, UINT row )
@@ -1015,6 +1401,16 @@ static UINT customattribute_type( enum table table, UINT row )
     {
     case TABLE_METHODDEF: return row << 3 | 2;
     case TABLE_MEMBERREF: return row << 3 | 3;
+    default: assert( 0 );
+    }
+}
+
+static UINT has_semantics( enum table table, UINT row )
+{
+    switch (table)
+    {
+    case TABLE_EVENT: return row << 1;
+    case TABLE_PROPERTY: return row << 1 | 1;
     default: assert( 0 );
     }
 }
@@ -1106,6 +1502,52 @@ enum
 
 enum
 {
+    METHOD_ATTR_COMPILERCONTROLLED = 0x0000,
+    METHOD_ATTR_PRIVATE            = 0x0001,
+    METHOD_ATTR_FAMANDASSEM        = 0x0002,
+    METHOD_ATTR_ASSEM              = 0x0003,
+    METHOD_ATTR_FAMILY             = 0x0004,
+    METHOD_ATTR_FAMORASSEM         = 0x0005,
+    METHOD_ATTR_PUBLIC             = 0x0006,
+    METHOD_ATTR_STATIC             = 0x0010,
+    METHOD_ATTR_FINAL              = 0x0020,
+    METHOD_ATTR_VIRTUAL            = 0x0040,
+    METHOD_ATTR_HIDEBYSIG          = 0x0080,
+    METHOD_ATTR_NEWSLOT            = 0x0100,
+    METHOD_ATTR_STRICT             = 0x0200,
+    METHOD_ATTR_ABSTRACT           = 0x0400,
+    METHOD_ATTR_SPECIALNAME        = 0x0800,
+    METHOD_ATTR_RTSPECIALNAME      = 0x1000,
+    METHOD_ATTR_PINVOKEIMPL        = 0x2000
+};
+
+enum
+{
+    METHOD_IMPL_IL        = 0x0000,
+    METHOD_IMPL_NATIVE    = 0x0001,
+    METHOD_IMPL_OPTIL     = 0x0002,
+    METHOD_IMPL_RUNTIME   = 0x0003,
+    METHOD_IMPL_UNMANAGED = 0x0004
+};
+
+enum
+{
+    METHOD_SEM_SETTER   = 0x0001,
+    METHOD_SEM_GETTER   = 0x0002,
+    METHOD_SEM_OTHER    = 0x0004,
+    METHOD_SEM_ADDON    = 0x0008,
+    METHOD_SEM_REMOVEON = 0x0010
+};
+
+enum
+{
+    PARAM_ATTR_IN       = 0x0001,
+    PARAM_ATTR_OUT      = 0x0002,
+    PARAM_ATTR_OPTIONAL = 0x0010
+};
+
+enum
+{
     SIG_TYPE_DEFAULT      = 0x00,
     SIG_TYPE_C            = 0x01,
     SIG_TYPE_STDCALL      = 0x02,
@@ -1120,16 +1562,89 @@ enum
     SIG_TYPE_EXPLICITTHIS = 0x40
 };
 
+static void append_import( const char *import )
+{
+    char *ptr, *name = xstrdup( import );
+    UINT size = (current_winmd->num_imports + 1) * sizeof(*current_winmd->imports);
+
+    if ((ptr = strrchr( name, '.' ))) *ptr = 0;
+    current_winmd->imports = xrealloc( current_winmd->imports, size );
+    current_winmd->imports[current_winmd->num_imports++] = name;
+}
+
+static const char *get_import( const char *name )
+{
+    UINT i;
+    for (i = 0; i < current_winmd->num_imports; i++)
+    {
+        if (!strcasecmp( name, current_winmd->imports[i] )) return current_winmd->imports[i];
+    }
+    return NULL;
+}
+
 #define MODULE_ROW      1
 #define MSCORLIB_ROW    1
 
-static UINT add_name( type_t *type, UINT *namespace )
+#define MAX_NAME        256
+
+/* create a type reference if needed and store it in the base type */
+static void create_typeref( type_t *type )
 {
-    UINT name = add_string( type->name );
-    char *str = format_namespace( type->namespace, "", ".", NULL, NULL );
-    *namespace = add_string( str );
-    free( str );
-    return name;
+    UINT namespace, assemblyref, scope;
+    char *namespace_str;
+    const char *import_name;
+    type_t *base_type;
+
+    while (type_get_type( type ) == TYPE_POINTER) type = type_pointer_get_ref_type( type );
+    base_type = type_get_real_type( type );
+
+    if (base_type->md.ref) return;
+
+    /* basic types don't get a reference */
+    if (!base_type->name) return;
+
+    /* HSTRING is treated as a fundamental type */
+    if (type->name && !strcmp( type->name, "HSTRING__" )) return;
+
+    /* IInspectable is treated as a fundamental type */
+    if (type->name && !strcmp( base_type->name, "IInspectable" )) return;
+
+    /* GUID is imported from mscorlib */
+    if (type->name && !strcmp( type->name, "GUID" ))
+    {
+        scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
+        base_type->md.ref = add_typeref_row( scope, add_string("Guid"), add_string("System") );
+        return;
+    }
+
+    if (base_type->winmd_short_name)
+        base_type->md.name = add_string( base_type->winmd_short_name );
+    else
+        base_type->md.name = add_string( base_type->name );
+
+    namespace_str = format_namespace( base_type->namespace, "", ".", NULL, NULL );
+    base_type->md.namespace = add_string( namespace_str );
+
+    if (base_type->md.namespace && (import_name = get_import( namespace_str )))
+    {
+        assemblyref = add_assemblyref_row( 0x200, 0, add_string(import_name) );
+        scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+        base_type->md.ref = add_typeref_row( scope, base_type->md.name, base_type->md.namespace );
+    }
+    else if (!base_type->md.namespace) /* types without namespace are imported from Windows.Foundation */
+    {
+        namespace = add_string( "Windows.Foundation" );
+        assemblyref = add_assemblyref_row( 0x200, 0, namespace );
+        scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+        base_type->md.ref = add_typeref_row( scope, base_type->md.name, namespace );
+    }
+    else
+    {
+        scope = resolution_scope( TABLE_MODULE, MODULE_ROW );
+        base_type->md.ref = add_typeref_row( scope, base_type->md.name, base_type->md.namespace );
+    }
+
+    free( namespace_str );
 }
 
 static UINT make_field_value_sig( UINT token, BYTE *buf )
@@ -1148,8 +1663,6 @@ enum
     LARGE_GUID_HEAP   = 0x02,
     LARGE_BLOB_HEAP   = 0x04
 };
-
-static char *assembly_name;
 
 static enum element_type map_basic_type( enum type_basic_type type, int sign )
 {
@@ -1178,16 +1691,16 @@ static UINT make_struct_field_sig( const var_t *var, BYTE *buf )
 {
     const type_t *type = var->declspec.type;
 
-    if (!strcmp( type->name, "HSTRING" ))
+    if (type->name && !strcmp( type->name, "HSTRING" ))
     {
         buf[0] = SIG_TYPE_FIELD;
         buf[1] = ELEMENT_TYPE_STRING;
         return 2;
     }
 
-    if (!strcmp( type->name, "GUID" ))
+    if (type->name && !strcmp( type->name, "GUID" ))
     {
-        UINT token = typedef_or_ref( TABLE_TYPEREF, type->md.ref );
+        UINT token = typedef_or_ref( TABLE_TYPEREF, type_get_real_type(type)->md.ref );
         return make_field_value_sig( token, buf );
     }
 
@@ -1235,11 +1748,228 @@ static UINT make_member_sig2( UINT type, UINT token, BYTE *buf )
     return len;
 }
 
-static UINT make_contract_value( const type_t *type, BYTE *buf )
+static UINT make_member_sig3( UINT token, BYTE *buf )
 {
-    const expr_t *contract = get_attrp( type->attrs, ATTR_CONTRACT );
-    char *name = format_namespace( contract->u.tref.type->namespace, "", ".", contract->u.tref.type->name, NULL );
-    UINT version = contract->ref->u.integer.value, len = strlen( name );
+    UINT len = 4;
+
+    buf[0] = SIG_TYPE_HASTHIS;
+    buf[1] = 3;
+    buf[2] = ELEMENT_TYPE_VOID;
+    buf[3] = ELEMENT_TYPE_CLASS;
+    len += encode_int( token, buf + 4 );
+    buf[len++] = ELEMENT_TYPE_U4;
+    buf[len++] = ELEMENT_TYPE_STRING;
+    return len;
+}
+
+static UINT make_member_sig4( UINT token, UINT token2, BYTE *buf )
+{
+    UINT len = 4;
+
+    buf[0] = SIG_TYPE_HASTHIS;
+    buf[1] = 4;
+    buf[2] = ELEMENT_TYPE_VOID;
+    buf[3] = ELEMENT_TYPE_CLASS;
+    len += encode_int( token, buf + 4 );
+    buf[len++] = ELEMENT_TYPE_VALUETYPE;
+    len += encode_int( token2, buf + len );
+    buf[len++] = ELEMENT_TYPE_U4;
+    buf[len++] = ELEMENT_TYPE_STRING;
+    return len;
+}
+
+static UINT make_type_sig( const type_t *type, BYTE *buf )
+{
+    UINT len = 0;
+
+    if (type->name && !strcmp( type->name, "HSTRING" ))
+    {
+        buf[0] = ELEMENT_TYPE_STRING;
+        return 1;
+    }
+
+    type = type_get_real_type( type );
+
+    switch (type_get_type( type ))
+    {
+    case TYPE_POINTER:
+    {
+        const type_t *ref_type = type_pointer_get_ref_type( type );
+        BOOL skip_byref = FALSE;
+
+        switch (type_get_type( ref_type ))
+        {
+        case TYPE_DELEGATE:
+        case TYPE_INTERFACE:
+        case TYPE_RUNTIMECLASS:
+            skip_byref = TRUE;
+            break;
+        default:
+            break;
+        }
+        if (!skip_byref) buf[len++] = ELEMENT_TYPE_BYREF;
+        len += make_type_sig( ref_type, buf + len );
+        break;
+    }
+    case TYPE_ARRAY:
+        buf[len++] = ELEMENT_TYPE_SZARRAY;
+        len += make_type_sig( type_array_get_element_type(type), buf + len );
+        break;
+
+    case TYPE_INTERFACE:
+        buf[len++] = ELEMENT_TYPE_OBJECT;
+        break;
+
+    case TYPE_DELEGATE:
+    case TYPE_RUNTIMECLASS:
+        buf[len++] = ELEMENT_TYPE_CLASS;
+        len += encode_int( typedef_or_ref(TABLE_TYPEREF, type->md.ref), buf + 1 );
+        break;
+
+    case TYPE_ENUM:
+    case TYPE_STRUCT:
+        buf[len++] = ELEMENT_TYPE_VALUETYPE;
+        len += encode_int( typedef_or_ref(TABLE_TYPEREF, type->md.ref), buf + 1 );
+        break;
+
+    case TYPE_BASIC:
+        buf[len++] = map_basic_type( type_basic_get_type(type), type_basic_get_sign(type) );
+        break;
+
+    default:
+        fprintf( stderr, "Unhandled type %u.\n", type_get_type( type ) );
+        exit( 1 );
+    }
+    return len;
+}
+
+static BOOL is_retval( const var_t *arg )
+{
+    const type_t *type = arg->declspec.type;
+
+    /* array return values are encoded as out parameters even if the retval attribute is present */
+    if (!is_attr( arg->attrs, ATTR_RETVAL ) || type_get_type( type ) == TYPE_ARRAY) return FALSE;
+    return TRUE;
+}
+
+static UINT make_method_sig( const var_t *method, BYTE *buf, BOOL is_static )
+{
+    const var_t *arg;
+    const var_list_t *arg_list = type_function_get_args( method->declspec.type );
+    UINT len = 3;
+
+    buf[0] = is_static ? SIG_TYPE_DEFAULT : SIG_TYPE_HASTHIS;
+    buf[1] = 0;
+    buf[2] = ELEMENT_TYPE_VOID;
+
+    if (!arg_list) return 3;
+
+    /* add return value first */
+    LIST_FOR_EACH_ENTRY( arg, arg_list, var_t, entry )
+    {
+        const type_t *type;
+
+        if (!is_retval( arg )) continue;
+        type = type_pointer_get_ref_type( arg->declspec.type ); /* retval must be a pointer */
+        len = make_type_sig( type, buf + 2 ) + 2;
+    }
+
+    /* add remaining parameters */
+    LIST_FOR_EACH_ENTRY( arg, arg_list, var_t, entry )
+    {
+        if (is_size_param( arg, arg_list ) || is_retval( arg ) ) continue;
+        len += make_type_sig( arg->declspec.type, buf + len );
+        buf[1]++;
+    }
+    return len;
+}
+
+static UINT make_property_sig( const var_t *method, BYTE *buf, BOOL is_static )
+{
+    const var_t *arg;
+    const var_list_t *arg_list = type_function_get_args( method->declspec.type );
+    UINT len = 3;
+
+    buf[0] = is_static ? SIG_TYPE_PROPERTY : SIG_TYPE_HASTHIS | SIG_TYPE_PROPERTY;
+    buf[1] = 0;
+    buf[2] = ELEMENT_TYPE_VOID;
+
+    LIST_FOR_EACH_ENTRY( arg, arg_list, var_t, entry )
+    {
+        const type_t *type;
+
+        if (!is_retval( arg )) continue;
+        type = type_pointer_get_ref_type( arg->declspec.type ); /* retval must be a pointer */
+        len = make_type_sig( type, buf + 2 ) + 2;
+    }
+
+    return len;
+}
+
+static UINT make_activation_sig( const var_t *method, BYTE *buf )
+{
+    const var_t *arg;
+    UINT len = 3;
+
+    buf[0] = SIG_TYPE_HASTHIS;
+    buf[1] = 0;
+    buf[2] = ELEMENT_TYPE_VOID;
+
+    if (method) LIST_FOR_EACH_ENTRY( arg, type_function_get_args(method->declspec.type), var_t, entry )
+    {
+        if (is_retval( arg )) continue;
+        len += make_type_sig( arg->declspec.type, buf + len );
+        buf[1]++;
+    }
+
+    return len;
+}
+
+static UINT make_composition_sig( const var_t *method, BYTE *buf )
+{
+    const var_t *arg;
+    UINT len = 3, count = 0;
+
+    buf[0] = SIG_TYPE_HASTHIS;
+    buf[1] = 0;
+    buf[2] = ELEMENT_TYPE_VOID;
+
+    if (method) LIST_FOR_EACH_ENTRY( arg, type_function_get_args(method->declspec.type), var_t, entry ) count++;
+
+    if (method) assert( count >= 3 );
+
+    if (count > 3) LIST_FOR_EACH_ENTRY( arg, type_function_get_args(method->declspec.type), var_t, entry )
+    {
+        if (--count < 3) break; /* omit last 3 standard composition args */
+        len += make_type_sig( arg->declspec.type, buf + len );
+        buf[1]++;
+    }
+
+    return len;
+}
+
+static UINT make_deprecated_sig( UINT token, BYTE *buf )
+{
+    UINT len = 5;
+
+    buf[0] = SIG_TYPE_HASTHIS;
+    buf[1] = 4;
+    buf[2] = ELEMENT_TYPE_VOID;
+    buf[3] = ELEMENT_TYPE_STRING;
+    buf[4] = ELEMENT_TYPE_VALUETYPE;
+    len += encode_int( token, buf + 5 );
+    buf[len++] = ELEMENT_TYPE_U4;
+    buf[len++] = ELEMENT_TYPE_STRING;
+
+    return len;
+}
+
+static UINT make_contract_value( const attr_t *attr, BYTE *buf )
+{
+    const expr_t *expr = attr->u.pval;
+    const type_t *contract = expr->u.var->declspec.type;
+    char *name = format_namespace( contract->namespace, "", ".", contract->name, NULL );
+    UINT version = expr->ref->u.integer.value, len = strlen( name );
 
     buf[0] = 1;
     buf[1] = 0;
@@ -1255,24 +1985,38 @@ static UINT make_contract_value( const type_t *type, BYTE *buf )
     return len;
 }
 
-static UINT make_version_value( const type_t *type, BYTE *buf )
+static UINT make_version_value( const attr_t *attr, BYTE *buf )
 {
-    UINT version = get_attrv( type->attrs, ATTR_VERSION );
+    const version_t *version;
+    UINT value;
+
+    if (attr && (version = attr->u.pval)) value = (version->major << 16) | version->minor;
+    else value = 1;
 
     buf[0] = 1;
     buf[1] = 0;
-    buf[2] = is_attr( type->attrs, ATTR_VERSION ) ? 0 : 1;
-    buf[3] = 0;
-    memcpy( buf + 4, &version, sizeof(version) );
+    memcpy( buf + 2, &value, sizeof(value) );
+    buf[6] = buf[7] = 0;
     return 8;
 }
 
-static void add_contract_attr_step1( type_t *type )
+static attr_t *get_attr( const attr_list_t *list, enum attr_type attr_type )
+{
+    attr_t *attr;
+    if (list) LIST_FOR_EACH_ENTRY( attr, list, attr_t, entry )
+    {
+        if (attr->type == attr_type ) return attr;
+    }
+    return NULL;
+}
+
+static void add_contract_attr_step1( const type_t *type )
 {
     UINT assemblyref, scope, typeref, typeref_type, class, sig_size;
     BYTE sig[32];
+    attr_t *attr;
 
-    if (!is_attr( type->attrs, ATTR_CONTRACT )) return;
+    if (!(attr = get_attr( type->attrs, ATTR_CONTRACT ))) return;
 
     add_assemblyref_row( 0x200, 0, add_string("windowscontracts") );
     assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
@@ -1285,85 +2029,89 @@ static void add_contract_attr_step1( type_t *type )
 
     class = memberref_parent( TABLE_TYPEREF, typeref );
     sig_size = make_member_sig( typedef_or_ref(TABLE_TYPEREF, typeref_type), sig );
-    type->md.member[MD_ATTR_CONTRACT] = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sig_size) );
+    attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sig_size) );
 }
 
-static void add_contract_attr_step2( type_t *type )
+static void add_contract_attr_step2( const type_t *type )
 {
     UINT parent, attr_type, value_size;
-    BYTE value[256 + sizeof(UINT) + 5];
+    BYTE value[MAX_NAME + sizeof(UINT) + 5];
+    const attr_t *attr;
 
-    if (!is_attr( type->attrs, ATTR_CONTRACT )) return;
+    if (!(attr = get_attr( type->attrs, ATTR_CONTRACT ))) return;
 
     parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
-    attr_type = customattribute_type( TABLE_MEMBERREF, type->md.member[MD_ATTR_CONTRACT] );
-    value_size = make_contract_value( type, value );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+    value_size = make_contract_value( attr, value );
     add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
 }
 
-static void add_version_attr_step1( type_t *type )
+static void add_version_attr_step1( const type_t *type )
 {
     static const BYTE sig[] = { SIG_TYPE_HASTHIS, 1, ELEMENT_TYPE_VOID, ELEMENT_TYPE_U4 };
     UINT assemblyref, scope, typeref, class;
+    attr_t *attr;
 
-    if (!is_attr( type->attrs, ATTR_VERSION ) && is_attr( type->attrs, ATTR_CONTRACT )) return;
+    if (!(attr = get_attr( type->attrs, ATTR_VERSION )) && is_attr( type->attrs, ATTR_CONTRACT )) return;
 
     assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
     scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
 
     typeref = add_typeref_row( scope, add_string("VersionAttribute"), add_string("Windows.Foundation.Metadata") );
     class = memberref_parent( TABLE_TYPEREF, typeref );
-    type->md.member[MD_ATTR_VERSION] = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
+    attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
 }
 
-static void add_version_attr_step2( type_t *type )
+static void add_version_attr_step2( const type_t *type )
 {
     UINT parent, attr_type, value_size;
     BYTE value[8];
+    const attr_t *attr;
 
-    if (!is_attr( type->attrs, ATTR_VERSION ) && is_attr( type->attrs, ATTR_CONTRACT )) return;
+    if (!(attr = get_attr( type->attrs, ATTR_VERSION )) && is_attr( type->attrs, ATTR_CONTRACT )) return;
 
     parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
-    attr_type = customattribute_type( TABLE_MEMBERREF, type->md.member[MD_ATTR_VERSION] );
-    value_size = make_version_value( type, value );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+    value_size = make_version_value( attr, value );
     add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
 }
 
-static void add_flags_attr_step1( type_t *type )
+static void add_flags_attr_step1( const type_t *type )
 {
     static const BYTE sig[] = { SIG_TYPE_HASTHIS, 0, ELEMENT_TYPE_VOID };
     UINT scope, typeref, class;
+    attr_t *attr;
 
-    if (!is_attr( type->attrs, ATTR_FLAGS )) return;
+    if (!(attr = get_attr( type->attrs, ATTR_FLAGS ))) return;
 
     scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
     typeref = add_typeref_row( scope, add_string("FlagsAttribute"), add_string("System") );
     class = memberref_parent( TABLE_TYPEREF, typeref );
-    type->md.member[MD_ATTR_FLAGS] = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
+    attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
 }
 
-static void add_flags_attr_step2( type_t *type )
+static void add_flags_attr_step2( const type_t *type )
 {
     static const BYTE value[] = { 0x01, 0x00, 0x00, 0x00 };
     UINT parent, attr_type;
+    const attr_t *attr;
 
-    if (!is_attr( type->attrs, ATTR_FLAGS )) return;
+    if (!(attr = get_attr( type->attrs, ATTR_FLAGS ))) return;
 
     parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
-    attr_type = customattribute_type( TABLE_MEMBERREF, type->md.member[MD_ATTR_FLAGS] );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
     add_customattribute_row( parent, attr_type, add_blob(value, sizeof(value)) );
 }
 
 static void add_enum_type_step1( type_t *type )
 {
-    UINT name, namespace, scope, typeref;
-
-    name = add_name( type, &namespace );
+    UINT scope, typeref;
 
     scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
     typeref = add_typeref_row( scope, add_string("Enum"), add_string("System") );
     type->md.extends = typedef_or_ref( TABLE_TYPEREF, typeref );
-    type->md.ref = add_typeref_row( resolution_scope(TABLE_MODULE, MODULE_ROW), name, namespace );
+
+    create_typeref( type );
 
     add_version_attr_step1( type );
     add_contract_attr_step1( type );
@@ -1373,19 +2121,17 @@ static void add_enum_type_step1( type_t *type )
 static void add_enum_type_step2( type_t *type )
 {
     BYTE sig_value[] = { SIG_TYPE_FIELD, ELEMENT_TYPE_I4 };
-    UINT name, namespace, field, parent, sig_size;
+    UINT field, parent, sig_size;
     BYTE sig_field[32];
     const var_t *var;
 
     if (is_attr( type->attrs, ATTR_FLAGS )) sig_value[1] = ELEMENT_TYPE_U4;
 
-    name = add_name( type, &namespace );
-
     field = add_field_row( FIELD_ATTR_PRIVATE | FIELD_ATTR_SPECIALNAME | FIELD_ATTR_RTSPECIALNAME,
                            add_string("value__"), add_blob(sig_value, sizeof(sig_value)) );
 
-    type->md.def = add_typedef_row( TYPE_ATTR_PUBLIC | TYPE_ATTR_SEALED | TYPE_ATTR_UNKNOWN, name, namespace,
-                                    type->md.extends, field, 1 );
+    type->md.def = add_typedef_row( TYPE_ATTR_PUBLIC | TYPE_ATTR_SEALED | TYPE_ATTR_UNKNOWN, type->md.name,
+                                    type->md.namespace, type->md.extends, field, 0 );
 
     sig_size = make_field_value_sig( typedef_or_ref(TABLE_TYPEREF, type->md.ref), sig_field );
 
@@ -1406,33 +2152,28 @@ static void add_enum_type_step2( type_t *type )
 
 static void add_struct_type_step1( type_t *type )
 {
-    UINT name, namespace, scope, typeref;
+    UINT scope, typeref;
     const var_t *var;
-
-    name = add_name( type, &namespace );
-    scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
 
     LIST_FOR_EACH_ENTRY( var, type_struct_get_fields(type), const var_t, entry )
     {
-        type_t *field_type = var->declspec.type;
-        if (!strcmp( field_type->name, "GUID" ))
-            field_type->md.ref = add_typeref_row( scope, add_string("Guid"), add_string("System") );
+        create_typeref( var->declspec.type );
     }
 
+    scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
     typeref = add_typeref_row( scope, add_string("ValueType"), add_string("System") );
     type->md.extends = typedef_or_ref( TABLE_TYPEREF, typeref );
-    type->md.ref = add_typeref_row( resolution_scope(TABLE_MODULE, MODULE_ROW), name, namespace );
+
+    create_typeref( type );
 
     add_contract_attr_step1( type );
 }
 
 static void add_struct_type_step2( type_t *type )
 {
-    UINT name, namespace, field, flags, sig_size, first_field = 0;
+    UINT field, flags, sig_size, first_field = 0;
     const var_t *var;
     BYTE sig[32];
-
-    name = add_name( type, &namespace );
 
     LIST_FOR_EACH_ENTRY( var, type_struct_get_fields(type), const var_t, entry )
     {
@@ -1442,47 +2183,51 @@ static void add_struct_type_step2( type_t *type )
     }
 
     flags = TYPE_ATTR_PUBLIC | TYPE_ATTR_SEQUENTIALLAYOUT | TYPE_ATTR_SEALED | TYPE_ATTR_UNKNOWN;
-    type->md.def = add_typedef_row( flags, name, namespace, type->md.extends, first_field, 0 );
+    type->md.def = add_typedef_row( flags, type->md.name, type->md.namespace, type->md.extends, first_field, 0 );
 
     add_contract_attr_step2( type );
 }
 
-static void add_uuid_attr_step1( type_t *type )
+static void add_uuid_attr_step1( const type_t *type )
 {
     static const BYTE sig[] =
         { SIG_TYPE_HASTHIS, 11, ELEMENT_TYPE_VOID, ELEMENT_TYPE_U4, ELEMENT_TYPE_U2, ELEMENT_TYPE_U2,
           ELEMENT_TYPE_U1, ELEMENT_TYPE_U1, ELEMENT_TYPE_U1, ELEMENT_TYPE_U1, ELEMENT_TYPE_U1, ELEMENT_TYPE_U1,
           ELEMENT_TYPE_U1, ELEMENT_TYPE_U1 };
     UINT assemblyref, scope, typeref, class;
+    attr_t *attr;
+
+    if (!(attr = get_attr( type->attrs, ATTR_UUID ))) return;
 
     assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
     scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
     typeref = add_typeref_row( scope, add_string("GuidAttribute"), add_string("Windows.Foundation.Metadata") );
 
     class = memberref_parent( TABLE_TYPEREF, typeref );
-    type->md.member[MD_ATTR_UUID] = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
+    attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
 }
 
-static void add_uuid_attr_step2( type_t *type )
+static void add_uuid_attr_step2( const type_t *type )
 {
-    static const BYTE default_uuid[] =
-        { 0xe7, 0x1f, 0xb5, 0x67, 0x6e, 0x38, 0x31, 0x5a, 0x8a, 0x1c, 0x89, 0x83, 0xc9, 0x49, 0x5c, 0x33 };
-    const struct uuid *uuid = get_attrp( type->attrs, ATTR_UUID );
+    const struct uuid *uuid;
     BYTE value[sizeof(*uuid) + 4] = { 0x01 };
     UINT parent, attr_type;
+    const attr_t *attr;
 
-    if (uuid) memcpy( value + 2, uuid, sizeof(*uuid) );
-    else memcpy( value + 2, default_uuid, sizeof(default_uuid) );
+    if (!(attr = get_attr( type->attrs, ATTR_UUID ))) return;
+
+    uuid = attr->u.pval;
+    memcpy( value + 2, uuid, sizeof(*uuid) );
 
     parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
-    attr_type = customattribute_type( TABLE_MEMBERREF, type->md.member[MD_ATTR_UUID] );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
     add_customattribute_row( parent, attr_type, add_blob(value, sizeof(value)) );
 }
 
-static UINT make_exclusiveto_value( const type_t *type, BYTE *buf )
+static UINT make_exclusiveto_value( const attr_t *attr, BYTE *buf )
 {
-    const type_t *attr = get_attrp( type->attrs, ATTR_EXCLUSIVETO );
-    char *name = format_namespace( attr->namespace, "", ".", attr->name, NULL );
+    const type_t *type = attr->u.pval;
+    char *name = format_namespace( type->namespace, "", ".", type->name, NULL );
     UINT len = strlen( name );
 
     buf[0] = 1;
@@ -1497,12 +2242,13 @@ static UINT make_exclusiveto_value( const type_t *type, BYTE *buf )
     return len;
 }
 
-static void add_exclusiveto_attr_step1( type_t *type )
+static void add_exclusiveto_attr_step1( const type_t *type )
 {
     UINT assemblyref, scope, typeref, typeref_type, class, sig_size;
     BYTE sig[32];
+    attr_t *attr;
 
-    if (!is_attr( type->attrs, ATTR_EXCLUSIVETO )) return;
+    if (!(attr = get_attr( type->attrs, ATTR_EXCLUSIVETO ))) return;
 
     scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
     typeref_type = add_typeref_row( scope, add_string("Type"), add_string("System") );
@@ -1513,45 +2259,509 @@ static void add_exclusiveto_attr_step1( type_t *type )
 
     class = memberref_parent( TABLE_TYPEREF, typeref );
     sig_size = make_member_sig2( ELEMENT_TYPE_CLASS, typedef_or_ref(TABLE_TYPEREF, typeref_type), sig );
-    type->md.member[MD_ATTR_EXCLUSIVETO] = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sig_size) );
+    attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sig_size) );
 }
 
-static void add_exclusiveto_attr_step2( type_t *type )
+static void add_exclusiveto_attr_step2( const type_t *type )
 {
     UINT parent, attr_type, value_size;
-    BYTE value[256 + 5];
+    BYTE value[MAX_NAME + 5];
+    const attr_t *attr;
 
-    if (!is_attr( type->attrs, ATTR_EXCLUSIVETO )) return;
+    if (!(attr = get_attr( type->attrs, ATTR_EXCLUSIVETO ))) return;
 
     parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
-    attr_type = customattribute_type( TABLE_MEMBERREF, type->md.member[MD_ATTR_EXCLUSIVETO] );
-    value_size = make_exclusiveto_value( type, value );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+    value_size = make_exclusiveto_value( attr, value );
     add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
 }
 
+static UINT make_overload_value( const char *name, BYTE *buf )
+{
+    UINT len = strlen( name );
+
+    buf[0] = 1;
+    buf[1] = 0;
+    buf[2] = len;
+    memcpy( buf + 3, name, len );
+    len += 3;
+    buf[len++] = 0;
+    buf[len++] = 0;
+
+    return len;
+}
+
+static void add_overload_attr_step1( const var_t *method )
+{
+    static const BYTE sig[] = { SIG_TYPE_HASTHIS, 1, ELEMENT_TYPE_VOID, ELEMENT_TYPE_STRING };
+    UINT assemblyref, scope, typeref, class;
+    attr_t *attr;
+
+    if (!(attr = get_attr( method->attrs, ATTR_OVERLOAD ))) return;
+
+    assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
+    scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+    typeref = add_typeref_row( scope, add_string("OverloadAttribute"), add_string("Windows.Foundation.Metadata") );
+
+    class = memberref_parent( TABLE_TYPEREF, typeref );
+    attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
+}
+
+static void add_overload_attr_step2( const var_t *method )
+{
+    const type_t *type = method->declspec.type;
+    UINT parent, attr_type, value_size;
+    BYTE value[MAX_NAME + 5];
+    const attr_t *attr;
+
+    if (!(attr = get_attr( method->attrs, ATTR_OVERLOAD ))) return;
+
+    parent = has_customattribute( TABLE_METHODDEF, type->md.def );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+    value_size = make_overload_value( method->name, value );
+    add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
+}
+
+static void add_default_overload_attr_step1( const var_t *method )
+{
+    static const BYTE sig[] = { SIG_TYPE_HASTHIS, 0, ELEMENT_TYPE_VOID };
+    UINT assemblyref, scope, typeref, class;
+    attr_t *attr;
+
+    if (!(attr = get_attr( method->attrs, ATTR_DEFAULT_OVERLOAD )) || !is_attr( method->attrs, ATTR_OVERLOAD )) return;
+
+    assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
+    scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+    typeref = add_typeref_row( scope, add_string("DefaultOverloadAttribute"), add_string("Windows.Foundation.Metadata") );
+
+    class = memberref_parent( TABLE_TYPEREF, typeref );
+    attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
+}
+
+static void add_default_overload_attr_step2( const var_t *method )
+{
+    static const BYTE value[] = { 0x01, 0x00, 0x00, 0x00 };
+    const type_t *type = method->declspec.type;
+    UINT parent, attr_type;
+    const attr_t *attr;
+
+    if (!(attr = get_attr( method->attrs, ATTR_DEFAULT_OVERLOAD )) || !is_attr( method->attrs, ATTR_OVERLOAD )) return;
+
+    parent = has_customattribute( TABLE_METHODDEF, type->md.def );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+    add_customattribute_row( parent, attr_type, add_blob(value, sizeof(value)) );
+}
+
+static UINT make_deprecated_value( const attr_t *attr, BYTE **ret_buf )
+{
+    static const BYTE zero[] = { 0x00, 0x00, 0x00, 0x00 }, one[] = { 0x01, 0x00, 0x00, 0x00 };
+    const expr_t *expr = attr->u.pval;
+    const type_t *type = expr->ext2->u.var->declspec.type;
+    const char *text = expr->ref->u.sval;
+    const char *kind = expr->u.ext->u.sval;
+    BYTE encoded[4];
+    UINT len, version, len_text = strlen( text ), len_encoded = encode_int( len_text, encoded );
+    BYTE *buf = xmalloc( 2 + len_encoded + len_text + 6 + MAX_NAME + 5 );
+    char *contract;
+
+    buf[0] = 1;
+    buf[1] = 0;
+    memcpy( buf + 2, encoded, len_encoded );
+    len = 2 + len_encoded;
+    memcpy( buf + len, text, len_text );
+    len += len_text;
+    if (!strcmp( kind, "remove" )) memcpy( buf + len, one, sizeof(one) );
+    else memcpy( buf + len, zero, sizeof(zero) );
+    len += 4;
+
+    version = expr->ext2->ref->u.integer.value;
+    memcpy( buf + len, &version, sizeof(version) );
+    len += sizeof(version);
+
+    contract = format_namespace( type->namespace, "", ".", type->name, NULL );
+    len_text = strlen( contract );
+    buf[len++] = len_text;
+    memcpy( buf + len, contract, len_text );
+    free( contract );
+    len += len_text;
+    buf[len++] = 0;
+    buf[len++] = 0;
+
+    *ret_buf = buf;
+    return len;
+}
+
+static void add_deprecated_attr_step1( const var_t *method )
+{
+    UINT assemblyref, scope, typeref_type, typeref, class, sig_size;
+    BYTE sig[32];
+    attr_t *attr;
+
+    if (!(attr = get_attr( method->attrs, ATTR_DEPRECATED ))) return;
+
+    assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
+    scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+    typeref_type = add_typeref_row( scope, add_string("DeprecationType"), add_string("Windows.Foundation.Metadata") );
+    typeref = add_typeref_row( scope, add_string("DeprecatedAttribute"), add_string("Windows.Foundation.Metadata") );
+
+    sig_size = make_deprecated_sig( typedef_or_ref(TABLE_TYPEREF, typeref_type), sig );
+    class = memberref_parent( TABLE_TYPEREF, typeref );
+    attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sig_size) );
+}
+
+static void add_deprecated_attr_step2( const var_t *method )
+{
+    const type_t *type = method->declspec.type;
+    UINT parent, attr_type, value_size;
+    BYTE *value;
+    const attr_t *attr;
+
+    if (!(attr = get_attr( method->attrs, ATTR_DEPRECATED ))) return;
+
+    parent = has_customattribute( TABLE_METHODDEF, type->md.def );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+    value_size = make_deprecated_value( attr, &value );
+    add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
+    free( value );
+}
+
+static void add_method_params_step1( const var_t *method )
+{
+    const var_list_t *arg_list = type_function_get_args( method->declspec.type );
+    const var_t *arg;
+
+    if (arg_list) LIST_FOR_EACH_ENTRY( arg, arg_list, var_t, entry )
+    {
+        if (is_size_param( arg, arg_list )) continue;
+        create_typeref( arg->declspec.type );
+    }
+}
+
+static void add_runtimeclass_type_step1( type_t * );
+
 static void add_interface_type_step1( type_t *type )
 {
-    UINT name, namespace;
+    const statement_t *stmt;
+    type_t *class;
 
-    name = add_name( type, &namespace );
+    create_typeref( type );
 
-    type->md.ref = add_typeref_row( resolution_scope(TABLE_MODULE, MODULE_ROW), name, namespace );
+    if ((class = type->details.iface->runtime_class)) add_runtimeclass_type_step1( class );
 
     add_contract_attr_step1( type );
     add_uuid_attr_step1( type );
     add_exclusiveto_attr_step1( type );
+
+    STATEMENTS_FOR_EACH_FUNC( stmt, type_iface_get_stmts(type) )
+    {
+        const var_t *method = stmt->u.var;
+
+        add_method_params_step1( method );
+
+        add_overload_attr_step1( method );
+        add_default_overload_attr_step1( method );
+        add_deprecated_attr_step1( method );
+    }
 }
+
+static UINT get_param_attrs( const var_t *arg )
+{
+    UINT attrs = 0;
+
+    if (is_attr( arg->attrs, ATTR_IN )) attrs |= PARAM_ATTR_IN;
+    if (is_attr( arg->attrs, ATTR_OUT )) attrs |= PARAM_ATTR_OUT;
+    if (is_attr( arg->attrs, ATTR_OPTIONAL )) attrs |= PARAM_ATTR_OPTIONAL;
+
+    return attrs ? attrs : PARAM_ATTR_IN;
+}
+
+static UINT add_method_params_step2( var_list_t *arg_list )
+{
+    UINT first = 0, row, seq = 1;
+    var_t *arg;
+
+    if (!arg_list) return 0;
+
+    LIST_FOR_EACH_ENTRY( arg, arg_list, var_t, entry )
+    {
+        if (is_retval( arg ))
+        {
+            first = add_param_row( 0, 0, add_string(arg->name) );
+            break;
+        }
+    }
+
+    LIST_FOR_EACH_ENTRY( arg, arg_list, var_t, entry )
+    {
+        if (is_size_param( arg, arg_list) || is_retval( arg )) continue;
+        row = add_param_row( get_param_attrs(arg), seq++, add_string(arg->name) );
+        if (!first) first = row;
+    }
+
+    return first;
+}
+
+static char *get_method_name( const var_t *method )
+{
+    const char *overload;
+
+    if (is_attr( method->attrs, ATTR_PROPGET )) return strmake( "get_%s", method->name );
+    else if (is_attr( method->attrs, ATTR_PROPPUT )) return strmake( "put_%s", method->name );
+    else if (is_attr( method->attrs, ATTR_EVENTADD )) return strmake( "add_%s", method->name );
+    else if (is_attr( method->attrs, ATTR_EVENTREMOVE )) return strmake( "remove_%s", method->name );
+
+    if ((overload = get_attrp( method->attrs, ATTR_OVERLOAD ))) return strmake( "%s", overload );
+    return strmake( "%s", method->name );
+}
+
+static BOOL is_special_method( const var_t *method )
+{
+    if (is_attr( method->attrs, ATTR_PROPGET )  || is_attr( method->attrs, ATTR_PROPPUT ) ||
+        is_attr( method->attrs, ATTR_EVENTADD ) || is_attr( method->attrs, ATTR_EVENTREMOVE )) return TRUE;
+    return FALSE;
+}
+
+static BOOL is_static_iface( const type_t *class, const type_t *iface )
+{
+    const attr_t *attr;
+
+    if (!class || !class->attrs) return FALSE;
+
+    LIST_FOR_EACH_ENTRY( attr, class->attrs, const attr_t, entry )
+    {
+        const expr_t *value = attr->u.pval;
+
+        if (attr->type != ATTR_STATIC) continue;
+        if (value->u.var->declspec.type == iface) return TRUE;
+    }
+
+    return FALSE;
+}
+
+static UINT get_method_attrs( const type_t *class, const type_t *iface, const var_t *method, UINT *flags )
+{
+    UINT attrs = METHOD_ATTR_PUBLIC | METHOD_ATTR_HIDEBYSIG;
+
+    if (!class)
+    {
+        *flags = 0;
+        attrs |= METHOD_ATTR_ABSTRACT | METHOD_ATTR_VIRTUAL | METHOD_ATTR_NEWSLOT;
+    }
+    else
+    {
+        *flags = METHOD_IMPL_RUNTIME;
+        if (is_static_iface( class, iface )) attrs |= METHOD_ATTR_STATIC;
+        else attrs |= METHOD_ATTR_VIRTUAL | METHOD_ATTR_NEWSLOT | METHOD_ATTR_FINAL;
+    }
+
+    if (is_special_method( method )) attrs |= METHOD_ATTR_SPECIALNAME;
+    return attrs;
+}
+
+static void add_propget_method( const type_t *class, const type_t *iface, const var_t *method )
+{
+    UINT sig_size, property, paramlist, flags, attrs = get_method_attrs( class, iface, method, &flags );
+    char *name = get_method_name( method );
+    type_t *type = method->declspec.type;
+    BYTE sig[256];
+
+    if (class) property = type->md.class_property;
+    else property = type->md.iface_property;
+
+    paramlist = add_method_params_step2( type_function_get_args(type) );
+    sig_size = make_method_sig( method, sig, is_static_iface(class, iface) );
+
+    type->md.def = add_methoddef_row( flags, attrs, add_string(name), add_blob(sig, sig_size), paramlist );
+    add_methodsemantics_row( METHOD_SEM_GETTER, type->md.def, has_semantics(TABLE_PROPERTY, property) );
+    free( name );
+}
+
+static const var_t *find_propget_method( const type_t *iface, const char *name )
+{
+    const statement_t *stmt;
+
+    STATEMENTS_FOR_EACH_FUNC( stmt, type_iface_get_stmts(iface) )
+    {
+        const var_t *method = stmt->u.var;
+        if (is_attr( method->attrs, ATTR_PROPGET ) && !strcmp( method->name, name )) return method;
+    }
+    return NULL;
+}
+
+static void add_propput_method( const type_t *class, const type_t *iface, const var_t *method )
+{
+    const var_t *propget = find_propget_method( iface, method->name );
+    UINT sig_size, paramlist, property, flags, attrs = get_method_attrs( class, iface, method, &flags );
+    char *name = get_method_name( method );
+    type_t *type = method->declspec.type;
+    BYTE sig[256];
+
+    paramlist = add_method_params_step2( type_function_get_args(method->declspec.type) );
+    sig_size = make_method_sig( method, sig, is_static_iface(class, iface) );
+
+    type->md.def = add_methoddef_row( flags, attrs, add_string(name), add_blob(sig, sig_size), paramlist );
+    free( name );
+
+    /* add propget method first if not already added */
+    if (class)
+    {
+        if (!propget->declspec.type->md.class_property) add_propget_method( class, iface, propget );
+        property = type->md.class_property = propget->declspec.type->md.class_property;
+    }
+    else
+    {
+        if (!propget->declspec.type->md.iface_property) add_propget_method( class, iface, propget );
+        property = type->md.iface_property = propget->declspec.type->md.iface_property;
+    }
+
+    add_methodsemantics_row( METHOD_SEM_SETTER, type->md.def, has_semantics(TABLE_PROPERTY, property) );
+}
+
+static void add_eventadd_method( const type_t *class, const type_t *iface, const var_t *method )
+{
+    UINT event, sig_size, paramlist, flags, attrs = get_method_attrs( class, iface, method, &flags );
+    char *name = get_method_name( method );
+    type_t *type = method->declspec.type;
+    BYTE sig[256];
+
+    if (class) event = type->md.class_event;
+    else event = type->md.iface_event;
+
+    paramlist = add_method_params_step2( type_function_get_args(type) );
+    sig_size = make_method_sig( method, sig, is_static_iface(class, iface) );
+
+    type->md.def = add_methoddef_row( flags, attrs, add_string(name), add_blob(sig, sig_size), paramlist );
+    free( name );
+
+    add_methodsemantics_row( METHOD_SEM_ADDON, type->md.def, has_semantics(TABLE_EVENT, event) );
+}
+
+static const var_t *find_eventadd_method( const type_t *iface, const char *name )
+{
+    const statement_t *stmt;
+
+    STATEMENTS_FOR_EACH_FUNC( stmt, type_iface_get_stmts(iface) )
+    {
+        const var_t *method = stmt->u.var;
+        if (is_attr( method->attrs, ATTR_EVENTADD ) && !strcmp( method->name, name )) return method;
+    }
+    return NULL;
+}
+
+static void add_eventremove_method( const type_t *class, const type_t *iface, const var_t *method )
+{
+    const var_t *eventadd = find_eventadd_method( iface, method->name );
+    UINT event, sig_size, paramlist, flags, attrs = get_method_attrs( class, iface, method, &flags );
+    char *name = get_method_name( method );
+    type_t *type = method->declspec.type;
+    BYTE sig[256];
+
+    paramlist = add_method_params_step2( type_function_get_args(type) );
+    sig_size = make_method_sig( method, sig, is_static_iface(class, iface) );
+
+    type->md.def = add_methoddef_row( flags, attrs, add_string(name), add_blob(sig, sig_size), paramlist );
+    free( name );
+
+    /* add eventadd method first if not already added */
+    if (class)
+    {
+        if (!eventadd->declspec.type->md.class_event) add_eventadd_method( class, iface, eventadd );
+        event = type->md.class_event = eventadd->declspec.type->md.class_event;
+    }
+    else
+    {
+        if (!eventadd->declspec.type->md.iface_event) add_eventadd_method( class, iface, eventadd );
+        event = type->md.iface_event = eventadd->declspec.type->md.iface_event;
+    }
+
+    add_methodsemantics_row( METHOD_SEM_REMOVEON, type->md.def, has_semantics(TABLE_EVENT, event) );
+}
+
+static void add_regular_method( const type_t *class, const type_t *iface, const var_t *method )
+{
+    UINT paramlist, sig_size, flags, attrs = get_method_attrs( class, iface, method, &flags );
+    char *name = get_method_name( method );
+    type_t *type = method->declspec.type;
+    BYTE sig[256];
+
+    paramlist = add_method_params_step2( type_function_get_args(type) );
+    sig_size = make_method_sig( method, sig, is_static_iface(class, iface) );
+
+    type->md.def = add_methoddef_row( flags, attrs, add_string(name), add_blob(sig, sig_size), paramlist );
+    free( name );
+}
+
+static void add_property( type_t *class, type_t *iface, const var_t *method )
+{
+    UINT sig_size;
+    type_t *type = method->declspec.type;
+    BYTE sig[256];
+
+    if (!is_attr( method->attrs, ATTR_PROPGET )) return;
+
+    sig_size = make_property_sig( method, sig, is_static_iface(class, iface) );
+    if (class)
+    {
+        type->md.class_property = add_property_row( 0, add_string(method->name), add_blob(sig, sig_size) );
+        if (!class->md.propertymap) class->md.propertymap = add_propertymap_row( class->md.def, type->md.class_property );
+    }
+    else
+    {
+        type->md.iface_property = add_property_row( 0, add_string(method->name), add_blob(sig, sig_size) );
+        if (!iface->md.propertymap) iface->md.propertymap = add_propertymap_row( iface->md.def, type->md.iface_property );
+    }
+}
+
+static void add_event( type_t *class, type_t *iface, const var_t *method )
+{
+    UINT event_type = 0;
+    type_t *type = method->declspec.type;
+    var_t *arg;
+
+    if (!is_attr( method->attrs, ATTR_EVENTADD )) return;
+
+    LIST_FOR_EACH_ENTRY( arg, type_function_get_args(type), var_t, entry )
+    {
+        type_t *arg_type = arg->declspec.type;
+
+        arg_type = type_pointer_get_ref_type( arg_type ); /* first arg must be a delegate pointer */
+        event_type = typedef_or_ref( TABLE_TYPEREF, arg_type->md.ref );
+        break;
+    }
+
+    if (class)
+    {
+        type->md.class_event = add_event_row( 0, add_string(method->name), event_type );
+        if (!class->md.eventmap) class->md.eventmap = add_eventmap_row( class->md.def, type->md.class_event );
+    }
+    else
+    {
+        type->md.iface_event = add_event_row( 0, add_string(method->name), event_type );
+        if (!iface->md.eventmap) iface->md.eventmap = add_eventmap_row( iface->md.def, type->md.iface_event );
+    }
+}
+
+static void add_method( type_t *class, type_t *iface, const var_t *method )
+{
+    if (is_attr( method->attrs, ATTR_PROPGET )) add_propget_method( class, iface, method );
+    else if (is_attr( method->attrs, ATTR_PROPPUT )) add_propput_method( class, iface, method );
+    else if (is_attr( method->attrs, ATTR_EVENTADD )) add_eventadd_method( class, iface, method );
+    else if (is_attr( method->attrs, ATTR_EVENTREMOVE )) add_eventremove_method( class, iface, method );
+    else add_regular_method( class, iface, method );
+}
+
+static void add_runtimeclass_type_step2( type_t *type );
 
 static void add_interface_type_step2( type_t *type )
 {
-    UINT name, namespace, interface, flags = TYPE_ATTR_INTERFACE | TYPE_ATTR_ABSTRACT | TYPE_ATTR_UNKNOWN;
+    UINT interface, flags = TYPE_ATTR_INTERFACE | TYPE_ATTR_ABSTRACT | TYPE_ATTR_UNKNOWN;
     const typeref_list_t *require_list = type_iface_get_requires( type );
     const typeref_t *require;
-
-    name = add_name( type, &namespace );
+    const statement_t *stmt;
+    type_t *class;
 
     if (!is_attr( type->attrs, ATTR_EXCLUSIVETO )) flags |= TYPE_ATTR_PUBLIC;
-    type->md.def = add_typedef_row( flags, name, namespace, 0, 0, 0 );
+    type->md.def = add_typedef_row( flags, type->md.name, type->md.namespace, 0, 0, 0 );
 
     if (require_list) LIST_FOR_EACH_ENTRY( require, require_list, typeref_t, entry )
     {
@@ -1559,84 +2769,94 @@ static void add_interface_type_step2( type_t *type )
         add_interfaceimpl_row( type->md.def, interface );
     }
 
+    STATEMENTS_FOR_EACH_FUNC( stmt, type_iface_get_stmts(type) )
+    {
+        const var_t *method = stmt->u.var;
+
+        add_property( NULL, type, method );
+        add_event( NULL, type, method );
+        add_method( NULL, type, method );
+
+        add_deprecated_attr_step2( method );
+        add_default_overload_attr_step2( method );
+        add_overload_attr_step2( method );
+    }
+
+    if ((class = type->details.iface->runtime_class)) add_runtimeclass_type_step2( class );
+
     add_contract_attr_step2( type );
     add_uuid_attr_step2( type );
     add_exclusiveto_attr_step2( type );
 }
 
-static UINT make_contractversion_value( const type_t *type, BYTE *buf )
-{
-    UINT version = get_attrv( type->attrs, ATTR_CONTRACTVERSION ), len = 2 + sizeof(version);
-
-    buf[0] = 1;
-    buf[1] = 0;
-    memcpy( buf + 2, &version, sizeof(version) );
-    buf[len++] = 0;
-    buf[len++] = 0;
-    return len;
-}
-
-static void add_contractversion_attr_step1( type_t *type )
+static void add_contractversion_attr_step1( const type_t *type )
 {
     static const BYTE sig[] = { SIG_TYPE_HASTHIS, 1, ELEMENT_TYPE_VOID, ELEMENT_TYPE_U4 };
     UINT assemblyref, scope, typeref, class;
+    attr_t *attr;
 
-    if (!is_attr( type->attrs, ATTR_CONTRACTVERSION )) return;
+    if (!(attr = get_attr( type->attrs, ATTR_CONTRACTVERSION ))) return;
 
     assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
     scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
     typeref = add_typeref_row( scope, add_string("ContractVersionAttribute"), add_string("Windows.Foundation.Metadata") );
 
     class = memberref_parent( TABLE_TYPEREF, typeref );
-    type->md.member[MD_ATTR_CONTRACTVERSION] = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
+    attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
 }
 
-static void add_contractversion_attr_step2( type_t *type )
+static void add_contractversion_attr_step2( const type_t *type )
 {
     UINT parent, attr_type, value_size;
     BYTE value[8];
+    const attr_t *attr;
 
-    if (!is_attr( type->attrs, ATTR_CONTRACTVERSION )) return;
+    if (!(attr = get_attr( type->attrs, ATTR_CONTRACTVERSION ))) return;
 
     parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
-    attr_type = customattribute_type( TABLE_MEMBERREF, type->md.member[MD_ATTR_CONTRACTVERSION] );
-    value_size = make_contractversion_value( type, value );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+    value_size = make_version_value( attr, value );
     add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
 }
 
-static void add_apicontract_attr_step1( type_t *type )
+static void add_apicontract_attr_step1( const type_t *type )
 {
     static const BYTE sig[] = { SIG_TYPE_HASTHIS, 0, ELEMENT_TYPE_VOID };
     UINT assemblyref, scope, typeref, class;
+    attr_t *attr;
+
+    if (!(attr = get_attr( type->attrs, ATTR_APICONTRACT ))) return;
 
     assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
     scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
     typeref = add_typeref_row( scope, add_string("ApiContractAttribute"), add_string("Windows.Foundation.Metadata") );
 
     class = memberref_parent( TABLE_TYPEREF, typeref );
-    type->md.member[MD_ATTR_APICONTRACT] = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
+    attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
 }
 
-static void add_apicontract_attr_step2( type_t *type )
+static void add_apicontract_attr_step2( const type_t *type )
 {
     static const BYTE value[] = { 0x01, 0x00, 0x00, 0x00 };
     UINT parent, attr_type;
+    const attr_t *attr;
+
+    if (!(attr = get_attr( type->attrs, ATTR_APICONTRACT ))) return;
 
     parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
-    attr_type = customattribute_type( TABLE_MEMBERREF, type->md.member[MD_ATTR_APICONTRACT] );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
     add_customattribute_row( parent, attr_type, add_blob(value, sizeof(value)) );
 }
 
 static void add_apicontract_type_step1( type_t *type )
 {
-    UINT name, namespace, scope, typeref;
-
-    name = add_name( type, &namespace );
+    UINT scope, typeref;
 
     scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
     typeref = add_typeref_row( scope, add_string("ValueType"), add_string("System") );
     type->md.extends = typedef_or_ref( TABLE_TYPEREF, typeref );
-    type->md.ref = add_typeref_row( resolution_scope(TABLE_MODULE, MODULE_ROW), name, namespace );
+
+    create_typeref( type );
 
     add_contractversion_attr_step1( type );
     add_apicontract_attr_step1( type );
@@ -1644,14 +2864,758 @@ static void add_apicontract_type_step1( type_t *type )
 
 static void add_apicontract_type_step2( type_t *type )
 {
-    UINT name, namespace, flags = TYPE_ATTR_PUBLIC | TYPE_ATTR_SEQUENTIALLAYOUT | TYPE_ATTR_SEALED | TYPE_ATTR_UNKNOWN;
+    UINT flags = TYPE_ATTR_PUBLIC | TYPE_ATTR_SEQUENTIALLAYOUT | TYPE_ATTR_SEALED | TYPE_ATTR_UNKNOWN;
 
-    name = add_name( type, &namespace );
-
-    type->md.def = add_typedef_row( flags, name, namespace, type->md.extends, 0, 1 );
+    type->md.def = add_typedef_row( flags, type->md.name, type->md.namespace, type->md.extends, 0, 0 );
 
     add_contractversion_attr_step2( type );
     add_apicontract_attr_step2( type );
+}
+
+static void add_runtimeclass_type_step1( type_t *type )
+{
+    const typeref_list_t *iface_list = type_runtimeclass_get_ifaces( type );
+    const typeref_t *iface;
+    UINT scope, typeref;
+
+    create_typeref( type );
+
+    scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
+    typeref = add_typeref_row( scope, add_string("Object"), add_string("System") );
+    type->md.extends = typedef_or_ref( TABLE_TYPEREF, typeref );
+
+    if (iface_list) LIST_FOR_EACH_ENTRY( iface, iface_list, typeref_t, entry )
+    {
+        add_interface_type_step1( iface->type );
+    }
+}
+
+static void add_default_attr( UINT interfaceimpl_ref )
+{
+    static const BYTE sig[] = { SIG_TYPE_HASTHIS, 0, ELEMENT_TYPE_VOID };
+    static const BYTE value[] = { 0x01, 0x00, 0x00, 0x00 };
+    UINT assemblyref, scope, typeref, class, memberref, parent, attr_type;
+
+    assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
+    scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+    typeref = add_typeref_row( scope, add_string("DefaultAttribute"), add_string("Windows.Foundation.Metadata") );
+    class = memberref_parent( TABLE_TYPEREF, typeref );
+    memberref = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sizeof(sig)) );
+
+    parent = has_customattribute( TABLE_INTERFACEIMPL, interfaceimpl_ref );
+    attr_type = customattribute_type( TABLE_MEMBERREF, memberref );
+    add_customattribute_row( parent, attr_type, add_blob(value, sizeof(value)) );
+}
+
+static void add_method_impl( const type_t *class, const type_t *iface, const var_t *method )
+{
+    UINT parent, memberref, body, decl, sig_size;
+    char *name = get_method_name( method );
+    type_t *type = method->declspec.type;
+    BYTE sig[256];
+
+    parent = memberref_parent( TABLE_TYPEREF, iface->md.ref );
+    sig_size = make_method_sig( method, sig, FALSE );
+
+    memberref = add_memberref_row( parent, add_string(name), add_blob(sig, sig_size) );
+    free( name );
+
+    body = methoddef_or_ref( TABLE_METHODDEF, type->md.def );
+    decl = methoddef_or_ref( TABLE_MEMBERREF, memberref );
+
+    add_methodimpl_row( class->md.def, body, decl );
+}
+
+static void add_method_contract_attrs( const type_t *class, const type_t *iface, const type_t *method )
+{
+    UINT parent, attr_type, value_size;
+    BYTE value[MAX_NAME + sizeof(UINT) + 5];
+    const attr_t *attr = get_attr( iface->attrs, ATTR_CONTRACT );
+
+    parent = has_customattribute( TABLE_METHODDEF, method->md.def );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+    value_size = make_contract_value( get_attr(class->attrs, ATTR_CONTRACT), value );
+    add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
+
+    if (method->md.class_property)
+    {
+        parent = has_customattribute( TABLE_PROPERTY, method->md.class_property );
+        add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
+    }
+
+    if (method->md.class_event)
+    {
+        parent = has_customattribute( TABLE_EVENT, method->md.class_event );
+        add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
+    }
+}
+
+static UINT make_static_value( const expr_t *attr, BYTE *buf )
+{
+    const expr_t *contract = attr->ref;
+    const type_t *type_iface = attr->u.var->declspec.type, *type_contract = contract->u.var->declspec.type;
+    char *name_iface = format_namespace( type_iface->namespace, "", ".", type_iface->name, NULL );
+    char *name_contract = format_namespace( type_contract->namespace, "", ".", type_contract->name, NULL );
+    UINT len_iface = strlen( name_iface ), len_contract = strlen( name_contract );
+    BYTE *ptr = buf;
+
+    ptr[0] = 1;
+    ptr[1] = 0;
+    ptr[2] = len_iface;
+    memcpy( ptr + 3, name_iface, len_iface );
+    ptr += len_iface + 3;
+    ptr[0] = ptr[1] = 0;
+
+    ptr += 2;
+    ptr[0] = 1;
+    ptr[1] = 0;
+    ptr[2] = len_contract;
+    memcpy( ptr + 3, name_contract, len_contract );
+    ptr += len_contract + 3;
+    ptr[0] = ptr[1] = 0;
+
+    free( name_iface );
+    free( name_contract );
+    return len_iface + len_contract + 10;
+}
+
+static void add_static_attr_step1( const type_t *type )
+{
+    UINT assemblyref, scope, typeref, typeref_type, class, sig_size, memberref;
+    BYTE sig[32];
+    attr_t *attr;
+
+    if (!(attr = get_attr( type->attrs, ATTR_STATIC ))) return;
+
+    assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
+    scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+    typeref = add_typeref_row( scope, add_string("StaticAttribute"), add_string("Windows.Foundation.Metadata") );
+
+    scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
+    typeref_type = add_typeref_row( scope, add_string("Type"), add_string("System") );
+
+    class = memberref_parent( TABLE_TYPEREF, typeref );
+    sig_size = make_member_sig3( typedef_or_ref(TABLE_TYPEREF, typeref_type), sig );
+    memberref = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sig_size) );
+
+    LIST_FOR_EACH_ENTRY( attr, type->attrs, attr_t, entry )
+        if (attr->type == ATTR_STATIC) attr->md_member = memberref;
+}
+
+static void add_static_attr_step2( const type_t *type )
+{
+    const attr_t *attr;
+
+    if (type->attrs) LIST_FOR_EACH_ENTRY_REV( attr, type->attrs, const attr_t, entry )
+    {
+        UINT parent, attr_type, value_size;
+        BYTE value[MAX_NAME * 2 + 10];
+
+        if (attr->type != ATTR_STATIC) continue;
+
+        parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
+        attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+        value_size = make_static_value( attr->u.pval, value );
+        add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
+    }
+}
+
+static UINT make_activatable_value( const expr_t *attr, BYTE *buf )
+{
+    char *name_iface = NULL, *name_contract;
+    const type_t *type_iface, *type_contract;
+    UINT version, len_iface = 0, len_contract, len_extra = 5;
+    BYTE *ptr = buf;
+
+    if (attr->type == EXPR_MEMBER)
+    {
+        type_iface = attr->u.var->declspec.type;
+        name_iface = format_namespace( type_iface->namespace, "", ".", type_iface->name, NULL );
+        len_iface = strlen( name_iface );
+
+        type_contract = attr->ref->u.var->declspec.type;
+        version = attr->ref->ref->u.integer.value;
+    }
+    else
+    {
+        type_contract = attr->u.var->declspec.type;
+        version = attr->ref->u.integer.value;
+    }
+
+    name_contract = format_namespace( type_contract->namespace, "", ".", type_contract->name, NULL );
+    len_contract = strlen( name_contract );
+
+    if (len_iface)
+    {
+        ptr[0] = 1;
+        ptr[1] = 0;
+        ptr[2] = len_iface;
+        memcpy( ptr + 3, name_iface, len_iface );
+        ptr += len_iface + 3;
+        ptr[0] = ptr[1] = 0;
+        ptr += 2;
+        len_extra += 5;
+    }
+
+    ptr[0] = 1;
+    ptr[1] = 0;
+    memcpy( ptr + 2, &version, sizeof(version) );
+    ptr += sizeof(version) + 2;
+
+    ptr[0] = len_contract;
+    memcpy( ptr + 1, name_contract, len_contract );
+    ptr += len_contract + 1;
+    ptr[0] = ptr[1] = 0;
+
+    free( name_iface );
+    free( name_contract );
+    return len_iface + sizeof(version) + len_contract + len_extra;
+}
+
+static void add_activatable_attr_step1( const type_t *type )
+{
+    static const BYTE sig_default[] = { SIG_TYPE_HASTHIS, 2, ELEMENT_TYPE_VOID, ELEMENT_TYPE_U4, ELEMENT_TYPE_STRING };
+    attr_t *attr;
+
+    if (type->attrs) LIST_FOR_EACH_ENTRY_REV( attr, type->attrs, attr_t, entry )
+    {
+        UINT assemblyref, scope, typeref, typeref_type, class, sig_size;
+        const expr_t *value = attr->u.pval;
+        BYTE sig[32];
+
+        if (attr->type != ATTR_ACTIVATABLE) continue;
+
+        assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
+        scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+        typeref = add_typeref_row( scope, add_string("ActivatableAttribute"), add_string("Windows.Foundation.Metadata") );
+
+        scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
+        typeref_type = add_typeref_row( scope, add_string("Type"), add_string("System") );
+
+        class = memberref_parent( TABLE_TYPEREF, typeref );
+
+        if (value->type == EXPR_MEMBER)
+            sig_size = make_member_sig3( typedef_or_ref(TABLE_TYPEREF, typeref_type), sig );
+        else
+        {
+            memcpy( sig, sig_default, sizeof(sig_default) );
+            sig_size = sizeof(sig_default);
+        }
+
+        attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sig_size) );
+    }
+}
+
+static void add_activatable_attr_step2( const type_t *type )
+{
+    const attr_t *attr;
+
+    if (type->attrs) LIST_FOR_EACH_ENTRY_REV( attr, type->attrs, const attr_t, entry )
+    {
+        UINT parent, attr_type, value_size;
+        BYTE value[MAX_NAME * 2 + sizeof(UINT) + 10];
+
+        if (attr->type != ATTR_ACTIVATABLE) continue;
+
+        parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
+        attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+        value_size = make_activatable_value( attr->u.pval, value );
+        add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
+    }
+}
+
+static UINT make_threading_value( const attr_t *attr, BYTE *buf )
+{
+    UINT value, model = attr->u.ival;
+
+    switch (model)
+    {
+    case THREADING_SINGLE:
+        value = 1;
+        break;
+    case THREADING_FREE:
+        value = 2;
+        break;
+    case THREADING_BOTH:
+        value = 3;
+        break;
+    default:
+        fprintf( stderr, "Unhandled model %u.\n", model );
+        return 0;
+    }
+
+    buf[0] = 1;
+    buf[1] = 0;
+    memcpy( buf + 2, &value, sizeof(value) );
+    buf[6] = buf[7] = 0;
+    return 8;
+}
+
+static void add_threading_attr_step1( const type_t *type )
+{
+    UINT assemblyref, scope, typeref, typeref_attr, class, sig_size;
+    BYTE sig[32];
+    attr_t *attr;
+
+    if (!(attr = get_attr( type->attrs, ATTR_THREADING ))) return;
+
+    assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
+    scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+    typeref = add_typeref_row( scope, add_string("ThreadingModel"), add_string("Windows.Foundation.Metadata") );
+
+    scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+    typeref_attr = add_typeref_row( scope, add_string("ThreadingAttribute"), add_string("Windows.Foundation.Metadata") );
+
+    class = memberref_parent( TABLE_TYPEREF, typeref_attr );
+    sig_size = make_member_sig2( ELEMENT_TYPE_VALUETYPE, typedef_or_ref(TABLE_TYPEREF, typeref), sig );
+    attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sig_size) );
+}
+
+static void add_threading_attr_step2( const type_t *type )
+{
+    UINT parent, attr_type, value_size;
+    BYTE value[8];
+    const attr_t *attr;
+
+    if (!(attr = get_attr( type->attrs, ATTR_THREADING ))) return;
+
+    parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+    value_size = make_threading_value( attr, value );
+    add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
+}
+
+static UINT make_marshalingbehavior_value( const attr_t *attr, BYTE *buf )
+{
+    UINT marshaling = attr->u.ival;
+
+    buf[0] = 1;
+    buf[1] = 0;
+    memcpy( buf + 2, &marshaling, sizeof(marshaling) );
+    buf[6] = buf[7] = 0;
+    return 8;
+}
+
+static void add_marshalingbehavior_attr_step1( const type_t *type )
+{
+    UINT assemblyref, scope, typeref, typeref_attr, class, sig_size;
+    BYTE sig[32];
+    attr_t *attr;
+
+    if (!(attr = get_attr( type->attrs, ATTR_MARSHALING_BEHAVIOR ))) return;
+
+    assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
+    scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+    typeref = add_typeref_row( scope, add_string("MarshalingType"), add_string("Windows.Foundation.Metadata") );
+
+    scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+    typeref_attr = add_typeref_row( scope, add_string("MarshalingBehaviorAttribute"), add_string("Windows.Foundation.Metadata") );
+
+    class = memberref_parent( TABLE_TYPEREF, typeref_attr );
+    sig_size = make_member_sig2( ELEMENT_TYPE_VALUETYPE, typedef_or_ref(TABLE_TYPEREF, typeref), sig );
+    attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sig_size) );
+}
+
+static void add_marshalingbehavior_attr_step2( const type_t *type )
+{
+    UINT parent, attr_type, value_size;
+    BYTE value[8];
+    const attr_t *attr;
+
+    if (!(attr = get_attr( type->attrs, ATTR_MARSHALING_BEHAVIOR ))) return;
+
+    parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
+    attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+    value_size = make_marshalingbehavior_value( attr, value );
+    add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
+}
+
+static UINT make_composable_value( const expr_t *attr, BYTE *buf )
+{
+    char *name_iface, *name_contract;
+    const expr_t *contract = attr->ref;
+    const type_t *type_iface = attr->u.var->declspec.type;
+    const type_t *type_contract = contract->u.var->declspec.type;
+    UINT access_type = 1, contract_version = contract->ref->u.integer.value;
+    UINT len_iface, len_contract;
+    BYTE *ptr = buf;
+
+    name_iface = format_namespace( type_iface->namespace, "", ".", type_iface->name, NULL );
+    len_iface = strlen( name_iface );
+
+    name_contract = format_namespace( type_contract->namespace, "", ".", type_contract->name, NULL );
+    len_contract = strlen( name_contract );
+
+    ptr[0] = 1;
+    ptr[1] = 0;
+    ptr[2] = len_iface;
+    memcpy( ptr + 3, name_iface, len_iface );
+    ptr += len_iface + 3;
+
+    if (is_attr( attr->u.var->attrs, ATTR_PUBLIC)) access_type = 2;
+    memcpy( ptr, &access_type, sizeof(access_type) );
+    ptr += sizeof(access_type);
+
+    memcpy( ptr, &contract_version, sizeof(contract_version) );
+    ptr += sizeof(contract_version);
+
+    ptr[0] = len_contract;
+    memcpy( ptr + 1, name_contract, len_contract );
+    ptr += len_contract + 1;
+    ptr[0] = ptr[1] = 0;
+
+    free( name_iface );
+    free( name_contract );
+    return len_iface + sizeof(access_type) + sizeof(contract_version) + len_contract + 6;
+}
+
+static void add_composable_attr_step1( const type_t *type )
+{
+    attr_t *attr;
+
+    if (type->attrs) LIST_FOR_EACH_ENTRY( attr, type->attrs, attr_t, entry )
+    {
+        UINT assemblyref, scope, typeref, typeref_attr, typeref_type, class, sig_size;
+        BYTE sig[64];
+
+        if (attr->type != ATTR_COMPOSABLE) continue;
+
+        scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
+        typeref_type = add_typeref_row( scope, add_string("Type"), add_string("System") );
+
+        assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
+        scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+        typeref = add_typeref_row( scope, add_string("CompositionType"), add_string("Windows.Foundation.Metadata") );
+        typeref_attr = add_typeref_row( scope, add_string("ComposableAttribute"), add_string("Windows.Foundation.Metadata") );
+
+        class = memberref_parent( TABLE_TYPEREF, typeref_attr );
+        sig_size = make_member_sig4( typedef_or_ref(TABLE_TYPEREF, typeref_type), typedef_or_ref(TABLE_TYPEREF, typeref), sig );
+        attr->md_member = add_memberref_row( class, add_string(".ctor"), add_blob(sig, sig_size) );
+    }
+}
+
+static void add_composable_attr_step2( const type_t *type )
+{
+    const attr_t *attr;
+
+    if (type->attrs) LIST_FOR_EACH_ENTRY( attr, type->attrs, const attr_t, entry )
+    {
+        UINT parent, attr_type, value_size;
+        BYTE value[MAX_NAME * 2 + sizeof(UINT) * 2 + 6];
+
+        if (attr->type != ATTR_COMPOSABLE) continue;
+
+        parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
+        attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+        value_size = make_composable_value( attr->u.pval, value );
+        add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
+    }
+}
+
+static void add_member_interfaces( type_t *class )
+{
+    const typeref_list_t *iface_list = type_runtimeclass_get_ifaces( class );
+    const typeref_t *iface;
+
+    if (iface_list) LIST_FOR_EACH_ENTRY( iface, iface_list, typeref_t, entry )
+    {
+        UINT interface, interfaceimpl_ref;
+        const statement_t *stmt;
+
+        create_typeref( iface->type );
+
+        interface = typedef_or_ref( TABLE_TYPEREF, iface->type->md.ref );
+        interfaceimpl_ref = add_interfaceimpl_row( class->md.def, interface );
+
+        if (is_attr( iface->attrs, ATTR_DEFAULT )) add_default_attr( interfaceimpl_ref );
+
+        /* add properties in reverse order like midlrt */
+        STATEMENTS_FOR_EACH_FUNC_REV( stmt, type_iface_get_stmts(iface->type) )
+        {
+            const var_t *method = stmt->u.var;
+
+            add_property( class, iface->type, method );
+        }
+
+        STATEMENTS_FOR_EACH_FUNC( stmt, type_iface_get_stmts(iface->type) )
+        {
+            const var_t *method = stmt->u.var;
+
+            add_event( class, iface->type, method );
+            add_method( class, iface->type, method );
+            add_method_impl( class, iface->type, method );
+            add_method_contract_attrs( class, iface->type, method->declspec.type );
+        }
+    }
+}
+
+static void add_static_interfaces( type_t *class )
+{
+    const attr_t *attr;
+
+    if (class->attrs) LIST_FOR_EACH_ENTRY( attr, class->attrs, const attr_t, entry )
+    {
+        const expr_t *value = attr->u.pval;
+        const statement_t *stmt;
+        type_t *iface;
+
+        if (attr->type != ATTR_STATIC) continue;
+
+        iface = value->u.var->declspec.type;
+
+        STATEMENTS_FOR_EACH_FUNC( stmt, type_iface_get_stmts(iface) )
+        {
+            const var_t *method = stmt->u.var;
+
+            add_property( class, iface, method );
+            add_event( class, iface, method );
+            add_method( class, iface, method );
+            add_method_contract_attrs( class, iface, method->declspec.type );
+        }
+    }
+}
+
+static void add_activation_interfaces( const type_t *class )
+{
+    UINT flags = METHOD_ATTR_PUBLIC | METHOD_ATTR_HIDEBYSIG | METHOD_ATTR_SPECIALNAME | METHOD_ATTR_RTSPECIALNAME;
+    const attr_t *attr, *contract_attr = get_attr( class->attrs, ATTR_CONTRACT );
+
+    if (class->attrs) LIST_FOR_EACH_ENTRY_REV( attr, class->attrs, const attr_t, entry )
+    {
+        UINT methoddef, parent, attr_type, value_size, paramlist = 0, sig_size;
+        BYTE value[MAX_NAME + sizeof(UINT) + 5], sig[256];
+        const expr_t *activatable = attr->u.pval;
+        const type_t *iface = NULL;
+        const var_t *method = NULL, *arg;
+        const statement_t *stmt;
+
+        if (attr->type != ATTR_ACTIVATABLE) continue;
+
+        /* interface is optional */
+        if (activatable->type == EXPR_MEMBER) iface = activatable->u.var->declspec.type;
+
+        if (iface) STATEMENTS_FOR_EACH_FUNC( stmt, type_iface_get_stmts(iface) )
+        {
+            UINT seq = 1, row;
+
+            method = stmt->u.var;
+
+            LIST_FOR_EACH_ENTRY( arg, type_function_get_args(method->declspec.type), var_t, entry )
+            {
+                if (is_retval( arg )) continue;
+                row = add_param_row( get_param_attrs(arg), seq++, add_string(arg->name) );
+                if (!paramlist) paramlist = row;
+            }
+            break;
+        }
+
+        sig_size = make_activation_sig( method, sig );
+        methoddef = add_methoddef_row( METHOD_IMPL_RUNTIME, flags, add_string(".ctor"), add_blob(sig, sig_size), paramlist );
+
+        parent = has_customattribute( TABLE_METHODDEF, methoddef );
+        attr_type = customattribute_type( TABLE_MEMBERREF, contract_attr->md_member );
+        value_size = make_contract_value( contract_attr, value );
+        add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
+    }
+}
+
+static void add_composition_interfaces( const type_t *class )
+{
+    UINT flags = METHOD_ATTR_FAMILY | METHOD_ATTR_HIDEBYSIG | METHOD_ATTR_SPECIALNAME | METHOD_ATTR_RTSPECIALNAME;
+    const attr_t *attr, *contract_attr = get_attr( class->attrs, ATTR_CONTRACT );
+
+    if (class->attrs) LIST_FOR_EACH_ENTRY_REV( attr, class->attrs, const attr_t, entry )
+    {
+        UINT methoddef, parent, attr_type, value_size, paramlist = 0, sig_size;
+        BYTE value[MAX_NAME + sizeof(UINT) + 5], sig[256];
+        const expr_t *composable = attr->u.pval;
+        const var_t *method = NULL, *arg;
+        const statement_t *stmt;
+        const type_t *iface;
+
+        if (attr->type != ATTR_COMPOSABLE) continue;
+
+        iface = composable->u.var->declspec.type;
+
+        STATEMENTS_FOR_EACH_FUNC( stmt, type_iface_get_stmts(iface) )
+        {
+            UINT seq = 1, row, count = 0;
+
+            method = stmt->u.var;
+
+            LIST_FOR_EACH_ENTRY( arg, type_function_get_args(method->declspec.type), var_t, entry ) count++;
+
+            if (count > 3) LIST_FOR_EACH_ENTRY( arg, type_function_get_args(method->declspec.type), var_t, entry )
+            {
+                if (--count < 3) break; /* omit last 3 standard composition args */
+                row = add_param_row( get_param_attrs(arg), seq++, add_string(arg->name) );
+                if (!paramlist) paramlist = row;
+            }
+            break;
+        }
+
+        sig_size = make_composition_sig( method, sig );
+        methoddef = add_methoddef_row( METHOD_IMPL_RUNTIME, flags, add_string(".ctor"), add_blob(sig, sig_size), paramlist );
+
+        parent = has_customattribute( TABLE_METHODDEF, methoddef );
+        attr_type = customattribute_type( TABLE_MEMBERREF, contract_attr->md_member );
+        value_size = make_contract_value( contract_attr, value );
+        add_customattribute_row( parent, attr_type, add_blob(value, value_size) );
+    }
+}
+
+static void add_constructor_overload( const type_t *type )
+{
+    static const BYTE sig_default[] = { SIG_TYPE_HASTHIS, 0, ELEMENT_TYPE_VOID };
+    static const BYTE sig_overload[] = { SIG_TYPE_HASTHIS, 1, ELEMENT_TYPE_VOID, ELEMENT_TYPE_STRING };
+    UINT name, namespace;
+    const attr_t *attr;
+
+    if (type->attrs) LIST_FOR_EACH_ENTRY_REV( attr, type->attrs, const attr_t, entry )
+    {
+        const expr_t *value = attr->u.pval;
+
+        if (attr->type == ATTR_COMPOSABLE || (attr->type == ATTR_ACTIVATABLE && value->type == EXPR_MEMBER))
+        {
+            UINT assemblyref, scope, typeref_default, typeref_overload, class;
+
+            assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
+            scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+
+            name = add_string( "DefaultOverloadAttribute" );
+            namespace = add_string( "Windows.Foundation.Metadata" );
+            typeref_default = add_typeref_row( scope, name, namespace );
+
+            class = memberref_parent( TABLE_TYPEREF, typeref_default );
+            add_memberref_row( class, add_string(".ctor"), add_blob(sig_default, sizeof(sig_default)) );
+
+            name = add_string( "OverloadAttribute" );
+            typeref_overload = add_typeref_row( scope, name, namespace );
+
+            class = memberref_parent( TABLE_TYPEREF, typeref_overload );
+            add_memberref_row( class, add_string(".ctor"), add_blob(sig_overload, sizeof(sig_overload)) );
+            break;
+        }
+    }
+}
+
+static void add_runtimeclass_type_step2( type_t *type )
+{
+    const typeref_list_t *iface_list = type_runtimeclass_get_ifaces( type );
+    UINT flags;
+
+    if (type->md.def) return;
+
+    add_constructor_overload( type );
+
+    flags = TYPE_ATTR_PUBLIC | TYPE_ATTR_UNKNOWN;
+    if (!is_attr( type->attrs, ATTR_COMPOSABLE )) flags |= TYPE_ATTR_SEALED;
+    if (!iface_list) flags |= TYPE_ATTR_ABSTRACT;
+
+    type->md.def = add_typedef_row( flags, type->md.name, type->md.namespace, type->md.extends, 0, 0 );
+
+    /* add contract first so activation/composition constructors can inherit it */
+    add_contract_attr_step1( type );
+
+    add_activation_interfaces( type );
+    add_composition_interfaces( type );
+    add_member_interfaces( type );
+    add_static_interfaces( type );
+
+    add_composable_attr_step1( type );
+    add_static_attr_step1( type );
+    add_activatable_attr_step1( type );
+    add_threading_attr_step1( type );
+    add_marshalingbehavior_attr_step1( type );
+
+    add_contract_attr_step2( type );
+    add_composable_attr_step2( type );
+    add_static_attr_step2( type );
+    add_activatable_attr_step2( type );
+    add_threading_attr_step2( type );
+    add_marshalingbehavior_attr_step2( type );
+}
+
+static void add_delegate_type_step1( type_t *type )
+{
+    const type_t *iface = type_delegate_get_iface( type );
+    UINT scope, typeref;
+    const statement_t *stmt;
+
+    scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
+    typeref = add_typeref_row( scope, add_string("MulticastDelegate"), add_string("System") );
+    type->md.extends = typedef_or_ref( TABLE_TYPEREF, typeref );
+
+    create_typeref( type );
+
+    STATEMENTS_FOR_EACH_FUNC( stmt, type_iface_get_stmts(iface) )
+    {
+        add_method_params_step1( stmt->u.var );
+    }
+
+    add_version_attr_step1( type );
+    add_contract_attr_step1( type );
+    add_uuid_attr_step1( type );
+}
+
+static void add_delegate_type_step2( type_t *type )
+{
+    static const BYTE sig_ctor[] = { SIG_TYPE_HASTHIS, 2, ELEMENT_TYPE_VOID, ELEMENT_TYPE_OBJECT, ELEMENT_TYPE_I };
+    UINT methoddef, flags, paramlist;
+    const type_t *iface = type_delegate_get_iface( type );
+    const statement_t *stmt;
+
+    flags = METHOD_ATTR_RTSPECIALNAME | METHOD_ATTR_SPECIALNAME | METHOD_ATTR_HIDEBYSIG | METHOD_ATTR_PRIVATE;
+    methoddef = add_methoddef_row( METHOD_IMPL_RUNTIME, flags, add_string(".ctor"),
+                                   add_blob(sig_ctor, sizeof(sig_ctor)), 0 );
+
+    add_param_row( 0, 1, add_string("object") );
+    add_param_row( 0, 2, add_string("method") );
+
+    flags = METHOD_ATTR_SPECIALNAME | METHOD_ATTR_HIDEBYSIG | METHOD_ATTR_PUBLIC | METHOD_ATTR_VIRTUAL |
+            METHOD_ATTR_NEWSLOT;
+
+    STATEMENTS_FOR_EACH_FUNC( stmt, type_iface_get_stmts(iface) )
+    {
+        const var_t *method = stmt->u.var;
+        UINT sig_size;
+        BYTE sig[256];
+
+        sig_size = make_method_sig( method, sig, FALSE );
+        paramlist = add_method_params_step2( type_function_get_args(method->declspec.type) );
+
+        add_methoddef_row( METHOD_IMPL_RUNTIME, flags, add_string("Invoke"), add_blob(sig, sig_size), paramlist );
+        break;
+    }
+    type->md.def = add_typedef_row( TYPE_ATTR_PUBLIC | TYPE_ATTR_SEALED | TYPE_ATTR_UNKNOWN, type->md.name,
+                                    type->md.namespace, type->md.extends, 0, methoddef );
+
+    add_uuid_attr_step2( type );
+    add_version_attr_step2( type );
+    add_contract_attr_step2( type );
+}
+
+static const struct {
+    size_t row_size;
+    int (*cmp_row)(const void *, const void *);
+} table_sort_info[] = {
+    [TABLE_INTERFACEIMPL] = { sizeof(struct interfaceimpl_row), cmp_interfaceimpl_row },
+    [TABLE_CONSTANT] = { sizeof(struct constant_row), cmp_constant_row },
+    [TABLE_CUSTOMATTRIBUTE] = { sizeof(struct customattribute_row), cmp_customattribute_row },
+    [TABLE_METHODSEMANTICS] = { sizeof(struct methodsemantics_row), cmp_methodsemantics_row },
+};
+
+static void sort_tables( void )
+{
+    struct buffer buf;
+    enum table table;
+
+    for (table = 0; table < ARRAY_SIZE( table_sort_info ); table++)
+    {
+        buf = current_winmd->tables[table];
+        if (table_sort_info[table].row_size)
+            qsort( buf.ptr, buf.count, table_sort_info[table].row_size, table_sort_info[table].cmp_row );
+    }
 }
 
 static void build_tables( const statement_list_t *stmt_list )
@@ -1664,6 +3628,8 @@ static void build_tables( const statement_list_t *stmt_list )
     LIST_FOR_EACH_ENTRY( stmt, stmt_list, const statement_t, entry )
     {
         type_t *type = stmt->u.type;
+
+        if (stmt->type == STMT_IMPORT) append_import( stmt->u.str );
 
         if (stmt->type != STMT_TYPE) continue;
 
@@ -1678,13 +3644,19 @@ static void build_tables( const statement_list_t *stmt_list )
         case TYPE_INTERFACE:
             if (type->signature && !strncmp( type->signature, "pinterface", 10 ))
             {
-                fprintf( stderr, "Ingoring supported %s parameterized interface.\n", type->name );
+                /* fprintf( stderr, "Ignoring supported %s parameterized interface.\n", type->name ); */
                 break;
             }
             add_interface_type_step1( type );
             break;
         case TYPE_APICONTRACT:
             add_apicontract_type_step1( type );
+            break;
+        case TYPE_RUNTIMECLASS:
+            add_runtimeclass_type_step1( type );
+            break;
+        case TYPE_DELEGATE:
+            add_delegate_type_step1( type );
             break;
         default:
             fprintf( stderr, "Unhandled type %u name '%s'.\n", type->type_type, type->name );
@@ -1709,7 +3681,7 @@ static void build_tables( const statement_list_t *stmt_list )
         case TYPE_INTERFACE:
             if (type->signature && !strncmp( type->signature, "pinterface", 10 ))
             {
-                fprintf( stderr, "Ingoring supported %s parameterized interface.\n", type->name );
+                /* fprintf( stderr, "Ignoring supported %s parameterized interface.\n", type->name ); */
                 break;
             }
             add_interface_type_step2( type );
@@ -1717,98 +3689,98 @@ static void build_tables( const statement_list_t *stmt_list )
         case TYPE_APICONTRACT:
             add_apicontract_type_step2( type );
             break;
+        case TYPE_RUNTIMECLASS:
+            add_runtimeclass_type_step2( type );
+            break;
+        case TYPE_DELEGATE:
+            add_delegate_type_step2( type );
+            break;
         default:
             break;
         }
     }
+
+    sort_tables();
 }
 
-static void build_table_stream( const statement_list_t *stmts )
+static void build_table_stream( void )
 {
-    static const GUID guid = { 0x9ddc04c6, 0x04ca, 0x04cc, { 0x52, 0x85, 0x4b, 0x50, 0xb2, 0x60, 0x1d, 0xa8 } };
-    static const BYTE token[] = { 0xb7, 0x7a, 0x5c, 0x56, 0x19, 0x34, 0xe0, 0x89 };
-    static const USHORT space = 0x20;
-    char *ptr;
     UINT i;
 
-    add_string( "" );
-    add_userstring( NULL, 0 );
-    add_userstring( &space, sizeof(space) );
-    add_blob( NULL, 0 );
+    for (i = 0; i < TABLE_MAX; i++) if (current_winmd->tables[i].count) tables_header.valid |= (1ull << i);
 
-    assembly_name = xstrdup( metadata_name );
-    if ((ptr = strrchr( assembly_name, '.' ))) *ptr = 0;
-
-    add_typedef_row( 0, add_string("<Module>"), 0, 0, 1, 1 );
-    add_assembly_row( add_string(assembly_name) );
-    add_module_row( add_string(metadata_name), add_guid(&guid) );
-    add_assemblyref_row( 0, add_blob(token, sizeof(token)), add_string("mscorlib") );
-
-    build_tables( stmts );
-
-    for (i = 0; i < TABLE_MAX; i++) if (tables[i].count) tables_header.valid |= (1ull << i);
-
-    if (strings.offset >> 16) tables_header.heap_sizes |= LARGE_STRING_HEAP;
-    if (guids.offset >> 16) tables_header.heap_sizes |= LARGE_GUID_HEAP;
-    if (blobs.offset >> 16) tables_header.heap_sizes |= LARGE_BLOB_HEAP;
+    if (current_winmd->strings.offset >> 16) tables_header.heap_sizes |= LARGE_STRING_HEAP;
+    if (current_winmd->guids.offset >> 16) tables_header.heap_sizes |= LARGE_GUID_HEAP;
+    if (current_winmd->blobs.offset >> 16) tables_header.heap_sizes |= LARGE_BLOB_HEAP;
 
     add_bytes( &tables_disk, (const BYTE *)&tables_header, sizeof(tables_header) );
 
     for (i = 0; i < TABLE_MAX; i++)
-        if (tables[i].count) add_bytes( &tables_disk, (const BYTE *)&tables[i].count, sizeof(tables[i].count) );
+    {
+        struct buffer *table = &current_winmd->tables[i];
+        if (table->count) add_bytes( &tables_disk, (const BYTE *)&table->count, sizeof(table->count) );
+    }
 
     serialize_module_table();
     serialize_typeref_table();
     serialize_typedef_table();
     serialize_field_table();
+    serialize_methoddef_table();
+    serialize_param_table();
     serialize_interfaceimpl_table();
     serialize_memberref_table();
     serialize_constant_table();
     serialize_customattribute_table();
+    serialize_eventmap_table();
+    serialize_event_table();
+    serialize_propertymap_table();
+    serialize_property_table();
+    serialize_methodsemantics_table();
+    serialize_methodimpl_table();
     serialize_assembly_table();
     serialize_assemblyref_table();
 }
 
-static void build_streams( const statement_list_t *stmts )
+static void build_streams( void )
 {
     static const BYTE pad[4];
     UINT i, len, offset = sizeof(metadata_header);
 
-    build_table_stream( stmts );
+    build_table_stream();
 
     len = (tables_disk.offset + 3) & ~3;
     add_bytes( &tables_disk, pad, len - tables_disk.offset );
 
-    streams[STREAM_TABLE].data_size = tables_disk.offset;
-    streams[STREAM_TABLE].data = tables_disk.ptr;
+    streams[WINMD_STREAM_TABLE].data_size = tables_disk.offset;
+    streams[WINMD_STREAM_TABLE].data = tables_disk.ptr;
 
-    len = (strings.offset + 3) & ~3;
-    add_bytes( &strings, pad, len - strings.offset );
+    len = (current_winmd->strings.offset + 3) & ~3;
+    add_bytes( &current_winmd->strings, pad, len - current_winmd->strings.offset );
 
-    streams[STREAM_STRING].data_size = strings.offset;
-    streams[STREAM_STRING].data = strings.ptr;
+    streams[WINMD_STREAM_STRING].data_size = current_winmd->strings.offset;
+    streams[WINMD_STREAM_STRING].data = current_winmd->strings.ptr;
 
-    len = (userstrings.offset + 3) & ~3;
-    add_bytes( &userstrings, pad, len - userstrings.offset );
+    len = (current_winmd->userstrings.offset + 3) & ~3;
+    add_bytes( &current_winmd->userstrings, pad, len - current_winmd->userstrings.offset );
 
-    streams[STREAM_USERSTRING].data_size = userstrings.offset;
-    streams[STREAM_USERSTRING].data = userstrings.ptr;
+    streams[WINMD_STREAM_USERSTRING].data_size = current_winmd->userstrings.offset;
+    streams[WINMD_STREAM_USERSTRING].data = current_winmd->userstrings.ptr;
 
-    len = (blobs.offset + 3) & ~3;
-    add_bytes( &blobs, pad, len - blobs.offset );
+    len = (current_winmd->blobs.offset + 3) & ~3;
+    add_bytes( &current_winmd->blobs, pad, len - current_winmd->blobs.offset );
 
-    streams[STREAM_BLOB].data_size = blobs.offset;
-    streams[STREAM_BLOB].data = blobs.ptr;
+    streams[WINMD_STREAM_BLOB].data_size = current_winmd->blobs.offset;
+    streams[WINMD_STREAM_BLOB].data = current_winmd->blobs.ptr;
 
-    streams[STREAM_GUID].data_size = guids.offset;
-    streams[STREAM_GUID].data = guids.ptr;
+    streams[WINMD_STREAM_GUID].data_size = current_winmd->guids.offset;
+    streams[WINMD_STREAM_GUID].data = current_winmd->guids.ptr;
 
-    for (i = 0; i < STREAM_MAX; i++)
+    for (i = 0; i < WINMD_STREAM_MAX; i++)
     {
         if (!streams[i].data_size) continue;
         offset += streams[i].header_size;
     }
-    for (i = 0; i < STREAM_MAX; i++)
+    for (i = 0; i < WINMD_STREAM_MAX; i++)
     {
         if (!streams[i].data_size) continue;
         streams[i].data_offset = offset;
@@ -1819,32 +3791,556 @@ static void build_streams( const statement_list_t *stmts )
 static void write_streams( void )
 {
     UINT i;
-    for (i = 0; i < STREAM_MAX; i++)
+    for (i = 0; i < WINMD_STREAM_MAX; i++)
     {
         if (!streams[i].data_size) continue;
         put_data( streams[i].data, streams[i].data_size );
     }
 }
 
+static const BYTE mscorlib_token[] = { 0xb7, 0x7a, 0x5c, 0x56, 0x19, 0x34, 0xe0, 0x89 };
+
+static void init_winmd( struct winmd *winmd )
+{
+    static const GUID guid = { 0x9ddc04c6, 0x04ca, 0x04cc, { 0x52, 0x85, 0x4b, 0x50, 0xb2, 0x60, 0x1d, 0xa8 } };
+    static const USHORT space = 0x20;
+
+    memset( winmd, 0, sizeof(*winmd) );
+
+    add_string( "" );
+    add_userstring( NULL, 0 );
+    add_userstring( &space, sizeof(space) );
+    add_blob( NULL, 0 );
+
+    winmd->name = get_basename_noext( metadata_name );
+
+    add_typedef_row( 0, add_string("<Module>"), 0, 0, 1, 1 );
+    add_assembly_row( add_string(winmd->name) );
+    add_module_row( add_string(get_basename(metadata_name)), add_guid(&guid) );
+    add_assemblyref_row( 0, add_blob(mscorlib_token, sizeof(mscorlib_token)), add_string("mscorlib") );
+}
+
+static void add_winmd( void )
+{
+    struct winmd *winmd = current_winmd = xmalloc( sizeof(*winmd) );
+
+    init_winmd( winmd );
+    winmd_list = xrealloc( winmd_list, (winmd_count + 1) * sizeof(*winmd) );
+    winmd_list[winmd_count++] = winmd;
+}
+
 void write_metadata( const statement_list_t *stmts )
+{
+    if (!do_metadata || !winrt_mode) return;
+
+    add_winmd();
+
+    build_tables( stmts );
+}
+
+static void merge_tables( void );
+
+void finalize_metadata( void )
 {
     static const BYTE pad[FILE_ALIGNMENT];
     UINT image_size, file_size, i;
 
-    if (!do_metadata) return;
+    if (!do_metadata || !winrt_mode) return;
 
-    build_streams( stmts );
+    merge_tables();
+    build_streams();
 
     image_size = FILE_ALIGNMENT + sizeof(cor_header) + 8 + sizeof(metadata_header);
-    for (i = 0; i < STREAM_MAX; i++) image_size += streams[i].header_size + streams[i].data_size;
+    for (i = 0; i < WINMD_STREAM_MAX; i++) image_size += streams[i].header_size + streams[i].data_size;
 
     init_output_buffer();
 
     write_headers( image_size );
-    write_streams( );
+    write_streams();
 
     file_size = (image_size + FILE_ALIGNMENT - 1) & ~(FILE_ALIGNMENT - 1);
     put_data( pad, file_size - image_size );
 
     flush_output_buffer( metadata_name );
+}
+
+static const char *winmd_get_string( const struct winmd *winmd, UINT offset )
+{
+    return (const char *)&winmd->strings.ptr[offset];
+}
+
+static const BYTE *winmd_get_blob( const struct winmd *winmd, UINT idx, UINT *size )
+{
+    UINT size_len = 0;
+    const BYTE *bytes = &winmd->blobs.ptr[idx];
+
+    *size = decode_int(bytes, &size_len);
+    return bytes + size_len;
+}
+
+static bool winmd_list_find_typedef_row( const char *name, const char *namespace )
+{
+    UINT i;
+
+    for (i = 0; i < winmd_count - 1; i++)
+        if (winmd_find_typedef_row( winmd_list[i], name, namespace )) return true;
+    return false;
+}
+
+static UINT merge_assemblyref( const struct winmd *winmd, UINT assemblyref_row )
+{
+    const struct assemblyref_row *row = &((const struct assemblyref_row *)winmd->tables[TABLE_ASSEMBLYREF].ptr)[assemblyref_row - 1];
+    const BYTE *pubkey;
+    const char *name;
+    UINT key_len;
+
+    name = winmd_get_string( winmd, row->name );
+    pubkey = winmd_get_blob( winmd, row->publickey, &key_len );
+    return add_assemblyref_row( row->flags, add_blob( pubkey, key_len ), add_string( name ) );
+}
+
+static void merge_typerefs( void )
+{
+    UINT i;
+
+    for (i = 0; i < winmd_count - 1; i++)
+    {
+        const struct winmd *winmd = winmd_list[i];
+
+        FOR_EACH_TABLE_ROW( winmd, TABLE_TYPEREF, struct typeref_row, typeref )
+        {
+            UINT scope_row, new_scope_row, new_scope;
+            enum table scope_table, new_scope_table;
+            const char *name, *namespace;
+
+            name = winmd_get_string( winmd, typeref->name );
+            namespace = winmd_get_string( winmd, typeref->namespace );
+            if (winmd_find_typeref_row( current_winmd, name, namespace )) continue;
+
+            scope_table = resolution_scope_to_table( typeref->scope );
+            scope_row = resolution_scope_to_row( typeref->scope );
+
+            if (scope_table == TABLE_MODULE)
+            {
+                assert( scope_row == MODULE_ROW );
+                new_scope_table = TABLE_MODULE;
+                new_scope_row = MODULE_ROW;
+            }
+            else if (scope_table == TABLE_ASSEMBLYREF)
+            {
+                if (winmd_list_find_typedef_row( name, namespace ))
+                {
+                    /* Reference to a type that is defined in one of the winmds, so the new scope is the final merged
+                     * winmd. */
+                    new_scope_table = TABLE_MODULE;
+                    new_scope_row = MODULE_ROW;
+                }
+                else
+                {
+                    new_scope_table = TABLE_ASSEMBLYREF;
+                    new_scope_row = merge_assemblyref( winmd,scope_row );
+                }
+            }
+            else
+            {
+                fprintf( stderr, "%s: unsupported ResolutionScope table: %#x\n", winmd->name, scope_table );
+                exit( 1 );
+            }
+
+            new_scope = resolution_scope( new_scope_table, new_scope_row );
+            add_typeref_row( new_scope, add_string( name ), add_string( namespace ) );
+        }
+    }
+}
+
+static bool token_list_get_bounds( const struct winmd *winmd, size_t row_size, UINT row_idx, size_t col_offset,
+                                   enum table table, enum table list_table, UINT *idx_start, UINT *idx_end )
+{
+    UINT table_rows = winmd->tables[table].count, start, end;
+
+    start = *(UINT *)(winmd->tables[table].ptr + (row_idx * row_size) + col_offset);
+    if (row_idx != table_rows - 1) /* Use the next row to get the last token */
+        end = *(UINT *)(winmd->tables[table].ptr + ((row_idx + 1) * row_size) + col_offset) - 1;
+    else /* This is the last row, so the final token can be derived from the number of rows in list_table. */
+        end = winmd->tables[list_table].count;
+
+    if (end < start)
+        return false;
+
+    *idx_start = start - 1;
+    *idx_end = end - 1;
+    return true;
+}
+
+static UINT merge_typedef_row( const struct winmd *winmd, UINT idx );
+
+static UINT merge_typedef_or_ref( const struct winmd *winmd, UINT token )
+{
+    UINT row, new_row = 0;
+    enum table table;
+
+    table = typedef_or_ref_to_table( token );
+    row = typedef_or_ref_to_row( token );
+
+    switch (table)
+    {
+    case TABLE_TYPEDEF:
+        new_row = merge_typedef_row( winmd, row - 1 );
+        break;
+    case TABLE_TYPEREF:
+    {
+        const struct typeref_row *typeref =
+            &((struct typeref_row *)winmd->tables[TABLE_TYPEREF].ptr)[row - 1];
+        const char *ref_namespace = winmd_get_string( winmd, typeref->namespace );
+        const char *ref_name = winmd_get_string( winmd, typeref->name );
+
+        new_row = winmd_find_typeref_row( current_winmd, ref_name, ref_namespace );
+        break;
+    }
+    default:
+        fprintf( stderr, "%s: unknown TypeDefOrRef table: %#x\n", winmd->name, table );
+        exit( 1 );
+    }
+
+    assert( new_row );
+    return typedef_or_ref( table, new_row );
+}
+
+/* Rewrite a single element of a signature blob, starting at idx. */
+static UINT rewrite_sig_blob( const struct winmd *winmd, const BYTE *sig, UINT idx, UINT sig_len, struct buffer *out )
+{
+    const UINT start = idx;
+
+    assert( sig_len && idx < sig_len );
+    switch (sig[idx])
+    {
+    case ELEMENT_TYPE_VALUETYPE:
+    case ELEMENT_TYPE_CLASS:
+    {
+        UINT token, len;
+        BYTE encoded[4];
+
+        add_bytes( out, &sig[idx++], 1 );
+        assert( idx < sig_len );
+        token = decode_int( &sig[idx], &len );
+        idx += len;
+
+        len = encode_int( merge_typedef_or_ref( winmd, token ), encoded );
+        add_bytes( out, encoded, len );
+        break;
+    }
+    case ELEMENT_TYPE_BYREF:
+    case ELEMENT_TYPE_SZARRAY:
+    {
+        add_bytes( out, &sig[idx++], 1 );
+        assert( idx < sig_len );
+        idx += rewrite_sig_blob( winmd, sig, idx, sig_len, out );
+        break;
+    }
+
+    case ELEMENT_TYPE_OBJECT:
+    case ELEMENT_TYPE_STRING:
+    case ELEMENT_TYPE_BOOLEAN:
+    case ELEMENT_TYPE_U2:
+    case ELEMENT_TYPE_I2:
+    case ELEMENT_TYPE_U4:
+    case ELEMENT_TYPE_I4:
+    case ELEMENT_TYPE_U8:
+    case ELEMENT_TYPE_I8:
+    case ELEMENT_TYPE_U1:
+    case ELEMENT_TYPE_CHAR:
+    case ELEMENT_TYPE_R4:
+    case ELEMENT_TYPE_R8:
+        add_bytes( out, &sig[idx++], 1 );
+        break;
+    default:
+        fprintf( stderr, "%s: unsupported signature element type: %#hhx\n", winmd->name, sig[idx] );
+        exit( 1 );
+    }
+
+    return idx - start;
+}
+
+/* Rewrite a signature blob for a method */
+static UINT rewrite_method_sig_blob( const struct winmd *winmd, UINT sig_blob_idx, UINT *ret_param_count, enum element_type *ret_return_type )
+{
+    UINT sig_len, len, param_count, read, i;
+    BYTE return_type, encoded[4];
+    struct buffer new_sig = {0};
+    const BYTE *sig;
+
+    sig = winmd_get_blob( winmd, sig_blob_idx, &sig_len );
+    assert( sig_len >= 3 );
+    if (sig[0] != SIG_TYPE_DEFAULT && sig[0] != SIG_TYPE_HASTHIS)
+    {
+        fprintf( stderr, "%s: unsupported calling convention: %#hhx\n", winmd->name, sig[0] );
+        exit( 1 );
+    }
+    add_bytes( &new_sig, &sig[0], 1 );
+
+    param_count = decode_int( &sig[1], &read );
+    len = encode_int( param_count, encoded );
+    add_bytes( &new_sig, encoded, len );
+
+    return_type = sig[1 + read];
+    if (return_type != ELEMENT_TYPE_VOID)
+        read += rewrite_sig_blob( winmd, sig, 1 + read, sig_len, &new_sig );
+    else
+    {
+        add_bytes( &new_sig, &return_type, 1 );
+        read++;
+    }
+
+    assert( !!param_count == !!(sig_len - 1 - read));
+    for (i = 0; i < param_count; i++)
+        read += rewrite_sig_blob( winmd, sig, 1 + read, sig_len, &new_sig );
+
+    if (ret_param_count) *ret_param_count = param_count;
+    if (ret_return_type) *ret_return_type = return_type;
+
+    return add_blob( new_sig.ptr, new_sig.offset );
+}
+
+/* Rewrite a signature blob for a field */
+static UINT rewrite_field_sig_blob( const struct winmd *winmd, UINT sig_blob_idx )
+{
+    static const BYTE field_prefix[] = {SIG_TYPE_FIELD};
+    struct buffer new_sig = {0};
+    const BYTE *sig;
+    UINT sig_len;
+
+    sig = winmd_get_blob( winmd, sig_blob_idx, &sig_len );
+    assert( sig_len && sig[0] == SIG_TYPE_FIELD );
+
+    add_bytes( &new_sig, field_prefix, ARRAY_SIZE( field_prefix ) );
+    rewrite_sig_blob( winmd, sig, ARRAY_SIZE( field_prefix ), sig_len, &new_sig );
+    return add_blob( new_sig.ptr, new_sig.offset );
+}
+
+static UINT merge_param_list( const struct winmd *winmd, UINT idx_start, UINT idx_end )
+{
+    UINT i, first_param = 0;
+
+    for (i = idx_start; i <= idx_end; i++)
+    {
+        const struct param_row *param = &((const struct param_row *)winmd->tables[TABLE_PARAM].ptr)[i];
+        const char *name = winmd_get_string( winmd, param->name );
+        UINT row;
+
+        row = add_param_row( param->flags, param->sequence, add_string( name ) );
+        if (!first_param) first_param = row;
+    }
+    assert( first_param );
+    return first_param;
+}
+
+static UINT merge_method_list( const struct winmd *winmd, UINT idx_start, UINT idx_end )
+{
+    UINT i, first_method = 0;
+
+    for (i = idx_start; i <= idx_end; i++)
+    {
+        const struct methoddef_row *def = &((const struct methoddef_row *)winmd->tables[TABLE_METHODDEF].ptr)[i];
+        UINT param_count, param_start, param_end, method, new_params = 0, new_sig;
+        enum element_type return_type;
+        const char *name;
+
+        new_sig = rewrite_method_sig_blob( winmd, def->signature, &param_count, &return_type );
+
+        if (param_count &&
+            token_list_get_bounds( winmd, sizeof( *def ), i, FIELD_OFFSET( struct methoddef_row, paramlist ),
+                                   TABLE_METHODDEF, TABLE_PARAM, &param_start, &param_end ))
+        {
+            if (return_type == ELEMENT_TYPE_VOID)
+                assert( param_count == (param_end - param_start) + 1);
+            else
+                assert( param_count == (param_end - param_start) );
+            new_params = merge_param_list( winmd, param_start, param_end );
+        }
+        name = winmd_get_string( winmd, def->name );
+        method = add_methoddef_row( def->implflags, def->flags, add_string( name ), new_sig, new_params );
+        if (!first_method) first_method = method;
+    }
+    assert( first_method );
+    return first_method;
+}
+
+static UINT merge_field_list( const struct winmd *winmd, UINT idx_start, UINT idx_end )
+{
+    UINT i, first_field = 0;
+
+    assert( idx_start <= idx_end );
+
+    for (i = idx_start; i <= idx_end; i++)
+    {
+        const struct field_row *field = &((struct field_row *)winmd->tables[TABLE_FIELD].ptr)[i];
+        const char *name = winmd_get_string( winmd, field->name );
+        const struct constant_row *cst;
+        UINT new_field, new_sig;
+
+        new_sig = rewrite_field_sig_blob( winmd, field->signature );
+        new_field = add_field_row( field->flags, add_string( name ), new_sig );
+        if (!first_field) first_field = new_field;
+
+        /* If this field has a constant value, merge that as well. */
+        cst = winmd_find_constant_row( winmd, i + 1, TABLE_FIELD );
+        if (cst)
+        {
+            const BYTE *cst_value;
+            UINT len = 0;
+
+            cst_value = winmd_get_blob( winmd, cst->value, &len );
+            assert( len );
+            /* The Value blob can be copied as is. */
+            add_constant_row(cst->type, has_constant( TABLE_FIELD, new_field ), add_blob( cst_value, len ) );
+        }
+    }
+    return first_field;
+}
+
+static UINT merge_typedef_row( const struct winmd *winmd, UINT idx )
+{
+    const struct typedef_row *def = &((const struct typedef_row *)winmd->tables[TABLE_TYPEDEF].ptr)[idx];
+    UINT start_idx, end_idx, row, new_extends = 0, new_fieldlist = 0, new_methodlist = 0;
+    const char *name, *namespace;
+
+    name = winmd_get_string( winmd, def->name );
+    namespace = winmd_get_string( winmd, def->namespace );
+    row = winmd_find_typedef_row( current_winmd, name, namespace );
+    if (row) return row;
+
+    if (def->extends)
+        new_extends = merge_typedef_or_ref( winmd, def->extends );
+    if (token_list_get_bounds( winmd, sizeof( *def ), idx, FIELD_OFFSET( struct typedef_row, fieldlist ), TABLE_TYPEDEF,
+                               TABLE_FIELD, &start_idx, &end_idx ))
+        new_fieldlist = merge_field_list( winmd, start_idx, end_idx );
+    if (token_list_get_bounds( winmd, sizeof( *def ), idx, FIELD_OFFSET( struct typedef_row, methodlist ),
+                               TABLE_TYPEDEF, TABLE_METHODDEF, &start_idx, &end_idx ))
+        new_methodlist = merge_method_list( winmd, start_idx, end_idx );
+
+    return add_typedef_row( def->flags, add_string( name ), add_string( namespace ), new_extends, new_fieldlist,
+                            new_methodlist );
+}
+
+static void merge_typedefs( void )
+{
+    UINT i;
+
+    for (i = 0; i < winmd_count - 1; i++)
+    {
+        const struct winmd *winmd = winmd_list[i];
+        UINT row;
+
+        for (row = 0; row < winmd->tables[TABLE_TYPEDEF].count; row++)
+            merge_typedef_row( winmd, row );
+    }
+}
+
+static void merge_interface_impls( void )
+{
+    UINT i;
+
+    for (i = 0; i < winmd_count - 1; i++)
+    {
+        const struct winmd *winmd = winmd_list[i];
+
+        FOR_EACH_TABLE_ROW( winmd, TABLE_INTERFACEIMPL, struct interfaceimpl_row, impl )
+        {
+            const struct typedef_row *class_def = &((const struct typedef_row *)winmd->tables[TABLE_TYPEDEF].ptr)[impl->class - 1];
+            UINT iface_row = typedef_or_ref_to_row( impl->interface ), new_iface_row, new_class_row;
+            enum table iface_table = typedef_or_ref_to_table( impl->interface );
+
+            new_class_row = winmd_find_typedef_row( current_winmd, winmd_get_string( winmd, class_def->name ),
+                                                    winmd_get_string( winmd, class_def->namespace ) );
+            assert( new_class_row );
+            switch (iface_table)
+            {
+            case TABLE_TYPEDEF:
+            {
+                const struct typedef_row *iface_def =
+                    &((const struct typedef_row *)winmd->tables[TABLE_TYPEDEF].ptr)[iface_row - 1];
+                new_iface_row = winmd_find_typedef_row( current_winmd, winmd_get_string( winmd, iface_def->name ),
+                                                        winmd_get_string( winmd, iface_def->namespace ) );
+                break;
+            }
+            case TABLE_TYPEREF:
+            {
+                const struct typeref_row *iface_ref =
+                    &((const struct typeref_row *)winmd->tables[TABLE_TYPEREF].ptr)[iface_row - 1];
+                new_iface_row = winmd_find_typeref_row( current_winmd, winmd_get_string( winmd, iface_ref->name ),
+                                                        winmd_get_string( winmd, iface_ref->namespace ) );
+                break;
+            }
+            default:
+                fprintf( stderr, "%s: unknown TypeDefOrRef table: %#x\n", winmd->name, iface_table );
+                exit( 1 );
+            }
+            assert( new_iface_row );
+
+            add_interfaceimpl_row( new_class_row, typedef_or_ref( iface_table, new_iface_row ) );
+        }
+    }
+}
+
+
+static void merge_memberrefs( void )
+{
+    UINT i;
+
+    for (i = 0; i < winmd_count - 1; i++)
+    {
+        const struct winmd *winmd = winmd_list[i];
+
+        FOR_EACH_TABLE_ROW( winmd, TABLE_MEMBERREF, struct memberref_row, ref )
+        {
+            UINT class_row = memberref_parent_to_row( ref->class ), new_class_row;
+            enum table class_table = memberref_parent_to_table( ref->class );
+            UINT sig_len, new_sig;
+            const char *name;
+            const BYTE *sig;
+
+            switch (class_table)
+            {
+            case TABLE_TYPEDEF:
+                new_class_row = merge_typedef_row( winmd, class_row - 1 );
+                break;
+            case TABLE_TYPEREF:
+            {
+                const struct typeref_row *ref = &((const struct typeref_row *)winmd->tables[TABLE_TYPEREF].ptr)[class_row - 1];
+                new_class_row = winmd_find_typeref_row( current_winmd, winmd_get_string( winmd, ref->name ),
+                                                        winmd_get_string( winmd, ref->namespace ) );
+                break;
+            }
+            default:
+            {
+                fprintf( stderr, "%s: unsupported MemberRefParent table: %#x\n", winmd->name, class_table );
+                exit( 1 );
+            }
+            }
+            assert( new_class_row );
+
+            sig = winmd_get_blob( winmd, ref->signature, &sig_len );
+            assert( sig_len );
+            if (sig[0] == SIG_TYPE_FIELD)
+                new_sig = rewrite_field_sig_blob( winmd, ref->signature );
+            else
+                new_sig = rewrite_method_sig_blob( winmd, ref->signature, NULL, NULL );
+
+            name = winmd_get_string( winmd, ref->name );
+            add_memberref_row( memberref_parent( class_table, new_class_row ), add_string( name ), new_sig );
+        }
+    }
+}
+
+static void merge_tables( void )
+{
+    if (winmd_count <= 1) return;
+
+    add_winmd();
+
+    merge_typerefs();
+    merge_typedefs();
+    merge_interface_impls();
+    merge_memberrefs();
+    sort_tables();
 }

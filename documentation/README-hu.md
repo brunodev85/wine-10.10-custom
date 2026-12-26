@@ -1,7 +1,7 @@
 ## BEVEZETÉS
 
 A Wine egy program amivel lehetõség nyílik a Microsoft Windows
-programok futtatására (beleértve a  DOS, Windows 3.x és Win32
+programok futtatására (beleértve a Windows 3.x és Win32
 futtatható állományokat) Unix alatt.  Tartalmaz egy program betöltõt,
 ami betölt és futtat egy Microsoft Windows binárist, és egy
 függvénykönyvtárat (nevén Winelib), ami implementálja a Windows
@@ -37,7 +37,7 @@ egynek:
 - FreeBSD 12.4, vagy késõbbi
 - Solaris x86 9, vagy késõbbi
 - NetBSD-current
-- macOS 10.12, vagy késõbbi
+- macOS 10.15, vagy késõbbi
 
 Mivel a Wine-nak kükséges kernelszintû futási szál támogatás a futtatáshoz, csak
 a fent említett operációs rendszerek támogatottak.

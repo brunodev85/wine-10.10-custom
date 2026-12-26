@@ -70,7 +70,8 @@ static void test_dc_values(void)
 
     extra = GetTextCharacterExtra( hdc );
     ok( extra == 0, "initial extra %d\n", extra );
-    SetTextCharacterExtra( hdc, 123 );
+    extra = SetTextCharacterExtra( hdc, 123 );
+    ok( extra == 0, "Unexpected value %d\n", extra );
     extra = GetTextCharacterExtra( hdc );
     ok( extra == 123, "initial extra %d\n", extra );
     SetMapMode( hdc, MM_LOMETRIC );
@@ -79,6 +80,18 @@ static void test_dc_values(void)
     SetMapMode( hdc, MM_TEXT );
     extra = GetTextCharacterExtra( hdc );
     ok( extra == 123, "initial extra %d\n", extra );
+
+    SetLastError(0xdeadbeef);
+    extra = GetTextCharacterExtra(ULongToHandle(0xdeadbeef));
+    ok( extra == 0x80000000, "Unexpected value %d\n", extra );
+    todo_wine
+    ok(GetLastError() == 0xdeadbeef, "GetLastError() = %lu\n", GetLastError());
+
+    SetLastError(0xdeadbeef);
+    extra = SetTextCharacterExtra(ULongToHandle(0xdeadbeef), 123);
+    ok( extra == 0x80000000, "Unexpected value %d\n", extra );
+    todo_wine
+    ok(GetLastError() == ERROR_INVALID_PARAMETER, "GetLastError() = %lu\n", GetLastError());
 
     SetLastError(0xdeadbeef);
     attr = SetBkMode(ULongToHandle(0xdeadbeef), OPAQUE);
@@ -108,6 +121,22 @@ static void test_dc_values(void)
     ret = SetMiterLimit(hdc, 1.0f, &limit);
     ok(ret, "Unexpected return value.\n");
     ok(limit == 10.0f, "Unexpected default miter limit %f.\n", limit);
+
+    ret = SetMiterLimit(hdc, 3.4f, &limit);
+    ok(ret, "Unexpected return value.\n");
+    ok(limit == 1.0f, "Unexpected default miter limit %f.\n", limit);
+
+    ret = GetMiterLimit(hdc, &limit);
+    ok(ret, "Unexpected return value.\n");
+    ok(limit == 3.4f, "Unexpected default miter limit %f.\n", limit);
+
+    ret = SetMiterLimit(hdc, 3.6f, &limit);
+    ok(ret, "Unexpected return value.\n");
+    ok(limit == 3.4f, "Unexpected default miter limit %f.\n", limit);
+
+    ret = GetMiterLimit(hdc, &limit);
+    ok(ret, "Unexpected return value.\n");
+    ok(limit == 3.6f, "Unexpected default miter limit %f.\n", limit);
 
     DeleteDC( hdc );
 }

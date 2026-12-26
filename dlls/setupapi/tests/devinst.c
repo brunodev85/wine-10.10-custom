@@ -46,8 +46,12 @@
 /* This is a unique guid for testing purposes */
 static GUID guid = {0x6a55b5a4, 0x3f65, 0x11db, {0xb7,0x04,0x00,0x11,0x95,0x5c,0x2b,0xdb}};
 static GUID guid2 = {0x6a55b5a5, 0x3f65, 0x11db, {0xb7,0x04,0x00,0x11,0x95,0x5c,0x2b,0xdb}};
+static GUID guid3 = {0x6a55b5a6, 0x3f65, 0x11db, {0xb7,0x04,0x00,0x11,0x95,0x5c,0x2b,0xdb}};
 static GUID iface_guid = {0xdeadbeef, 0x3f65, 0x11db, {0xb7,0x04,0x00,0x11,0x95,0x5c,0x2b,0xdb}};
 static GUID iface_guid2 = {0xdeadf00d, 0x3f65, 0x11db, {0xb7,0x04,0x00,0x11,0x95,0x5c,0x2b,0xdb}};
+static GUID iface_guid3 = {0xfeedbeef, 0x3f65, 0x11db, {0xb7,0x04,0x00,0x11,0x95,0x5c,0x2b,0xdb}};
+
+static const WCHAR guid_strw[] = L"{6a55b5a4-3f65-11db-b704-0011955c2bdb}";
 
 static HRESULT (WINAPI *pDriverStoreAddDriverPackageA)(const char *inf_path, void *unk1,
         void *unk2, WORD architecture, char *ret_path, DWORD *ret_len);
@@ -694,7 +698,7 @@ static void check_device_info_(int line, HDEVINFO set, int index, const GUID *cl
                 "Got unexpected class %s.\n", wine_dbgstr_guid(&device.ClassGuid));
         ret = SetupDiGetDeviceInstanceIdA(set, &device, id, sizeof(id), NULL);
         ok_(__FILE__, line)(ret, "Got unexpected error %#lx.\n", GetLastError());
-        ok_(__FILE__, line)(!strcasecmp(id, expect_id), "Got unexpected id %s.\n", id);
+        ok_(__FILE__, line)(!stricmp(id, expect_id), "Got unexpected id %s.\n", id);
     }
     else
     {
@@ -710,7 +714,10 @@ static void test_device_info(void)
     static const GUID deadbeef = {0xdeadbeef,0xdead,0xbeef,{0xde,0xad,0xbe,0xef,0xde,0xad,0xbe,0xef}};
     SP_DEVINFO_DATA device = {0}, ret_device = {sizeof(ret_device)};
     char id[MAX_DEVICE_ID_LEN + 2];
+    DWORD phantom;
     HDEVINFO set;
+    LSTATUS ls;
+    HKEY key;
     BOOL ret;
     INT i = 0;
 
@@ -844,6 +851,36 @@ static void test_device_info(void)
     ret = SetupDiCreateDeviceInfoA(set, id, &guid, NULL, NULL, 0, NULL);
     ok(ret, "Failed to create device, error %#lx.\n", GetLastError());
 
+    /* Create device with only an enumerator. */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiCreateDeviceInfoA(set, "Root", &guid, NULL, NULL, 0, NULL);
+    ok(!ret, "Expected failure.\n");
+    ok(GetLastError() == ERROR_INVALID_DEVINST_NAME, "Got unexpected error %#lx.\n", GetLastError());
+
+    /* Create device with only an enumerator and device ID. */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiCreateDeviceInfoA(set, "Root\\LEGACY_BOGUS", &guid, NULL, NULL, 0, NULL);
+    ok(!ret, "Expected failure.\n");
+    ok(GetLastError() == ERROR_INVALID_DEVINST_NAME, "Got unexpected error %#lx.\n", GetLastError());
+
+    /* Create device with an empty instance ID. */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiCreateDeviceInfoA(set, "Root\\LEGACY_BOGUS\\", &guid, NULL, NULL, 0, NULL);
+    ok(!ret, "Expected failure.\n");
+    ok(GetLastError() == ERROR_INVALID_DEVINST_NAME, "Got unexpected error %#lx.\n", GetLastError());
+
+    /* Create device with a full device instance ID and DICD_GENERATE_ID. */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiCreateDeviceInfoA(set, "Root\\LEGACY_BOGUS\\0101", &guid, NULL, NULL, DICD_GENERATE_ID, NULL);
+    ok(!ret, "Expected failure.\n");
+    ok(GetLastError() == ERROR_INVALID_DEVINST_NAME, "Got unexpected error %#lx.\n", GetLastError());
+
+    /* Create device with a single separator and DICD_GENERATE_ID. */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiCreateDeviceInfoA(set, "LEGACY_BOGUS\\", &guid, NULL, NULL, DICD_GENERATE_ID, NULL);
+    ok(!ret, "Expected failure.\n");
+    ok(GetLastError() == ERROR_INVALID_DEVINST_NAME, "Got unexpected error %#lx.\n", GetLastError());
+
     SetupDiDestroyDeviceInfoList(set);
 
     set = SetupDiCreateDeviceInfoList(&guid, NULL);
@@ -863,6 +900,77 @@ static void test_device_info(void)
     check_device_info(set, 0, NULL, NULL);
     SetupDiDestroyDeviceInfoList(set);
 
+    /* Create a registry key outside of setupapi. */
+    ls = RegCreateKeyA(HKEY_LOCAL_MACHINE, "System\\CurrentControlSet\\Enum\\Root\\LEGACY_BOGUS\\0101", &key);
+    ok(!ls, "Failed to create key, error %lu.\n", ls);
+
+    /* Now attempt to create device info, this should fail. */
+    set = SetupDiCreateDeviceInfoList(NULL, NULL);
+    ret = SetupDiCreateDeviceInfoA(set, "Root\\LEGACY_BOGUS\\0101", &guid, NULL, NULL, 0, &device);
+    ok(!ret, "Expected failure.\n");
+    ok(GetLastError() == ERROR_DEVINST_ALREADY_EXISTS, "Got unexpected error %#lx.\n", GetLastError());
+    check_device_info(set, 0, NULL, NULL);
+
+    phantom = 1;
+    RegSetValueExA(key, "Phantom", 0, REG_DWORD, (BYTE *)&phantom, sizeof(phantom));
+
+    /*
+     * Can't open a device with this device instance ID if the phantom value
+     * is present and set to 1.
+     */
+    ret = SetupDiOpenDeviceInfoA(set, "Root\\LEGACY_BOGUS\\0101", NULL, 0, &device);
+    ok(!ret, "Expected failure.\n");
+    ok(GetLastError() == ERROR_NO_SUCH_DEVINST, "Got unexpected error %#lx.\n", GetLastError());
+    check_device_info(set, 0, NULL, NULL);
+
+    /* Present phantom value set to 0, it will open. */
+    phantom = 0;
+    RegSetValueExA(key, "Phantom", 0, REG_DWORD, (BYTE *)&phantom, sizeof(phantom));
+    ret = SetupDiOpenDeviceInfoA(set, "Root\\LEGACY_BOGUS\\0101", NULL, 0, &device);
+    ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+    check_device_info(set, 0, &GUID_NULL, "ROOT\\LEGACY_BOGUS\\0101");
+    check_device_info(set, 1, NULL, NULL);
+    SetupDiDestroyDeviceInfoList(set);
+
+    /* Also succeeds without the phantom value, opening an empty key. */
+    RegDeleteValueA(key, "Phantom");
+    set = SetupDiCreateDeviceInfoList(NULL, NULL);
+    ret = SetupDiOpenDeviceInfoA(set, "Root\\LEGACY_BOGUS\\0101", NULL, 0, &device);
+    ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+    check_device_info(set, 0, &GUID_NULL, "ROOT\\LEGACY_BOGUS\\0101");
+    check_device_info(set, 1, NULL, NULL);
+    SetupDiDestroyDeviceInfoList(set);
+
+    /*
+     * Set created with a GUID, no GUID value is present in the registry,
+     * defaults to GUID_NULL.
+     */
+    set = SetupDiCreateDeviceInfoList(&guid, NULL);
+    ret = SetupDiOpenDeviceInfoA(set, "Root\\LEGACY_BOGUS\\0101", NULL, 0, &device);
+    ok(!ret, "Expected failure.\n");
+    ok(GetLastError() == ERROR_CLASS_MISMATCH, "Got unexpected error %#lx.\n", GetLastError());
+    check_device_info(set, 0, NULL, NULL);
+    SetupDiDestroyDeviceInfoList(set);
+
+    set = SetupDiCreateDeviceInfoList(&GUID_NULL, NULL);
+    ret = SetupDiOpenDeviceInfoA(set, "Root\\LEGACY_BOGUS\\0101", NULL, 0, &device);
+    ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+    check_device_info(set, 0, &GUID_NULL, "ROOT\\LEGACY_BOGUS\\0101");
+    check_device_info(set, 1, NULL, NULL);
+    SetupDiDestroyDeviceInfoList(set);
+
+    /* Delete the key and try again. */
+    RegDeleteKeyA(key, "");
+    RegCloseKey(key);
+
+    /* No key, success. */
+    set = SetupDiCreateDeviceInfoList(NULL, NULL);
+    ret = SetupDiCreateDeviceInfoA(set, "Root\\LEGACY_BOGUS\\0101", &guid, NULL, NULL, 0, &device);
+    ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+    check_device_info(set, 0, &guid, "ROOT\\LEGACY_BOGUS\\0101");
+    check_device_info(set, 1, NULL, NULL);
+    SetupDiDestroyDeviceInfoList(set);
+
     set = SetupDiGetClassDevsA(&guid, NULL, NULL, 0);
     while (SetupDiEnumDeviceInfo(set, i++, &device))
     {
@@ -872,17 +980,74 @@ static void test_device_info(void)
     SetupDiDestroyDeviceInfoList(set);
 }
 
+struct reg_property
+{
+    DWORD reg_prop;
+    DWORD reg_type;
+    BYTE *reg_value;
+    DWORD reg_size;
+    DEVPROPTYPE devprop_type;
+    BYTE *devprop_value;
+    DWORD devprop_size;
+
+    /* Error returned by SetupDiSetDevicePropertyW. */
+    DWORD error;
+};
+
+static const LONG dword = 0xdeadbeef;
+static const WCHAR strw[] = L"dummy";
+static const WCHAR multi_strw[] = L"dummy1\0dummy2\0";
+
+/* SPDRP_* properties that can be set and have an associated DEVPROPKEY.
+ * The property key is {{a45c254e-df1c-4efd-8020-67d146a850e0}, reg_prop + 2} */
+static const struct reg_property reg_props[] = {
+    { SPDRP_DEVICEDESC, REG_SZ, (BYTE *)strw, sizeof(strw), DEVPROP_TYPE_STRING, (BYTE *)strw, sizeof(strw) },
+    { SPDRP_SERVICE, REG_SZ, (BYTE *)strw, sizeof(strw), DEVPROP_TYPE_STRING, (BYTE *)strw, sizeof(strw) },
+    { SPDRP_DRIVER, REG_SZ, (BYTE *)strw, sizeof(strw), DEVPROP_TYPE_STRING, (BYTE *)strw, sizeof(strw) },
+    { SPDRP_MFG, REG_SZ, (BYTE *)strw, sizeof(strw), DEVPROP_TYPE_STRING, (BYTE *)strw, sizeof(strw) },
+    { SPDRP_LOCATION_INFORMATION, REG_SZ, (BYTE *)strw, sizeof(strw), DEVPROP_TYPE_STRING, (BYTE *)strw, sizeof(strw) },
+    { SPDRP_CONFIGFLAGS, REG_DWORD, (BYTE *)&dword, sizeof(dword), DEVPROP_TYPE_UINT32, (BYTE *)&dword, sizeof(dword) },
+    { SPDRP_UPPERFILTERS, REG_MULTI_SZ, (BYTE *)multi_strw, sizeof(multi_strw), DEVPROP_TYPE_STRING_LIST, (BYTE *)multi_strw, sizeof(multi_strw) },
+    { SPDRP_HARDWAREID, REG_MULTI_SZ, (BYTE *)multi_strw, sizeof(multi_strw), DEVPROP_TYPE_STRING_LIST,  (BYTE *)multi_strw, sizeof(multi_strw) },
+    { SPDRP_COMPATIBLEIDS, REG_MULTI_SZ, (BYTE *)multi_strw, sizeof(multi_strw), DEVPROP_TYPE_STRING_LIST, (BYTE *)multi_strw, sizeof(multi_strw) },
+    { SPDRP_CLASSGUID, REG_SZ, (BYTE *)guid_strw, sizeof(guid_strw), DEVPROP_TYPE_GUID, (BYTE *)&guid, sizeof(guid) },
+};
+
+/* These properties cannot be set through SetupDiSetDevice(Registry)Property. */
+static const struct reg_property invalid_reg_props[] = {
+    { SPDRP_CAPABILITIES, REG_DWORD, (BYTE *)&dword, sizeof(dword), DEVPROP_TYPE_INT32, (BYTE *)&dword, sizeof(dword), ERROR_ACCESS_DENIED },
+    { SPDRP_UI_NUMBER, REG_DWORD, (BYTE *)&dword, sizeof(dword), DEVPROP_TYPE_INT32, (BYTE *)&dword, sizeof(dword), ERROR_ACCESS_DENIED },
+    { SPDRP_PHYSICAL_DEVICE_OBJECT_NAME, REG_SZ, (BYTE *)strw, sizeof(strw), DEVPROP_TYPE_STRING, (BYTE *)strw, sizeof(strw), ERROR_ACCESS_DENIED },
+    { SPDRP_BASE_CONTAINERID, REG_SZ, (BYTE *)guid_strw, sizeof(guid_strw), DEVPROP_TYPE_GUID, (BYTE *)&guid, sizeof(guid), ERROR_INVALID_REG_PROPERTY },
+};
+
 static void test_device_property(void)
 {
+    static const struct property {
+        const DEVPROPKEY *key;
+        DEVPROPTYPE type;
+        BYTE *value;
+        DWORD size;
+        BOOL exists;
+    } inbuilt_props[] = {
+        { &DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING, (BYTE *)strw, sizeof(strw), TRUE },
+        { &DEVPKEY_Device_Parent, DEVPROP_TYPE_STRING, (BYTE *)strw, sizeof(strw), TRUE },
+        { &DEVPKEY_Device_Siblings, DEVPROP_TYPE_STRING_LIST, (BYTE *)multi_strw, sizeof(multi_strw), TRUE },
+        { &DEVPKEY_Device_BusReportedDeviceDesc, DEVPROP_TYPE_STRING, (BYTE *)strw, sizeof(strw), FALSE },
+        { &DEVPKEY_Device_Children, DEVPROP_TYPE_STRING_LIST, (BYTE *)multi_strw, sizeof(multi_strw), FALSE },
+        { &DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID, (BYTE *)&guid, sizeof(guid), FALSE },
+    };
     static const WCHAR valueW[] = {'d', 'e', 'a', 'd', 'b', 'e', 'e', 'f', 0};
+    static const WCHAR instance_id[] = L"Root\\LEGACY_BOGUS\\0000";
     SP_DEVINFO_DATA device_data = {sizeof(device_data)};
     HMODULE hmod;
     HDEVINFO set;
     DEVPROPTYPE type;
-    DWORD size;
+    DWORD size, i;
     BYTE buffer[256];
     DWORD err;
     BOOL ret;
+    GUID guid_val = {0};
 
     hmod = LoadLibraryA("setupapi.dll");
     pSetupDiSetDevicePropertyW = (void *)GetProcAddress(hmod, "SetupDiSetDevicePropertyW");
@@ -899,7 +1064,7 @@ static void test_device_property(void)
     set = SetupDiCreateDeviceInfoList(&guid, NULL);
     ok(set != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
 
-    ret = SetupDiCreateDeviceInfoA(set, "Root\\LEGACY_BOGUS\\0000", &guid, NULL, NULL, 0, &device_data);
+    ret = SetupDiCreateDeviceInfoW(set, instance_id, &guid, NULL, NULL, 0, &device_data);
     ok(ret, "Failed to create device, error %#lx.\n", GetLastError());
 
     /* SetupDiSetDevicePropertyW */
@@ -1193,9 +1358,84 @@ static void test_device_property(void)
     ok(size == sizeof(valueW), "Got size %ld\n", size);
     ok(!lstrcmpW((WCHAR *)buffer, valueW), "Expect buffer %s, got %s\n", wine_dbgstr_w(valueW), wine_dbgstr_w((WCHAR *)buffer));
 
+    /* #15 Innate properties */
+    type = DEVPROP_TYPE_EMPTY;
+    size = 0;
+    memset(buffer, 0, sizeof(buffer));
+    SetLastError(0xdeadbeef);
+    ret = pSetupDiGetDevicePropertyW(set, &device_data, &DEVPKEY_Device_InstanceId, &type, buffer, sizeof(buffer), &size, 0);
+    err = GetLastError();
+    ok(ret, "Expect success\n");
+    ok(err == NO_ERROR, "Expect last error %#x, got %#lx\n", NO_ERROR, err);
+    ok(type == DEVPROP_TYPE_STRING, "Expect type %#x, got %#lx\n", DEVPROP_TYPE_STRING, type);
+    ok(size == sizeof(instance_id), "Got size %lu\n", size);
+    ok(!wcsicmp(instance_id, (WCHAR *)buffer), "Expect buffer %s, got %s\n", debugstr_w(instance_id), debugstr_w((WCHAR*)buffer));
+
+    type = DEVPROP_TYPE_EMPTY;
+    size = 0;
+    ret = pSetupDiGetDevicePropertyW(set, &device_data, &DEVPKEY_Device_ClassGuid, &type, (BYTE *)&guid_val, sizeof(guid_val), &size, 0);
+    err = GetLastError();
+    ok(ret, "Expect success\n");
+    ok(err == NO_ERROR, "Expect last error %#x, got %#lx\n", NO_ERROR, err);
+    ok(type == DEVPROP_TYPE_GUID, "Expect type %#x, got %#lx\n", DEVPROP_TYPE_GUID, type);
+    ok(size == sizeof(guid_val), "Got size %lu\n", size);
+    ok(IsEqualGUID(&guid_val, &guid), "Expect buffer %s, got %s\n", debugstr_guid(&guid), debugstr_guid(&guid_val));
+
+    for (i = 0; i < ARRAY_SIZE(inbuilt_props); i++)
+    {
+        const DEVPROPKEY *key = inbuilt_props[i].key;
+        DEVPROPTYPE type = inbuilt_props[i].type;
+        const BYTE *val = inbuilt_props[i].value;
+        DWORD size = inbuilt_props[i].size;
+        BYTE *buf;
+
+        winetest_push_context("inbuilt_props[%lu]", i);
+        SetLastError(0xdeadbeef);
+        ret = pSetupDiSetDevicePropertyW(set, &device_data, key, type, val, size, 0);
+        err = GetLastError();
+        todo_wine ok(!ret, "Expected failure.\n");
+        todo_wine ok(err == ERROR_ACCESS_DENIED, "Expect last error %#x, got %#lx.\n", ERROR_ACCESS_DENIED, err);
+        if (ret)
+        {
+            winetest_pop_context();
+            continue;
+        }
+        /* However, setting this property to its existing value (if it has one) succeeds. */
+        size = 0;
+        SetLastError(0xdeadbeef);
+        ret = pSetupDiGetDevicePropertyW(set, &device_data, key, &type, NULL, 0, &size, 0);
+        err = GetLastError();
+        ok(!ret, "Expect failure.\n");
+        if (inbuilt_props[i].exists)
+            todo_wine ok(err == ERROR_INSUFFICIENT_BUFFER, "Expect last error %#x, got %#lx\n", ERROR_INSUFFICIENT_BUFFER, err);
+        else
+        {
+            todo_wine_if(inbuilt_props[i].exists) ok(err == ERROR_NOT_FOUND, "Expect last error %#x, got %#lx\n",
+                                                     ERROR_NOT_FOUND, err);
+            winetest_pop_context();
+            continue;
+        }
+
+        buf = calloc(1, size);
+        SetLastError(0xdeadbeef);
+        ret = pSetupDiGetDevicePropertyW(set, &device_data, key, &type, buf, size, &size, 0);
+        err = GetLastError();
+        ok(ret, "Expect success.\n");
+        ok(err == NO_ERROR, "Expect last error %#x, got %#lx\n", NO_ERROR, err);
+
+        SetLastError(0xdeadbeef);
+        ret = pSetupDiSetDevicePropertyW(set, &device_data, key, type, buf, size, 0);
+        err = GetLastError();
+        ok(ret, "Expect success.\n");
+        ok(err == NO_ERROR, "Expect last error %#x, got %#lx\n", NO_ERROR, err);
+        free(buf);
+        winetest_pop_context();
+    }
+
     if (pSetupDiGetDevicePropertyKeys)
     {
-        DWORD keys_len = 0, n, required_len, expected_keys = 1;
+        DEVPROPKEY expected_keys[] = { DEVPKEY_Device_ClassGuid, DEVPKEY_Device_InstanceId, DEVPKEY_Device_FriendlyName };
+        DWORD keys_len = 0, n, required_len;
         DEVPROPKEY *keys;
 
         ret = pSetupDiGetDevicePropertyKeys(NULL, NULL, NULL, 0, NULL, 0);
@@ -1255,19 +1495,27 @@ static void test_device_property(void)
         err = GetLastError();
         ok(!err, "Expect last error %#x, got %#lx\n", ERROR_SUCCESS, err);
         ok(keys_len == required_len, "%lu != %lu\n", keys_len, required_len);
-        ok(keys_len >= expected_keys, "Expected %lu >= %lu\n", keys_len, expected_keys);
+        ok(keys_len >= ARRAY_SIZE(expected_keys), "Expected %lu >= %Iu\n", keys_len, ARRAY_SIZE(expected_keys));
 
         keys_len = 0;
         if (keys)
         {
             for (n = 0; n < required_len; n++)
             {
-                if (!memcmp(&keys[n], &DEVPKEY_Device_FriendlyName, sizeof(keys[n])))
-                    keys_len++;
+                DWORD i;
+
+                for (i = 0; i < ARRAY_SIZE(expected_keys); i++)
+                {
+                    if (!memcmp(&keys[n], &expected_keys[i], sizeof(keys[n])))
+                    {
+                        keys_len++;
+                        break;
+                    }
+                }
             }
 
         }
-        ok(keys_len == expected_keys, "%lu != %lu\n", keys_len, expected_keys);
+        todo_wine ok(keys_len == ARRAY_SIZE(expected_keys), "%lu != %Iu\n", keys_len, ARRAY_SIZE(expected_keys));
         free(keys);
     }
     else
@@ -1277,6 +1525,57 @@ static void test_device_property(void)
     ok(ret, "Got unexpected error %#lx.\n", GetLastError());
 
     SetupDiDestroyDeviceInfoList(set);
+
+    set = SetupDiCreateDeviceInfoList(NULL, NULL);
+    ok(set != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
+
+    ret = SetupDiCreateDeviceInfoW(set, L"display", &GUID_DEVCLASS_DISPLAY, NULL, NULL, DICD_GENERATE_ID, &device_data);
+    ok(ret, "Failed to create device, error %#lx.\n", GetLastError());
+
+    for (i = 0; i < ARRAY_SIZE(reg_props); i++)
+    {
+        const struct reg_property *prop = &reg_props[i];
+        BOOL todo = prop->reg_prop != SPDRP_CLASSGUID;
+        DWORD size = 0, type = 0;
+        DEVPROPKEY key = { DEVPKEY_Device_DeviceDesc.fmtid, prop->reg_prop + 2 };
+        BYTE buf[80] = { 0 };
+
+        winetest_push_context("reg_props[%lu] (%#lx)", i, prop->reg_prop);
+        SetLastError(0xdeadbeef);
+        ret = pSetupDiSetDevicePropertyW(set, &device_data, &key, prop->devprop_type, prop->devprop_value,
+                                         prop->devprop_size, 0);
+        err = GetLastError();
+        ok(ret, "Expect success.\n");
+        ok(!err, "Expect last error %#x, got %#lx\n", ERROR_SUCCESS, err);
+
+        ret = SetupDiGetDeviceRegistryPropertyW(set, &device_data, prop->reg_prop, &type, buf, sizeof(buf), &size);
+        todo_wine_if(todo) ok(ret, "Failed to get property, error %#lx.\n", GetLastError());
+        todo_wine_if(todo) ok(type == prop->reg_type, "Got unexpected type %#lx.\n", type);
+        todo_wine_if(todo) ok(size == prop->reg_size, "Got unexpected size %lu.\n", size);
+        if (size == prop->reg_size)
+            todo_wine ok(!memcmp(buf, prop->reg_value, size), "Got unexpected property value.\n");
+        winetest_pop_context();
+    }
+
+    for (i = 0; i < ARRAY_SIZE(invalid_reg_props); i++)
+    {
+        const struct reg_property *prop = &invalid_reg_props[i];
+        DEVPROPKEY key = { DEVPKEY_Device_DeviceDesc.fmtid, prop->reg_prop + 2 };
+
+        winetest_push_context("invalid_reg_props[%lu] (%#lx)", i, prop->reg_prop);
+        SetLastError(0xdeadbeef);
+        ret = pSetupDiSetDevicePropertyW(set, &device_data, &key, prop->devprop_type, prop->devprop_value,
+                                         prop->devprop_size, 0);
+        todo_wine ok(!ret, "Expect failure.\n");
+        todo_wine ok(GetLastError() == prop->error, "Got unexpected error %#lx.\n", GetLastError());
+        winetest_pop_context();
+    }
+
+    ret = SetupDiRemoveDevice(set, &device_data);
+    ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+
+    SetupDiDestroyDeviceInfoList(set);
+
     FreeLibrary(hmod);
 }
 
@@ -1362,6 +1661,37 @@ static void test_open_device_info(void)
     ok(!ret, "Expected failure.\n");
     check_device_info(set, 0, NULL, NULL);
 
+    /* Open device with an instance ID exceeding max device ID length. */
+    memset(id, 'x', sizeof(id));
+    memcpy(id, "Root\\LEGACY_BOGUS\\", strlen("Root\\LEGACY_BOGUS\\"));
+    id[MAX_DEVICE_ID_LEN + 1] = 0;
+    SetLastError(0xdeadbeef);
+    ret = SetupDiOpenDeviceInfoA(set, id, NULL, 0, &device);
+    ok(GetLastError() == ERROR_INVALID_DEVINST_NAME, "Got unexpected error %#lx.\n", GetLastError());
+    ok(!ret, "Expected failure.\n");
+    check_device_info(set, 0, NULL, NULL);
+
+    /* Open device with only an enumerator. */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiOpenDeviceInfoA(set, "Root", NULL, 0, &device);
+    ok(GetLastError() == ERROR_INVALID_DEVINST_NAME, "Got unexpected error %#lx.\n", GetLastError());
+    ok(!ret, "Expected failure.\n");
+    check_device_info(set, 0, NULL, NULL);
+
+    /* Open device with only an enumerator and device ID. */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiOpenDeviceInfoA(set, "Root\\LEGACY_BOGUS", NULL, 0, &device);
+    ok(GetLastError() == ERROR_INVALID_DEVINST_NAME, "Got unexpected error %#lx.\n", GetLastError());
+    ok(!ret, "Expected failure.\n");
+    check_device_info(set, 0, NULL, NULL);
+
+    /* Open device with an empty instance ID. */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiOpenDeviceInfoA(set, "Root\\LEGACY_BOGUS\\", NULL, 0, &device);
+    ok(GetLastError() == ERROR_INVALID_DEVINST_NAME, "Got unexpected error %#lx.\n", GetLastError());
+    ok(!ret, "Expected failure.\n");
+    check_device_info(set, 0, NULL, NULL);
+
     /* Open unregistered device */
     ret = SetupDiCreateDeviceInfoA(set, "Root\\LEGACY_BOGUS\\1000", &guid, NULL, NULL, 0, &device);
     ok(ret, "Failed to create device, error %#lx.\n", GetLastError());
@@ -1387,7 +1717,7 @@ static void test_open_device_info(void)
     ok(ret, "Failed to open device info\n");
     ret = SetupDiGetDeviceInstanceIdA(set, &device, id, sizeof(id), NULL);
     ok(ret, "Got unexpected error %#lx.\n", GetLastError());
-    ok(!strcasecmp(id, "Root\\LEGACY_BOGUS\\1001"), "Got unexpected id %s.\n", id);
+    ok(!stricmp(id, "Root\\LEGACY_BOGUS\\1001"), "Got unexpected id %s.\n", id);
     check_device_info(set, 0, &guid, "Root\\LEGACY_BOGUS\\1000");
     check_device_info(set, 1, &guid, "Root\\LEGACY_BOGUS\\1001");
     check_device_info(set, 2, NULL, NULL);
@@ -1403,7 +1733,7 @@ static void test_open_device_info(void)
     ok(ret, "Failed to open device info\n");
     ret = SetupDiGetDeviceInstanceIdA(set, &device, id, sizeof(id), NULL);
     ok(ret, "Got unexpected error %#lx.\n", GetLastError());
-    ok(!strcasecmp(id, "Root\\LEGACY_BOGUS\\1001"), "Got unexpected id %s.\n", id);
+    ok(!stricmp(id, "Root\\LEGACY_BOGUS\\1001"), "Got unexpected id %s.\n", id);
     check_device_info(set, 0, &guid, "Root\\LEGACY_BOGUS\\1001");
     check_device_info(set, 1, NULL, NULL);
 
@@ -1414,7 +1744,7 @@ static void test_open_device_info(void)
     ok(ret, "Failed to open device info\n");
     ret = SetupDiGetDeviceInstanceIdA(set, &device, id, sizeof(id), NULL);
     ok(ret, "Got unexpected error %#lx.\n", GetLastError());
-    ok(!strcasecmp(id, "Root\\LEGACY_BOGUS\\1001"), "Got unexpected id %s.\n", id);
+    ok(!stricmp(id, "Root\\LEGACY_BOGUS\\1001"), "Got unexpected id %s.\n", id);
     check_device_info(set, 0, &guid, "Root\\LEGACY_BOGUS\\1001");
     check_device_info(set, 1, NULL, NULL);
 
@@ -1455,6 +1785,13 @@ static void test_open_device_info(void)
     SetLastError(0xdeadbeef);
     ret = SetupDiOpenDeviceInfoA(set, NULL, NULL, 0, &device);
     ok(GetLastError() == ERROR_INVALID_PARAMETER, "Got unexpected error %#lx.\n", GetLastError());
+    ok(!ret, "Expected failure.\n");
+    check_device_info(set, 0, NULL, NULL);
+
+    /* NULL instance ID on W function, returns different error. */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiOpenDeviceInfoW(set, NULL, NULL, 0, &device);
+    todo_wine ok(GetLastError() == ERROR_CLASS_MISMATCH, "Got unexpected error %#lx.\n", GetLastError());
     ok(!ret, "Expected failure.\n");
     check_device_info(set, 0, NULL, NULL);
 
@@ -1591,7 +1928,7 @@ static void check_all_lower_case(int line, const char* str)
 }
 
 static void check_device_iface_(int line, HDEVINFO set, SP_DEVINFO_DATA *device,
-        const GUID *class, int index, DWORD flags, const char *path)
+        const GUID *class, int index, DWORD flags, const char *path, BOOL todo_path)
 {
     char buffer[200];
     SP_DEVICE_INTERFACE_DETAIL_DATA_A *detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_A *)buffer;
@@ -1610,7 +1947,7 @@ static void check_device_iface_(int line, HDEVINFO set, SP_DEVINFO_DATA *device,
         ok_(__FILE__, line)(iface.Flags == flags, "Got unexpected flags %#lx.\n", iface.Flags);
         ret = SetupDiGetDeviceInterfaceDetailA(set, &iface, detail, sizeof(buffer), NULL, NULL);
         ok_(__FILE__, line)(ret, "Failed to get interface detail, error %#lx.\n", GetLastError());
-        ok_(__FILE__, line)(!strcasecmp(detail->DevicePath, path), "Got unexpected path %s.\n", detail->DevicePath);
+        todo_wine_if(todo_path) ok_(__FILE__, line)(!stricmp(detail->DevicePath, path), "Got unexpected path %s.\n", detail->DevicePath);
         check_all_lower_case(line, detail->DevicePath);
     }
     else
@@ -1620,14 +1957,17 @@ static void check_device_iface_(int line, HDEVINFO set, SP_DEVINFO_DATA *device,
                 "Got unexpected error %#lx.\n", GetLastError());
     }
 }
-#define check_device_iface(a,b,c,d,e,f) check_device_iface_(__LINE__,a,b,c,d,e,f)
+#define check_device_iface(a,b,c,d,e,f) check_device_iface_(__LINE__,a,b,c,d,e,f,FALSE)
+#define check_device_iface_todo(a,b,c,d,e,f) check_device_iface_(__LINE__,a,b,c,d,e,f,TRUE)
 
 static void test_device_iface(void)
 {
-    char buffer[200];
+    char buffer[4096] = { 0 };
     SP_DEVICE_INTERFACE_DETAIL_DATA_A *detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_A *)buffer;
     SP_DEVINFO_DATA device = {0}, device2 = {sizeof(device2)};
     SP_DEVICE_INTERFACE_DATA iface = {sizeof(iface)};
+    unsigned int i;
+    CONFIGRET cr;
     BOOL ret;
     HDEVINFO set;
 
@@ -1687,14 +2027,29 @@ static void test_device_iface(void)
     check_device_iface(set, &device, &guid, 1, 0, "\\\\?\\ROOT#LEGACY_BOGUS#0000#{6A55B5A4-3F65-11DB-B704-0011955C2BDB}\\Oogah");
     check_device_iface(set, &device, &guid, 2, 0, NULL);
 
+    cr = CM_Get_Device_Interface_ListA(&guid, NULL, buffer, sizeof(buffer), CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES);
+    ok(!cr, "Got %#lx.\n", cr);
+    i = 0;
+    for (char *path = buffer; *path; path = path + strlen(path) + 1, i++)
+    {
+        const char *expected_path;
+
+        if (!i)
+            expected_path = "\\\\?\\ROOT#LEGACY_BOGUS#0000#{6a55b5a4-3f65-11db-b704-0011955c2bdb}";
+        else
+            expected_path = "\\\\?\\ROOT#LEGACY_BOGUS#0000#{6a55b5a4-3f65-11db-b704-0011955c2bdb}\\Oogah";
+        ok(!strcmp(path, expected_path), "Got unexpected path %s.\n", path);
+    }
+
     ret = SetupDiCreateDeviceInterfaceA(set, &device, &guid, "test", 0, &iface);
     ok(ret, "Failed to create interface, error %#lx.\n", GetLastError());
     ok(IsEqualGUID(&iface.InterfaceClassGuid, &guid), "Got unexpected class %s.\n",
             wine_dbgstr_guid(&iface.InterfaceClassGuid));
+    detail->cbSize = sizeof(*detail);
     ok(iface.Flags == 0, "Got unexpected flags %#lx.\n", iface.Flags);
     ret = SetupDiGetDeviceInterfaceDetailA(set, &iface, detail, sizeof(buffer), NULL, NULL);
     ok(ret, "Failed to get interface detail, error %#lx.\n", GetLastError());
-    ok(!strcasecmp(detail->DevicePath, "\\\\?\\ROOT#LEGACY_BOGUS#0000#{6A55B5A4-3F65-11DB-B704-0011955C2BDB}\\test"),
+    ok(!stricmp(detail->DevicePath, "\\\\?\\ROOT#LEGACY_BOGUS#0000#{6A55B5A4-3F65-11DB-B704-0011955C2BDB}\\test"),
             "Got unexpected path %s.\n", detail->DevicePath);
 
     check_device_iface(set, &device, &guid, 0, 0, "\\\\?\\ROOT#LEGACY_BOGUS#0000#{6A55B5A4-3F65-11DB-B704-0011955C2BDB}");
@@ -1809,14 +2164,14 @@ static void test_device_iface_detail(void)
     size = 0xdeadbeef;
     ret = SetupDiGetDeviceInterfaceDetailA(set, &iface, detail, expected_size, &size, NULL);
     ok(ret, "Failed to get interface detail, error %#lx.\n", GetLastError());
-    ok(!strcasecmp(path, detail->DevicePath), "Got unexpected path %s.\n", detail->DevicePath);
+    ok(!stricmp(path, detail->DevicePath), "Got unexpected path %s.\n", detail->DevicePath);
     ok(size == expected_size, "Expected size %lu, got %lu.\n", expected_size, size);
 
     SetLastError(0xdeadbeef);
     size = 0xdeadbeef;
     ret = SetupDiGetDeviceInterfaceDetailA(set, &iface, detail, expected_size * 2, &size, NULL);
     ok(ret, "Failed to get interface detail, error %#lx.\n", GetLastError());
-    ok(!strcasecmp(path, detail->DevicePath), "Got unexpected path %s.\n", detail->DevicePath);
+    ok(!stricmp(path, detail->DevicePath), "Got unexpected path %s.\n", detail->DevicePath);
     ok(size == expected_size, "Expected size %lu, got %lu.\n", expected_size, size);
 
     expected_size = FIELD_OFFSET(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath[strlen(path) + 1]);
@@ -2110,8 +2465,8 @@ static void test_register_device_iface(void)
 static void test_registry_property_a(void)
 {
     static const CHAR bogus[] = "System\\CurrentControlSet\\Enum\\Root\\LEGACY_BOGUS";
+    CHAR buf[64] = "", buf2[MAX_PATH], id[MAX_DEVICE_ID_LEN];
     SP_DEVINFO_DATA device = {sizeof(device)};
-    CHAR buf[64] = "";
     DWORD size, type;
     HDEVINFO set;
     BOOL ret;
@@ -2230,7 +2585,22 @@ todo_wine {
     memset(buf, 0, sizeof(buf));
     ret = SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_CLASSGUID, NULL, (BYTE *)buf, sizeof(buf), NULL);
     ok(ret, "Failed to get property, error %#lx.\n", GetLastError());
-    ok(!lstrcmpiA(buf, "{6a55b5a4-3f65-11db-b704-0011955c2bdb}"), "Got unexpected value %s.\n", buf);
+    ok(!lstrcmpA(buf, "{6a55b5a4-3f65-11db-b704-0011955c2bdb}"), "Got unexpected value %s.\n", buf);
+
+    ret = SetupDiGetDeviceInstanceIdA(set, &device, id, sizeof(id), NULL);
+    ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+
+    sprintf(buf2, "System\\CurrentControlSet\\Enum\\%s", id);
+    res = RegOpenKeyA(HKEY_LOCAL_MACHINE, buf2, &key);
+    ok(!res, "Failed to open key, error %lu.\n", res);
+
+    /* Registry key value is also lowercased. */
+    size = sizeof(buf);
+    memset(buf, 0, sizeof(buf));
+    res = RegGetValueA(key, NULL, "ClassGUID", RRF_RT_REG_SZ, NULL, buf, &size);
+    ok(!res, "Failed get key value, error %lu.\n", res);
+    ok(!lstrcmpA(buf, "{6a55b5a4-3f65-11db-b704-0011955c2bdb}"), "Got unexpected value %s.\n", buf);
+    RegCloseKey(key);
 
     ret = SetupDiDeleteDeviceInfo(set, &device);
     ok(ret, "Failed to delete device, error %#lx.\n", GetLastError());
@@ -2244,6 +2614,46 @@ todo_wine {
     ret = SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_DEVICEDESC, NULL, (BYTE *)buf, sizeof(buf), NULL);
     ok(ret, "Failed to get property, error %#lx.\n", GetLastError());
     ok(!lstrcmpA(buf, "device_name"), "Got unexpected value %s.\n", buf);
+
+    /* SPDRP_UNUSED0: PropertyMap[3].nameW == NULL, fix returns ERROR_INVALID_DATA */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_UNUSED0, NULL, (BYTE *)buf, sizeof(buf), NULL);
+    ok(!ret, "Expected failure for SPDRP_UNUSED0.\n");
+    ok(GetLastError() == ERROR_INVALID_DATA, "Got unexpected error %#lx for SPDRP_UNUSED0.\n", GetLastError());
+
+    /* SPDRP_ENUMERATOR_NAME: enumerator is first segment of instanceId ("ROOT\...\0000" → "ROOT") */
+    memset(buf, 0, sizeof(buf));
+    ret = SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_ENUMERATOR_NAME, NULL, (BYTE *)buf, sizeof(buf), NULL);
+    ok(ret, "Failed to get SPDRP_ENUMERATOR_NAME, error %#lx.\n", GetLastError());
+    ok(!strcmp(buf, "ROOT"), "Got unexpected enumerator '%s', expected 'ROOT'.\n", buf);
+
+    /* SPDRP_ENUMERATOR_NAME: test PropertyRegDataType output */
+    memset(buf, 0, sizeof(buf));
+    type = 0xdeadbeef;
+    ret = SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_ENUMERATOR_NAME, &type, (BYTE *)buf, sizeof(buf), NULL);
+    ok(ret, "Failed to get SPDRP_ENUMERATOR_NAME, error %#lx.\n", GetLastError());
+    ok(type == REG_SZ, "Got unexpected type %#lx, expected REG_SZ.\n", type);
+
+    /* SPDRP_ENUMERATOR_NAME: test RequiredSize output (PropertyBuffer=NULL, PropertyBufferSize=0) */
+    size = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_ENUMERATOR_NAME, NULL, NULL, 0, &size);
+    ok(!ret, "Expected failure for NULL buffer.\n");
+    ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER, "Got unexpected error %#lx.\n", GetLastError());
+    ok(size > 0, "Got unexpected size %lu.\n", size);
+
+    /* SPDRP_ENUMERATOR_NAME: test with buffer too small */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_ENUMERATOR_NAME, NULL, (BYTE *)buf, 3, &size);
+    ok(!ret, "Expected failure for small buffer.\n");
+    ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER, "Got unexpected error %#lx.\n", GetLastError());
+
+    /* SPDRP_ENUMERATOR_NAME: PropertyBuffer is NULL but PropertyBufferSize > 0 */
+    /* Windows returns ERROR_INVALID_PARAMETER (A) or ERROR_PARTIAL_COPY (W) here,
+     * Wine returns ERROR_INVALID_DATA. Just check for failure. */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiGetDeviceRegistryPropertyA(set, &device, SPDRP_ENUMERATOR_NAME, NULL, NULL, sizeof(buf), NULL);
+    ok(!ret, "Expected failure for NULL buffer with size.\n");
 
     SetupDiDestroyDeviceInfoList(set);
 
@@ -2265,10 +2675,10 @@ todo_wine {
 
 static void test_registry_property_w(void)
 {
+    WCHAR buf[64] = {0}, buf2[MAX_PATH], id[MAX_DEVICE_ID_LEN];
     WCHAR friendly_name[] = {'B','o','g','u','s',0};
     SP_DEVINFO_DATA device = {sizeof(device)};
-    WCHAR buf[64] = {0};
-    DWORD size, type;
+    DWORD size, type, i;
     HDEVINFO set;
     BOOL ret;
     LONG res;
@@ -2390,7 +2800,22 @@ todo_wine {
     memset(buf, 0, sizeof(buf));
     ret = SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_CLASSGUID, NULL, (BYTE *)buf, sizeof(buf), NULL);
     ok(ret, "Failed to get property, error %#lx.\n", GetLastError());
-    ok(!lstrcmpiW(buf, L"{6a55b5a4-3f65-11db-b704-0011955c2bdb}"), "Got unexpected value %s.\n", wine_dbgstr_w(buf));
+    ok(!lstrcmpW(buf, L"{6a55b5a4-3f65-11db-b704-0011955c2bdb}"), "Got unexpected value %s.\n", wine_dbgstr_w(buf));
+
+    ret = SetupDiGetDeviceInstanceIdW(set, &device, id, sizeof(id), NULL);
+    ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+
+    swprintf(buf2, ARRAY_SIZE(buf2), L"System\\CurrentControlSet\\Enum\\%s", id);
+    res = RegOpenKeyW(HKEY_LOCAL_MACHINE, buf2, &key);
+    ok(!res, "Failed to open key, error %lu.\n", res);
+
+    /* Registry key value is also lowercased. */
+    size = sizeof(buf);
+    memset(buf, 0, sizeof(buf));
+    res = RegGetValueW(key, NULL, L"ClassGUID", RRF_RT_REG_SZ, NULL, buf, &size);
+    ok(!res, "Failed get key value, error %lu.\n", res);
+    ok(!lstrcmpW(buf, L"{6a55b5a4-3f65-11db-b704-0011955c2bdb}"), "Got unexpected value %s.\n", wine_dbgstr_w(buf));
+    RegCloseKey(key);
 
     ret = SetupDiDeleteDeviceInfo(set, &device);
     ok(ret, "Failed to delete device, error %#lx.\n", GetLastError());
@@ -2404,6 +2829,46 @@ todo_wine {
     ret = SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_DEVICEDESC, NULL, (BYTE *)buf, sizeof(buf), NULL);
     ok(ret, "Failed to get property, error %#lx.\n", GetLastError());
     ok(!lstrcmpW(buf, L"device_name"), "Got unexpected value %s.\n", wine_dbgstr_w(buf));
+
+    /* SPDRP_UNUSED0: PropertyMap[3].nameW == NULL, fix returns ERROR_INVALID_DATA */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_UNUSED0, NULL, (BYTE *)buf, sizeof(buf), NULL);
+    ok(!ret, "Expected failure for SPDRP_UNUSED0.\n");
+    ok(GetLastError() == ERROR_INVALID_DATA, "Got unexpected error %#lx for SPDRP_UNUSED0.\n", GetLastError());
+
+    /* SPDRP_ENUMERATOR_NAME: enumerator is first segment of instanceId ("ROOT\...\0000" → "ROOT") */
+    memset(buf, 0, sizeof(buf));
+    ret = SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_ENUMERATOR_NAME, NULL, (BYTE *)buf, sizeof(buf), NULL);
+    ok(ret, "Failed to get SPDRP_ENUMERATOR_NAME, error %#lx.\n", GetLastError());
+    ok(!lstrcmpW(buf, L"ROOT"), "Got unexpected enumerator %s.\n", wine_dbgstr_w(buf));
+
+    /* SPDRP_ENUMERATOR_NAME: test PropertyRegDataType output */
+    memset(buf, 0, sizeof(buf));
+    type = 0xdeadbeef;
+    ret = SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_ENUMERATOR_NAME, &type, (BYTE *)buf, sizeof(buf), NULL);
+    ok(ret, "Failed to get SPDRP_ENUMERATOR_NAME, error %#lx.\n", GetLastError());
+    ok(type == REG_SZ, "Got unexpected type %#lx, expected REG_SZ.\n", type);
+
+    /* SPDRP_ENUMERATOR_NAME: test RequiredSize output (PropertyBuffer=NULL, PropertyBufferSize=0) */
+    size = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_ENUMERATOR_NAME, NULL, NULL, 0, &size);
+    ok(!ret, "Expected failure for NULL buffer.\n");
+    ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER, "Got unexpected error %#lx.\n", GetLastError());
+    ok(size > 0, "Got unexpected size %lu.\n", size);
+
+    /* SPDRP_ENUMERATOR_NAME: test with buffer too small */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_ENUMERATOR_NAME, NULL, (BYTE *)buf, 3 * sizeof(WCHAR), &size);
+    ok(!ret, "Expected failure for small buffer.\n");
+    ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER, "Got unexpected error %#lx.\n", GetLastError());
+
+    /* SPDRP_ENUMERATOR_NAME: PropertyBuffer is NULL but PropertyBufferSize > 0 */
+    /* Windows returns ERROR_INVALID_PARAMETER (A) or ERROR_PARTIAL_COPY (W) here,
+     * Wine returns ERROR_INVALID_DATA. Just check for failure. */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_ENUMERATOR_NAME, NULL, NULL, sizeof(buf), NULL);
+    ok(!ret, "Expected failure for NULL buffer with size.\n");
 
     SetupDiDestroyDeviceInfoList(set);
 
@@ -2420,6 +2885,57 @@ todo_wine {
     ok(ret, "Failed to get property, error %#lx.\n", GetLastError());
     ok(!lstrcmpW(buf, L"Display"), "Got unexpected value %s.\n", wine_dbgstr_w(buf));
 
+    SetupDiDestroyDeviceInfoList(set);
+
+    set = SetupDiCreateDeviceInfoList(NULL, NULL);
+    ok(set != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
+
+    ret = SetupDiCreateDeviceInfoW(set, L"display", &GUID_DEVCLASS_DISPLAY, NULL, NULL, DICD_GENERATE_ID, &device);
+    ok(ret, "Failed to create device, error %#lx.\n", GetLastError());
+
+    for (i = 0; i < ARRAY_SIZE(reg_props); i++)
+    {
+        const struct reg_property *prop = &reg_props[i];
+        DEVPROPKEY key = { DEVPKEY_Device_DeviceDesc.fmtid, prop->reg_prop + 2 };
+        DEVPROPTYPE type = DEVPROP_TYPE_EMPTY;
+        BYTE buf[80] = {0};
+        DWORD size = 0, err;
+
+        winetest_push_context("reg_props[%lu] (%#lx)", i, prop->reg_prop);
+        SetLastError(0xdeadbeef);
+        ret = SetupDiSetDeviceRegistryPropertyW(set, &device, prop->reg_prop, prop->reg_value, prop->reg_size);
+        ok(ret, "Failed to set property, error %#lx.\n", GetLastError());
+        SetLastError(0xdeadbeef);
+        ret = SetupDiGetDevicePropertyW(set, &device, &key, &type, buf, sizeof(buf), &size, 0);
+        err = GetLastError();
+        ok(ret, "Expect success.\n");
+        ok(!err, "Got unexpected error %#lx.\n", err);
+        ok(type == prop->devprop_type, "Got unexpected type %#lx.\n", type);
+        ok(size == prop->devprop_size, "Got unexpected size %lu.\n", size);
+        if (size == prop->devprop_size)
+            ok(!memcmp(buf, prop->devprop_value, size), "Got unexpected property value.\n");
+        winetest_pop_context();
+    }
+    SetupDiDestroyDeviceInfoList(set);
+
+    set = SetupDiCreateDeviceInfoList(NULL, NULL);
+    ok(set != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
+
+    ret = SetupDiCreateDeviceInfoW(set, L"display", &GUID_DEVCLASS_DISPLAY, NULL, NULL, DICD_GENERATE_ID, &device);
+    ok(ret, "Failed to create device, error %#lx.\n", GetLastError());
+
+    for (i = 0; i < ARRAY_SIZE(invalid_reg_props); i++)
+    {
+        const struct reg_property *prop = &invalid_reg_props[i];
+
+        /* SetupDiSetDeviceRegistryPropertyW seems to only return ERROR_INVALID_REG_PROPERTY. */
+        winetest_push_context("invalid_reg_props[%lu] (%#lx)", i, prop->reg_prop);
+        SetLastError(0xdeadbeef);
+        ret = SetupDiSetDeviceRegistryPropertyW(set, &device, prop->reg_prop, prop->reg_value, prop->reg_size);
+        todo_wine_if(prop->reg_prop != SPDRP_PHYSICAL_DEVICE_OBJECT_NAME) ok(!ret, "Expected failure.\n");
+        todo_wine ok(GetLastError() == ERROR_INVALID_REG_PROPERTY, "Got unexpected error %#lx.\n", GetLastError());
+        winetest_pop_context();
+    }
     SetupDiDestroyDeviceInfoList(set);
 }
 
@@ -2609,6 +3125,12 @@ static void test_devnode(void)
     ok(!ret, "got %#lx\n", ret);
     ok(!strcmp(buffer, "ROOT\\LEGACY_BOGUS\\0000"), "got %s\n", buffer);
 
+    /* CM_Get_Parent parameter validation. The CR_SUCCESS path requires a
+     * PnP-managed device with DEVPKEY_Device_Parent populated by the bus
+     * driver, which is exercised in ntoskrnl/tests/ntoskrnl.c::test_pnp_devices. */
+    ret = CM_Get_Parent(NULL, device.DevInst, 0);
+    ok(ret == CR_INVALID_POINTER, "got %#lx\n", ret);
+
     SetupDiDestroyDeviceInfoList(set);
 }
 
@@ -2725,6 +3247,273 @@ static void test_open_device_interface_key(void)
     ok(ret, "Failed to destroy device list, error %#lx.\n", GetLastError());
 }
 
+static void test_device_interface_properties(void)
+{
+    struct {
+        DEVPROPKEY key;
+        DEVPROPTYPE type;
+    } default_keys[] = {
+        { DEVPKEY_DeviceInterface_Enabled, DEVPROP_TYPE_BOOLEAN },
+        { DEVPKEY_DeviceInterface_ClassGuid, DEVPROP_TYPE_GUID },
+        { DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING }
+    };
+    const WCHAR str[] = L"Wine is not an emulator.";
+    const WCHAR instance_id[] = L"ROOT\\LEGACY_BOGUS\\0000";
+    DEVPROPTYPE type = DEVPROP_TYPE_EMPTY;
+    DEVPROP_BOOLEAN boolean = DEVPROP_TRUE;
+    SP_DEVICE_INTERFACE_DATA iface;
+    SP_DEVINFO_DATA device;
+    DEVPROPKEY *keys;
+    DWORD err, req, size, i, rem = ARRAY_SIZE(default_keys);
+    WCHAR buf[50];
+    HDEVINFO set;
+    BOOL ret;
+    GUID guid_val = {0};
+
+    set = SetupDiCreateDeviceInfoList(&guid, NULL);
+    ok(set != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx\n", GetLastError());
+
+    device.cbSize = sizeof(device);
+    ret = SetupDiCreateDeviceInfoW(set, instance_id, &guid, NULL, NULL, 0, &device);
+    ok(ret, "Failed to create device, error %#lx.\n", GetLastError());
+
+    iface.cbSize = sizeof(iface);
+    ret = SetupDiCreateDeviceInterfaceA(set, &device, &guid, NULL, 0, &iface);
+    ok(ret, "Failed to create interface, error %#lx.\n", GetLastError());
+
+    ret = SetupDiSetDeviceInterfacePropertyW(NULL, NULL, NULL, DEVPROP_TYPE_STRING, NULL, 0, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_HANDLE, "%lu != %d\n", err, ERROR_INVALID_HANDLE);
+
+    ret = SetupDiSetDeviceInterfacePropertyW(set, NULL, NULL, DEVPROP_TYPE_STRING, NULL, 0, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_PARAMETER, "%lu != %d\n", err, ERROR_INVALID_PARAMETER);
+
+    ret = SetupDiSetDeviceInterfacePropertyW(set, &iface, NULL, DEVPROP_TYPE_STRING, NULL, 0, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_DATA, "%lu != %d\n", err, ERROR_INVALID_DATA);
+
+    ret = SetupDiSetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, DEVPROP_TYPE_STRING,
+                                             NULL, 0, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_DATA, "%lu != %d\n", err, ERROR_INVALID_DATA);
+
+    ret = SetupDiSetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, DEVPROP_TYPE_STRING,
+                                             (BYTE *)str, 0, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_DATA, "%lu != %d\n", err, ERROR_INVALID_DATA);
+
+    ret = SetupDiSetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, DEVPROP_TYPE_STRING,
+                                             NULL, 1, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_USER_BUFFER, "%lu != %d\n", err, ERROR_INVALID_USER_BUFFER);
+
+    ret = SetupDiSetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, DEVPROP_TYPE_STRING,
+                                             (BYTE *)str, sizeof(str), 1);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_FLAGS, "%lu != %d\n", err, ERROR_INVALID_FLAGS);
+
+    ret = SetupDiGetDeviceInterfacePropertyW(NULL, NULL, NULL, NULL, NULL, 0, NULL, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_HANDLE, "%lu != %d\n", err, ERROR_INVALID_HANDLE);
+
+    ret = SetupDiGetDeviceInterfacePropertyW(set, NULL, NULL, NULL, NULL, 0, NULL, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_PARAMETER, "%lu != %d\n", err, ERROR_INVALID_PARAMETER);
+
+    ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, NULL, NULL, NULL, 0, NULL, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_USER_BUFFER, "%lu != %d\n", err, ERROR_INVALID_USER_BUFFER);
+
+    ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, NULL, NULL, 0, NULL, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_USER_BUFFER, "%lu != %d\n", err, ERROR_INVALID_USER_BUFFER);
+
+    ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, &type, NULL, sizeof(buf), &req, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_USER_BUFFER, "%lu != %d\n", err, ERROR_INVALID_USER_BUFFER);
+
+    ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, &type, (BYTE *)buf, sizeof(buf), NULL, 1);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_FLAGS, "%lu != %d\n", err, ERROR_INVALID_FLAGS);
+
+    ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, &type, (BYTE *)buf, sizeof(buf), NULL, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_NOT_FOUND, "%lu != %d\n", err, ERROR_NOT_FOUND);
+
+    ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, &type, (BYTE *)buf, sizeof(buf), &req, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_NOT_FOUND, "%lu != %d\n", err, ERROR_NOT_FOUND);
+
+    /* Should return built-in property keys even when the "Properties" subkey for the interface hasn't been created */
+    req = 0;
+    ret = SetupDiGetDeviceInterfacePropertyKeys(set, &iface, NULL, 0, &req, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INSUFFICIENT_BUFFER, "%lu != %d\n", err, ERROR_INSUFFICIENT_BUFFER);
+    ok(req >= ARRAY_SIZE(default_keys), "got req %lu, should be >= %lu\n", req, (DWORD)ARRAY_SIZE(default_keys));
+
+    ret = SetupDiSetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, DEVPROP_TYPE_STRING,
+                                             (const BYTE *)str, sizeof(str), 0);
+    err = GetLastError();
+    ok(ret, "SetupDiSetDeviceInterfacePropertyW failed: %lu\n", err);
+
+    ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, &type, NULL, 0, &req, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INSUFFICIENT_BUFFER, "%lu != %d\n", err, ERROR_INSUFFICIENT_BUFFER);
+    ok(type == DEVPROP_TYPE_STRING, "%#lx != %#x\n", type, DEVPROP_TYPE_STRING);
+    ok(req == sizeof(str), "%lu != %lu\n", req, (DWORD)sizeof(str));
+
+    buf[0] = '\0';
+    ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, &type, (BYTE *)buf,
+                                             sizeof(buf), &req, 0);
+    err = GetLastError();
+    ok(ret, "SetupDiGetDeviceInterfacePropertyW failed: %lu\n", err);
+    ok(!wcscmp(buf, str), "%s != %s\n", debugstr_w(buf), debugstr_w(str));
+
+    ret = SetupDiSetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, DEVPROP_TYPE_EMPTY,
+                                             NULL, 0, 0);
+    err = GetLastError();
+    ok(ret, "SetupDiSetDeviceInterfacePropertyW failed: %lu\n", err);
+
+    /* DEVPKEY_DeviceInterface_Enabled is a "special" key, as it does not seem to be actually stored in the registry. */
+    ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_Enabled, &type, (BYTE *)&boolean,
+                                             sizeof(boolean), &req, 0);
+    err = GetLastError();
+    ok(ret, "SetupDiGetDeviceInterfacePropertyW failed: %lu\n", err);
+    ok(req == sizeof(boolean), "%lu != %lu\n", req, (DWORD)sizeof(boolean));
+    ok(boolean == DEVPROP_FALSE, "%d != %d\n", boolean, DEVPROP_FALSE);
+
+    boolean = DEVPROP_TRUE;
+    /*  DEVPKEY_DeviceInterface_Enabled cannot be toggled for interfaces. */
+    ret = SetupDiSetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_Enabled, DEVPROP_TYPE_BOOLEAN,
+                                             (const BYTE *)&boolean, sizeof(boolean), 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_ACCESS_DENIED, "%lu != %d\n", err, ERROR_ACCESS_DENIED);
+
+    /* Nor can it be set to anything that's not a DEVPROP_TYPE_BOOLEAN. */
+    ret = SetupDiSetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_Enabled, DEVPROP_TYPE_STRING,
+                                             (const BYTE *)str, sizeof(str), 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_DATA, "%lu != %d\n", err, ERROR_INVALID_DATA);
+
+    /* It can however, be "set" to to its current value, i.e whether the interface is enabled. This seems to be a no-op. */
+    boolean = DEVPROP_FALSE;
+    ret = SetupDiSetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_Enabled, DEVPROP_TYPE_BOOLEAN,
+                                             (const BYTE *)&boolean, sizeof(boolean), 0);
+    err = GetLastError();
+    /* Windows 7 returns ERROR_ACCESS_DENIED. */
+    ok(ret || broken(err == ERROR_ACCESS_DENIED), "SetupDiGetDeviceInterfacePropertyW failed: %lu\n", err);
+
+    boolean = 0xde;
+    ret = SetupDiSetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_Enabled, DEVPROP_TYPE_BOOLEAN,
+                                             (const BYTE *)&boolean, sizeof(boolean), 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_DATA, "%lu != %d\n", err, ERROR_INVALID_DATA);
+
+    ret = SetupDiGetDeviceInterfacePropertyKeys(NULL, NULL, NULL, 0, NULL, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_HANDLE, "%lu != %d\n", err, ERROR_INVALID_HANDLE);
+
+    ret = SetupDiGetDeviceInterfacePropertyKeys(set, NULL, NULL, 0, NULL, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_PARAMETER, "%lu != %d\n", err, ERROR_INVALID_PARAMETER);
+
+    ret = SetupDiGetDeviceInterfacePropertyKeys(set, &iface, NULL, 0, NULL, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INSUFFICIENT_BUFFER, "%lu != %d\n", err, ERROR_INSUFFICIENT_BUFFER);
+
+    ret = SetupDiGetDeviceInterfacePropertyKeys(set, &iface, NULL, 0, &req, 1);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_FLAGS, "%lu != %d\n", err, ERROR_INVALID_FLAGS);
+
+    ret = SetupDiGetDeviceInterfacePropertyKeys(set, &iface, NULL, 1, &req, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INVALID_USER_BUFFER, "%lu != %d\n", err, ERROR_INVALID_USER_BUFFER);
+
+    ret = SetupDiSetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_FriendlyName, DEVPROP_TYPE_STRING,
+                                             (const BYTE *)str, sizeof(str), 0);
+    err = GetLastError();
+    ok(ret, "SetupDiSetDeviceInterfacePropertyW failed: %lu\n", err);
+    if (ret) rem += 1;
+
+    req = 0;
+    ret = SetupDiGetDeviceInterfacePropertyKeys(set, &iface, NULL, 0, &req, 0);
+    err = GetLastError();
+    ok(!ret && err == ERROR_INSUFFICIENT_BUFFER, "%lu != %d\n", err, ERROR_INSUFFICIENT_BUFFER);
+
+    size = req;
+    keys = calloc(size, sizeof(*keys));
+    ret = SetupDiGetDeviceInterfacePropertyKeys(set, &iface, keys, size, &req, 0);
+    ok(ret, "SetupDiGetDeviceInterfacePropertyKeys failed: %lu\n", GetLastError());
+    ok(size == req, "%lu != %lu\n", size, req);
+    ok(size >= ARRAY_SIZE(default_keys), "got size %lu, should be >= %lu\n", size, (DWORD)ARRAY_SIZE(default_keys));
+
+    for (i = 0; i < size && rem; i++)
+    {
+        DWORD j;
+        for (j = 0; j < ARRAY_SIZE(default_keys); j++)
+        {
+            DEVPROPKEY key = default_keys[j].key;
+            DEVPROPTYPE exp_type = default_keys[j].type;
+
+            if (IsEqualDevPropKey(key, keys[i]))
+            {
+                BYTE *buf;
+                DWORD size, req = 0;
+
+                winetest_push_context("default_keys[%lu]", j);
+
+                type = DEVPROP_TYPE_EMPTY;
+                ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, &key, &type, NULL, 0, &req, 0);
+                err = GetLastError();
+                ok(!ret && err == ERROR_INSUFFICIENT_BUFFER, "%lu != %d\n", err, ERROR_INSUFFICIENT_BUFFER);
+                ok(type == exp_type, "%#lx != %#lx\n", type, exp_type);
+
+                size = req;
+                buf = calloc( 1, size );
+                ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, &key, &type, buf, size, &req, 0);
+                err = GetLastError();
+                ok(ret, "SetupDiGetDeviceInterfacePropertyW failed: %lu\n", err);
+                free(buf);
+
+                winetest_pop_context();
+
+                rem--;
+                break;
+            }
+        }
+        if (IsEqualDevPropKey(keys[i], DEVPKEY_DeviceInterface_FriendlyName) && rem) rem--;
+    }
+    free(keys);
+    ok(!rem, "got rem %lu, should be 0\n", rem);
+
+    type = DEVPROP_TYPE_EMPTY;
+    req = 0;
+    ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_DeviceInterface_ClassGuid, &type, (BYTE *)&guid_val,
+                                             sizeof(guid_val), &req, 0);
+    ok(ret, "SetupDiGetDeviceInterfacePropertyW failed: %lu\n", GetLastError());
+    ok(type == DEVPROP_TYPE_GUID, "%#lx != %#x\n", type, DEVPROP_TYPE_GUID);
+    ok(req == sizeof(guid), "%lu != %lu\n", req, (DWORD)sizeof(guid));
+    ok(IsEqualGUID(&guid_val, &guid), "%s != %s", debugstr_guid( &guid_val ), debugstr_guid( &guid ));
+
+    type = DEVPROP_TYPE_EMPTY;
+    req = 0;
+    buf[0] = '\0';
+    ret = SetupDiGetDeviceInterfacePropertyW(set, &iface, &DEVPKEY_Device_InstanceId, &type, (BYTE *)buf,
+                                             sizeof(instance_id), &req, 0);
+    ok(ret, "SetupDiGetDeviceInterfacePropertyW failed: %lu\n", GetLastError());
+    ok(type == DEVPROP_TYPE_STRING, "%#lx != %#x", type, DEVPROP_TYPE_STRING);
+    ok(req == sizeof(instance_id), "%lu != %lu\n", req, (DWORD)sizeof(instance_id));
+    ok(!wcscmp(buf, instance_id), "%s != %s\n", debugstr_w(buf), debugstr_w(instance_id));
+
+    ret = SetupDiRemoveDeviceInterface(set, &iface);
+    ok(ret, "Failed to remove device interface, error %#lx.\n", GetLastError());
+    ret = SetupDiRemoveDevice(set, &device);
+    ok(ret, "Failed to remove device, error %#lx.\n", GetLastError());
+    ret = SetupDiDestroyDeviceInfoList(set);
+    ok(ret, "Failed to destroy device list, error %#lx.\n", GetLastError());
+}
+
 static void test_device_install_params(void)
 {
     SP_DEVINFO_DATA device = {sizeof(device)};
@@ -2791,7 +3580,7 @@ static void test_device_install_params(void)
     ok(!params.InstallMsgHandlerContext, "Got callback context %p.\n", params.InstallMsgHandlerContext);
     ok(!params.FileQueue, "Got queue %p.\n", params.FileQueue);
     ok(!params.ClassInstallReserved, "Got class installer data %#Ix.\n", params.ClassInstallReserved);
-    ok(!strcasecmp(params.DriverPath, "C:\\windows"), "Got driver path %s.\n", params.DriverPath);
+    ok(!stricmp(params.DriverPath, "C:\\windows"), "Got driver path %s.\n", params.DriverPath);
 
     SetupDiDestroyDeviceInfoList(set);
 }
@@ -2870,43 +3659,43 @@ static void test_get_actual_section(void)
     SetLastError(0xdeadbeef);
     ret = SetupDiGetActualSectionToInstallA(hinf, "section1", section, ARRAY_SIZE(section), &size, NULL);
     ok(ret, "Failed to get section, error %#lx.\n", GetLastError());
-    ok(!strcasecmp(section, "section1"), "Got unexpected section %s.\n", section);
+    ok(!stricmp(section, "section1"), "Got unexpected section %s.\n", section);
     ok(size == 9, "Got size %lu.\n", size);
 
     extptr = section;
     ret = SetupDiGetActualSectionToInstallA(hinf, "section2", section, ARRAY_SIZE(section), NULL, &extptr);
     ok(ret, "Failed to get section, error %#lx.\n", GetLastError());
-    ok(!strcasecmp(section, "section2.NT"), "Got unexpected section %s.\n", section);
+    ok(!stricmp(section, "section2.NT"), "Got unexpected section %s.\n", section);
     ok(extptr == section + 8, "Got extension %s.\n", extptr);
 
     extptr = section;
     ret = SetupDiGetActualSectionToInstallA(hinf, "section3", section, ARRAY_SIZE(section), NULL, &extptr);
     ok(ret, "Failed to get section, error %#lx.\n", GetLastError());
-    ok(!strcasecmp(section, "section3.NT" MYEXT), "Got unexpected section %s.\n", section);
+    ok(!stricmp(section, "section3.NT" MYEXT), "Got unexpected section %s.\n", section);
     ok(extptr == section + 8, "Got extension %s.\n", extptr);
 
     extptr = section;
     ret = SetupDiGetActualSectionToInstallA(hinf, "section4", section, ARRAY_SIZE(section), NULL, &extptr);
     ok(ret, "Failed to get section, error %#lx.\n", GetLastError());
-    ok(!strcasecmp(section, "section4.NT" MYEXT), "Got unexpected section %s.\n", section);
+    ok(!stricmp(section, "section4.NT" MYEXT), "Got unexpected section %s.\n", section);
     ok(extptr == section + 8, "Got extension %s.\n", extptr);
 
     extptr = section;
     ret = SetupDiGetActualSectionToInstallA(hinf, "section5", section, ARRAY_SIZE(section), NULL, &extptr);
     ok(ret, "Failed to get section, error %#lx.\n", GetLastError());
-    ok(!strcasecmp(section, "section5.NT"), "Got unexpected section %s.\n", section);
+    ok(!stricmp(section, "section5.NT"), "Got unexpected section %s.\n", section);
     ok(extptr == section + 8, "Got extension %s.\n", extptr);
 
     extptr = section;
     ret = SetupDiGetActualSectionToInstallA(hinf, "section6", section, ARRAY_SIZE(section), NULL, &extptr);
     ok(ret, "Failed to get section, error %#lx.\n", GetLastError());
-    ok(!strcasecmp(section, "section6.NT" MYEXT), "Got unexpected section %s.\n", section);
+    ok(!stricmp(section, "section6.NT" MYEXT), "Got unexpected section %s.\n", section);
     ok(extptr == section + 8, "Got extension %s.\n", extptr);
 
     extptr = section;
     ret = SetupDiGetActualSectionToInstallA(hinf, "section9", section, ARRAY_SIZE(section), NULL, &extptr);
     ok(ret, "Failed to get section, error %#lx.\n", GetLastError());
-    ok(!strcasecmp(section, "section9.NT" MYEXT), "Got unexpected section %s.\n", section);
+    ok(!stricmp(section, "section9.NT" MYEXT), "Got unexpected section %s.\n", section);
     ok(extptr == section + 8, "Got extension %s.\n", extptr);
 
     if (0)
@@ -2915,31 +3704,31 @@ static void test_get_actual_section(void)
         extptr = section;
         ret = SetupDiGetActualSectionToInstallA(hinf, "section1", section, ARRAY_SIZE(section), NULL, &extptr);
         ok(ret, "Failed to get section, error %#lx.\n", GetLastError());
-        ok(!strcasecmp(section, "section1"), "Got unexpected section %s.\n", section);
+        ok(!stricmp(section, "section1"), "Got unexpected section %s.\n", section);
         ok(!extptr || !*extptr /* Windows 10 1809 */, "Got extension %s.\n", extptr);
 
         extptr = section;
         ret = SetupDiGetActualSectionToInstallA(hinf, "section7", section, ARRAY_SIZE(section), NULL, &extptr);
         ok(ret, "Failed to get section, error %#lx.\n", GetLastError());
-        ok(!strcasecmp(section, "section7"), "Got unexpected section %s.\n", section);
+        ok(!stricmp(section, "section7"), "Got unexpected section %s.\n", section);
         ok(!extptr || !*extptr /* Windows 10 1809 */, "Got extension %s.\n", extptr);
 
         extptr = section;
         ret = SetupDiGetActualSectionToInstallA(hinf, "section8", section, ARRAY_SIZE(section), NULL, &extptr);
         ok(ret, "Failed to get section, error %#lx.\n", GetLastError());
-        ok(!strcasecmp(section, "section8"), "Got unexpected section %s.\n", section);
+        ok(!stricmp(section, "section8"), "Got unexpected section %s.\n", section);
         ok(!extptr || !*extptr /* Windows 10 1809 */, "Got extension %s.\n", extptr);
 
         extptr = section;
         ret = SetupDiGetActualSectionToInstallA(hinf, "nonexistent", section, ARRAY_SIZE(section), NULL, &extptr);
         ok(ret, "Failed to get section, error %#lx.\n", GetLastError());
-        ok(!strcasecmp(section, "nonexistent"), "Got unexpected section %s.\n", section);
+        ok(!stricmp(section, "nonexistent"), "Got unexpected section %s.\n", section);
         ok(!extptr || !*extptr /* Windows 10 1809 */, "Got extension %s.\n", extptr);
 
         extptr = section;
         ret = SetupDiGetActualSectionToInstallA(hinf, "section10", section, ARRAY_SIZE(section), NULL, &extptr);
         ok(ret, "Failed to get section, error %#lx.\n", GetLastError());
-        ok(!strcasecmp(section, "section10"), "Got unexpected section %s.\n", section);
+        ok(!stricmp(section, "section10"), "Got unexpected section %s.\n", section);
         ok(!extptr, "Got extension %s.\n", extptr);
     }
 
@@ -3653,19 +4442,19 @@ static void check_all_devices_enumerated_(int line, HDEVINFO set, BOOL expect_de
         ret = SetupDiGetDeviceInstanceIdA(set, &device, id, sizeof(id), NULL);
         if (!ret) continue;
 
-        if (!strcasecmp(id, "Root\\LEGACY_BOGUS\\foo"))
+        if (!stricmp(id, "Root\\LEGACY_BOGUS\\foo"))
         {
             found_dev1 = 1;
             ok_(__FILE__, line)(IsEqualGUID(&device.ClassGuid, &guid),
                     "Got unexpected class %s.\n", wine_dbgstr_guid(&device.ClassGuid));
         }
-        else if (!strcasecmp(id, "Root\\LEGACY_BOGUS\\qux"))
+        else if (!stricmp(id, "Root\\LEGACY_BOGUS\\qux"))
         {
             found_dev2 = 1;
             ok_(__FILE__, line)(IsEqualGUID(&device.ClassGuid, &guid),
                     "Got unexpected class %s.\n", wine_dbgstr_guid(&device.ClassGuid));
         }
-        else if (!strcasecmp(id, "Root\\LEGACY_BOGUS\\bar"))
+        else if (!stricmp(id, "Root\\LEGACY_BOGUS\\bar"))
         {
             found_dev3 = 1;
             ok_(__FILE__, line)(IsEqualGUID(&device.ClassGuid, &guid2),
@@ -3767,6 +4556,14 @@ static void test_get_class_devs(void)
     ret = SetupDiDestroyDeviceInfoList(set);
     ok(ret, "Failed to destroy device list, error %#lx.\n", GetLastError());
 
+    set = SetupDiGetClassDevsA(NULL, "ROOT\\", NULL, DIGCF_ALLCLASSES);
+    ok(set == INVALID_HANDLE_VALUE, "Expected failure.\n");
+    ok(GetLastError() == ERROR_INVALID_DATA, "Got unexpected error %#lx.\n", GetLastError());
+
+    set = SetupDiGetClassDevsA(NULL, "", NULL, DIGCF_ALLCLASSES);
+    ok(set == INVALID_HANDLE_VALUE, "Expected failure.\n");
+    ok(GetLastError() == ERROR_INVALID_DATA, "Got unexpected error %#lx.\n", GetLastError());
+
     set = SetupDiGetClassDevsA(NULL, "ROOT\\LEGACY_BOGUS", NULL, DIGCF_ALLCLASSES);
     ok(set != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
     check_device_list(set, &GUID_NULL);
@@ -3777,6 +4574,17 @@ static void test_get_class_devs(void)
     check_device_iface(set, NULL, &iface_guid, 0, 0, NULL);
     ret = SetupDiDestroyDeviceInfoList(set);
     ok(ret, "Failed to destroy device list, error %#lx.\n", GetLastError());
+
+    /* When getting devices, the enumerator can't be an exact device instance ID. */
+    SetLastError(0xdeadbeef);
+    set = SetupDiGetClassDevsA(NULL, "ROOT\\LEGACY_BOGUS\\BAR", NULL, DIGCF_ALLCLASSES);
+    ok(set == INVALID_HANDLE_VALUE, "Expected failure.\n");
+    ok(GetLastError() == ERROR_INVALID_DATA, "Got unexpected error %#lx.\n", GetLastError());
+
+    SetLastError(0xdeadbeef);
+    set = SetupDiGetClassDevsA(NULL, "ROOT\\LEGACY_BOGUS\\", NULL, DIGCF_ALLCLASSES);
+    ok(set == INVALID_HANDLE_VALUE, "Expected failure.\n");
+    ok(GetLastError() == ERROR_INVALID_DATA, "Got unexpected error %#lx.\n", GetLastError());
 
     set = SetupDiGetClassDevsA(&guid, "ROOT\\LEGACY_BOGUS", NULL, 0);
     ok(set != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
@@ -4030,7 +4838,7 @@ static BOOL is_in_inf_dir(const char *path)
 
     GetWindowsDirectoryA(expect, sizeof(expect));
     strcat(expect, "\\inf\\");
-    return !strncasecmp(path, expect, strrchr(path, '\\') - path);
+    return !strnicmp(path, expect, strrchr(path, '\\') - path);
 }
 
 static void check_original_file_name(const char *dest_inf, const char *src_inf, const char *src_catalog)
@@ -4136,6 +4944,18 @@ static void test_copy_oem_inf(struct testsign_context *ctx)
     ret = SetupCopyOEMInfA("nonexistent", NULL, 0, SP_COPY_NOOVERWRITE, NULL, 0, NULL, NULL);
     ok(!ret, "Got %d.\n", ret);
     ok(GetLastError() == ERROR_FILE_NOT_FOUND, "Got error %#lx.\n", GetLastError());
+
+    /* try a relative nonexistent SourceInfFileName, with dest parameter */
+    memset(dest, 0xcc, sizeof(dest));
+    size = 0xdeadbeef;
+    filepart = (char *)0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = SetupCopyOEMInfA("nonexistent", NULL, 0, SP_COPY_NOOVERWRITE, dest, sizeof(dest), &size, &filepart);
+    ok(!ret, "Got %d.\n", ret);
+    ok(GetLastError() == ERROR_FILE_NOT_FOUND, "Got error %#lx.\n", GetLastError());
+    ok(dest[0] == (char)0xcc, "Got dest %s.\n", debugstr_a(dest));
+    ok(size == 0xdeadbeef, "Got size %lu.\n", size);
+    ok(filepart == (char *)0xdeadbeef, "Got filepart %p.\n", filepart);
 
     /* try an absolute nonexistent SourceInfFileName */
     GetCurrentDirectoryA(sizeof(path), path);
@@ -4378,6 +5198,74 @@ static void test_copy_oem_inf(struct testsign_context *ctx)
 
 }
 
+static void test_copy_oem_inf_missing_file(struct testsign_context *ctx)
+{
+    char orig_cwd[MAX_PATH], path[MAX_PATH], dest[MAX_PATH], *cwd;
+    HANDLE catalog;
+    BOOL ret;
+
+    static const char inf_data[] =
+        "[Version]\n"
+        "Signature=\"$Chicago$\"\n"
+        "CatalogFile=winetest.cat\n"
+        "Class=Bogus\n"
+        "ClassGUID={6a55b5a4-3f65-11db-b704-0011955c2bdb}\n"
+        "[Manufacturer]\n"
+        "mfg1=mfg_section,NT" MYEXT "\n"
+        "[mfg_section.nt" MYEXT "]\n"
+        "desc1=device_section,winetest_missing_hardware_id\n"
+        "[device_section.nt" MYEXT "]\n"
+        "CopyFiles=file_section\n"
+        "[file_section]\n"
+        "winetest_missing.txt\n"
+        "[SourceDisksFiles]\n"
+        "winetest_missing.txt=1\n"
+        "[SourceDisksNames]\n"
+        "1=\"Winetest missing disk\",,,\\winetest_missing_dir\n"
+        "[DestinationDirs]\n"
+        "DefaultDestDir=11\n";
+
+    if (wow64)
+        return;
+
+    GetCurrentDirectoryA(sizeof(orig_cwd), orig_cwd);
+    cwd = tempnam(NULL, "wine");
+    ret = CreateDirectoryA(cwd, NULL);
+    ok(ret, "Failed to create %s, error %#lx.\n", debugstr_a(cwd), GetLastError());
+    ret = SetCurrentDirectoryA(cwd);
+    ok(ret, "Failed to cd to %s, error %#lx.\n", debugstr_a(cwd), GetLastError());
+
+    create_file("winetest.inf", inf_data);
+
+    catalog = CryptCATOpen((WCHAR *)L"winetest.cat", CRYPTCAT_OPEN_CREATENEW, 0, CRYPTCAT_VERSION_1, 0);
+    ok(catalog != INVALID_HANDLE_VALUE, "Failed to create catalog, error %#lx\n", GetLastError());
+    add_file_to_catalog(catalog, L"winetest.inf");
+    ret = CryptCATPersistStore(catalog);
+    todo_wine ok(ret, "Failed to write catalog, error %#lx\n", GetLastError());
+    ret = CryptCATClose(catalog);
+    ok(ret, "Failed to close catalog, error %#lx\n", GetLastError());
+    testsign_sign(ctx, L"winetest.cat");
+
+    /* The source file doesn't exist; this used to loop forever on
+     * SPFILENOTIFY_NEEDMEDIA instead of failing. */
+    GetCurrentDirectoryA(sizeof(path), path);
+    strcat(path, "\\winetest.inf");
+    memset(dest, 0xcc, sizeof(dest));
+    SetLastError(0xdeadbeef);
+    ret = SetupCopyOEMInfA(path, NULL, SPOST_PATH, 0, dest, sizeof(dest), NULL, NULL);
+    ok(!ret, "Got %d.\n", ret);
+    ok(GetLastError() == ERROR_FILE_NOT_FOUND, "Got error %#lx.\n", GetLastError());
+
+    ret = DeleteFileA("winetest.cat");
+    ok(ret, "Failed to delete file, error %#lx.\n", GetLastError());
+    ret = DeleteFileA("winetest.inf");
+    ok(ret, "Failed to delete file, error %#lx.\n", GetLastError());
+
+    SetCurrentDirectoryA(orig_cwd);
+    ret = RemoveDirectoryA(cwd);
+    ok(ret, "Failed to delete %s, error %#lx.\n", cwd, GetLastError());
+}
+
 static void check_driver_store_file_exists(const char *driver_store, const char *file, BOOL exists)
 {
     char path[MAX_PATH];
@@ -4411,10 +5299,10 @@ static void create_driver_store_test_device(HDEVINFO set, const char *name, SP_D
 static void test_driver_store(struct testsign_context *ctx)
 {
     static const char repository_dir[] = "C:\\windows\\system32\\DriverStore\\FileRepository\\";
-    SP_DEVINFO_DATA device = {sizeof(device)}, device2 = {sizeof(device2)};
     char dest[MAX_PATH], orig_dest[MAX_PATH], inf_path[MAX_PATH];
+    SP_DEVINFO_DATA device = {sizeof(device)};
     SP_DRVINFO_DATA_A driver = {sizeof(driver)};
-    char orig_cwd[MAX_PATH], *cwd;
+    char orig_cwd[MAX_PATH], *cwd, *filepart;
     char driver_path[MAX_PATH];
     SYSTEM_INFO system_info;
     HANDLE catalog;
@@ -4713,13 +5601,28 @@ static void test_driver_store(struct testsign_context *ctx)
      * ERROR_SHARING_VIOLATION, even though FindFirstFile() confirms that it's
      * empty. */
 
+    delete_file("winetest.cat");
+
+    memset(dest, 0xcc, sizeof(dest));
+    size = 0xdeadbeef;
+    filepart = (char *)0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = SetupCopyOEMInfA(inf_path, NULL, SPOST_NONE, SP_COPY_DELETESOURCE,
+            dest, sizeof(dest), &size, &filepart);
+    ok(!ret, "Got %d.\n", ret);
+    todo_wine ok(GetLastError() == ERROR_NO_CATALOG_FOR_OEM_INF, "Got error %#lx.\n", GetLastError());
+    ok(file_exists(inf_path), "Expected source inf to exist.\n");
+    ok(!file_exists(orig_dest), "Expected driver store inf not to exist.\n");
+    ok(dest[0] == (char)0xcc, "Got dest %s.\n", debugstr_a(dest));
+    ok(size == 0xdeadbeef, "Got size %lu.\n", size);
+    ok(filepart == (char *)0xdeadbeef, "Got filepart %p.\n", filepart);
+
     delete_file("subdir\\winetest_child.txt");
     delete_file("sister\\winetest_niece.txt");
     delete_file("winetest_cab.cab");
     delete_file("winetest_coinst.txt");
     delete_file("winetest_ignored2.txt");
     delete_file("winetest_src.txt");
-    delete_file("winetest.cat");
     delete_file("winetest.inf");
     delete_directory("subdir");
     delete_directory("sister");
@@ -4730,6 +5633,96 @@ static void test_driver_store(struct testsign_context *ctx)
 
     ret = SetupDiDestroyDeviceInfoList(set);
     ok(ret, "Failed to destroy device list.\n");
+}
+
+static UINT WINAPI install_device_callback(void *context, UINT notification, UINT_PTR param1, UINT_PTR param2)
+{
+    /* Prevent UI prompt on Windows. */
+    if (notification == SPFILENOTIFY_NEEDMEDIA || notification == SPFILENOTIFY_COPYERROR)
+        return FILEOP_ABORT;
+    return SetupDefaultQueueCallbackA(context, notification, param1, param2);
+}
+
+static void test_install_device(void)
+{
+    SP_DEVINSTALL_PARAMS_A params = {sizeof(params)};
+    char inf_path[MAX_PATH], cat_path[MAX_PATH];
+    SP_DEVINFO_DATA device = {sizeof(device)};
+    HANDLE file;
+    HDEVINFO set;
+    BOOL ret;
+
+    static const char inf_data[] =
+        "[Version]\n"
+        "Signature=\"$Chicago$\"\n"
+        "CatalogFile=winetest.cat\n"
+        "Class=System\n"
+        "ClassGUID={4d36e97d-e325-11ce-bfc1-08002be10318}\n"
+        "[Manufacturer]\n"
+        "mfg1=mfg_section,NT" MYEXT "\n"
+        "[mfg_section.nt" MYEXT "]\n"
+        "desc1=device_section,winetest_store_hardware_id\n"
+        "[device_section.nt" MYEXT "]\n"
+        "CopyFiles=file_section\n"
+        "[device_section.nt" MYEXT ".Services]\n"
+        "AddService=,2\n"
+        "[file_section]\n"
+        "winetest.cat\n"
+        "[SourceDisksFiles]\n"
+        "winetest.cat=1\n"
+        "[SourceDisksNames]\n"
+        "1=\n"
+        "[DestinationDirs]\n"
+        "DefaultDestDir=11\n";
+
+    if (wow64)
+        return;
+
+    GetTempPathA(sizeof(inf_path), inf_path);
+    strcpy(cat_path, inf_path);
+    strcat(inf_path, "winetest.inf");
+    strcat(cat_path, "winetest.cat");
+    create_file(inf_path, inf_data);
+
+    file = CreateFileA(cat_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "Failed to create file, error %#lx.\n", GetLastError());
+
+    set = SetupDiCreateDeviceInfoList(NULL, NULL);
+    ok(set != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
+    ret = SetupDiCreateDeviceInfoA(set, "Root\\winetest_store\\1", &GUID_DEVCLASS_SYSTEM, NULL, NULL, 0, &device);
+    ok(ret, "Failed to create device, error %#lx.\n", GetLastError());
+    ret = SetupDiSetDeviceRegistryPropertyA(set, &device, SPDRP_HARDWAREID,
+            (const BYTE *)driver_store_hardware_id, sizeof(driver_store_hardware_id));
+    ok(ret, "Failed to set hardware ID, error %#lx.\n", GetLastError());
+    ret = SetupDiRegisterDeviceInfo(set, &device, 0, NULL, NULL, NULL);
+    ok(ret, "Failed to register device, error %#lx.\n", GetLastError());
+
+    ret = SetupDiGetDeviceInstallParamsA(set, &device, &params);
+    ok(ret, "Got error %#lx.\n", GetLastError());
+    params.Flags |= DI_ENUMSINGLEINF | DI_QUIETINSTALL;
+    params.InstallMsgHandler = install_device_callback;
+    params.InstallMsgHandlerContext = SetupInitDefaultQueueCallback(NULL);
+    strcpy(params.DriverPath, inf_path);
+    ret = SetupDiSetDeviceInstallParamsA(set, &device, &params);
+    ok(ret, "Got error %#lx.\n", GetLastError());
+    ret = SetupDiBuildDriverInfoList(set, &device, SPDIT_COMPATDRIVER);
+    ok(ret, "Got error %#lx.\n", GetLastError());
+    ret = SetupDiSelectBestCompatDrv(set, &device);
+    ok(ret, "Got error %#lx.\n", GetLastError());
+
+    /* Holding an exclusive lock on winetest.cat causes installation to fail. */
+    SetLastError(0xdeadbeef);
+    ret = SetupDiInstallDevice(set, &device);
+    ok(!ret, "Expected failure.\n");
+    todo_wine ok(GetLastError() == ERROR_OPERATION_ABORTED, "Got error %#lx.\n", GetLastError());
+
+    CloseHandle(file);
+    SetupTermDefaultQueueCallback(params.InstallMsgHandlerContext);
+    ret = SetupDiRemoveDevice(set, &device);
+    ok(ret, "Got error %#lx.\n", GetLastError());
+    SetupDiDestroyDeviceInfoList(set);
+    delete_file(cat_path);
+    delete_file(inf_path);
 }
 
 static void test_device_enum(void)
@@ -4803,6 +5796,197 @@ static void test_device_enum(void)
         SetupDiDestroyDeviceInfoList(set);
 }
 
+static void create_device_iface_path(const char *instance_id, const GUID *iface_guid, char *path_out)
+{
+    char buf[MAX_DEVICE_ID_LEN] = { 0 }, *tmp;
+    int offset;
+
+    strcpy(buf, instance_id);
+    while ((tmp = strchr(buf, '\\'))) *tmp = '#';
+    offset = sprintf(path_out, "\\\\?\\%s", buf);
+    sprintf(&path_out[offset],
+            "#{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", iface_guid->Data1, iface_guid->Data2,
+            iface_guid->Data3, iface_guid->Data4[0], iface_guid->Data4[1], iface_guid->Data4[2],
+            iface_guid->Data4[3], iface_guid->Data4[4], iface_guid->Data4[5], iface_guid->Data4[6],
+            iface_guid->Data4[7]);
+    strlwr(path_out);
+}
+
+static void test_class_device_order(void)
+{
+    static const char *test_dev_names[] = { "ROOT\\WINE_ENUM_TEST\\3000", "ROOT\\WINE_ENUM_TEST2\\4000", "ROOT\\WINE_ENUM_TEST\\1000" };
+    static const char *guid3_str = "{6a55b5a6-3f65-11db-b704-0011955c2bdb}";
+    SP_DEVICE_INTERFACE_DATA iface = {sizeof(iface)};
+    char instance_id[MAX_DEVICE_ID_LEN] = { 0 };
+    SP_DEVINFO_DATA device = {sizeof(device)};
+    char buffer[4096] = { 0 };
+    HDEVINFO set, set2;
+    CONFIGRET cr;
+    BOOL ret;
+    ULONG i;
+
+    set = SetupDiCreateDeviceInfoList(NULL, NULL);
+    ok(set != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
+    for (i = 0; i < ARRAY_SIZE(test_dev_names); i++)
+    {
+        ret = SetupDiCreateDeviceInfoA(set, test_dev_names[i], &guid3, NULL, NULL, 0, &device);
+        ok(ret, "Failed to create device, error %#lx.\n", GetLastError());
+
+        ret = SetupDiCreateDeviceInterfaceA(set, &device, &iface_guid3, NULL, 0, NULL);
+        ok(ret, "Failed to create interface, error %#lx.\n", GetLastError());
+    }
+
+    /*
+     * Devices are not yet registered, they should not be returned by
+     * SetupDiGetClassDevs().
+     */
+    set2 = SetupDiGetClassDevsA(&guid3, NULL, NULL, 0);
+    ok(set2 != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
+    check_device_info(set2, 0, NULL, NULL);
+    check_device_iface(set2, NULL, &iface_guid, 0, 0, NULL);
+    ret = SetupDiDestroyDeviceInfoList(set2);
+    ok(ret, "Failed to destroy device list, error %#lx.\n", GetLastError());
+
+    /* cfgmgr32 functions _do_ return unregistered/phantom devices. */
+    cr = CM_Get_Device_ID_ListA(guid3_str, buffer, sizeof(buffer), CM_GETIDLIST_FILTER_CLASS);
+    ok(!cr, "Got %#lx.\n", cr);
+    i = 0;
+    for (char *id = buffer; *id; id = id + strlen(id) + 1, i++)
+    {
+        todo_wine ok(!stricmp(id, test_dev_names[i]), "Got unexpected id %s.\n", id);
+    }
+
+    cr = CM_Get_Device_Interface_ListA(&iface_guid3, NULL, buffer, sizeof(buffer), CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES);
+    ok(!cr, "Got %#lx.\n", cr);
+    i = 0;
+    for (char *path = buffer; *path; path = path + strlen(path) + 1, i++)
+    {
+        char exp_path[MAX_PATH];
+
+        create_device_iface_path(test_dev_names[i], &iface_guid3, exp_path);
+        todo_wine ok(!stricmp(path, exp_path), "Got unexpected path %s.\n", path);
+    }
+
+    /* Register devices. */
+    for (i = 0; i < ARRAY_SIZE(test_dev_names); i++)
+    {
+        ret = SetupDiEnumDeviceInfo(set, i, &device);
+        ok(ret, "Failed to get device, error %#lx.\n", GetLastError());
+
+        ret = SetupDiRegisterDeviceInfo(set, &device, 0, NULL, NULL, NULL);
+        ok(ret, "Failed to register device, error %#lx.\n", GetLastError());
+    }
+
+    /* Devices are now registered, setupapi will return them. */
+    set2 = SetupDiGetClassDevsA(&guid3, NULL, NULL, 0);
+    ok(set2 != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
+
+    for (i = 0; SetupDiEnumDeviceInfo(set2, i, &device); i++)
+    {
+        ok(IsEqualGUID(&device.ClassGuid, &guid3), "Got unexpected class %s.\n", wine_dbgstr_guid(&device.ClassGuid));
+        ret = SetupDiGetDeviceInstanceIdA(set2, &device, instance_id, sizeof(instance_id), NULL);
+        ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+        todo_wine ok(!stricmp(instance_id, test_dev_names[i]), "Got unexpected id %s.\n", instance_id);
+    }
+    ok(i == ARRAY_SIZE(test_dev_names), "Unexpected number of devices in set %lu.\n", i);
+    check_device_info(set2, i, NULL, NULL);
+    check_device_iface(set2, NULL, &iface_guid3, 0, 0, NULL);
+
+    ret = SetupDiDestroyDeviceInfoList(set2);
+    ok(ret, "Failed to destroy device list, error %#lx.\n", GetLastError());
+
+    /* cfgmgr32 behaves the same as before. */
+    cr = CM_Get_Device_ID_ListA(guid3_str, buffer, sizeof(buffer), CM_GETIDLIST_FILTER_CLASS);
+    ok(!cr, "Got %#lx.\n", cr);
+    i = 0;
+    for (char *id = buffer; *id; id = id + strlen(id) + 1, i++)
+    {
+        todo_wine ok(!stricmp(id, test_dev_names[i]), "Got unexpected id %s.\n", id);
+    }
+
+    /* Enumstr argument doesn't change the order. */
+    set2 = SetupDiGetClassDevsA(&guid3, "ROOT\\WINE_ENUM_TEST", NULL, 0);
+    ok(set2 != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
+
+    for (i = 0; SetupDiEnumDeviceInfo(set2, i, &device); i++)
+    {
+        ok(IsEqualGUID(&device.ClassGuid, &guid3), "Got unexpected class %s.\n", wine_dbgstr_guid(&device.ClassGuid));
+        ret = SetupDiGetDeviceInstanceIdA(set2, &device, instance_id, sizeof(instance_id), NULL);
+        ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+        todo_wine ok(!stricmp(instance_id, test_dev_names[i ? 2 : 0]), "Got unexpected id %s.\n", instance_id);
+    }
+    ok(i == (ARRAY_SIZE(test_dev_names) - 1), "Unexpected number of devices in set %lu.\n", i);
+    check_device_info(set2, i, NULL, NULL);
+    check_device_iface(set2, NULL, &iface_guid3, 0, 0, NULL);
+
+    ret = SetupDiDestroyDeviceInfoList(set2);
+    ok(ret, "Failed to destroy device list, error %#lx.\n", GetLastError());
+
+    /* Order is maintained even if all classes are retrieved. */
+    set2 = SetupDiGetClassDevsA(NULL, "ROOT\\WINE_ENUM_TEST", NULL, DIGCF_ALLCLASSES);
+    ok(set2 != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
+    for (i = 0; SetupDiEnumDeviceInfo(set2, i, &device); i++)
+    {
+        ok(IsEqualGUID(&device.ClassGuid, &guid3), "Got unexpected class %s.\n", wine_dbgstr_guid(&device.ClassGuid));
+        ret = SetupDiGetDeviceInstanceIdA(set2, &device, instance_id, sizeof(instance_id), NULL);
+        ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+        todo_wine ok(!stricmp(instance_id, test_dev_names[i ? 2 : 0]), "Got unexpected id %s.\n", instance_id);
+    }
+    ok(i == (ARRAY_SIZE(test_dev_names) - 1), "Unexpected number of devices in set %lu.\n", i);
+    check_device_info(set2, i, NULL, NULL);
+    check_device_iface(set2, NULL, &iface_guid3, 0, 0, NULL);
+
+    ret = SetupDiDestroyDeviceInfoList(set2);
+    ok(ret, "Failed to destroy device list, error %#lx.\n", GetLastError());
+
+    /* Interfaces are returned in the same order as devices. */
+    set2 = SetupDiGetClassDevsA(&iface_guid3, NULL, NULL, DIGCF_DEVICEINTERFACE);
+    ok(set2 != INVALID_HANDLE_VALUE, "Failed to create device list, error %#lx.\n", GetLastError());
+
+    for (i = 0; SetupDiEnumDeviceInterfaces(set2, NULL, &iface_guid3, i, &iface); i++)
+    {
+        char path[MAX_PATH];
+
+        create_device_iface_path(test_dev_names[i], &iface_guid3, path);
+        check_device_iface_todo(set2, NULL, &iface_guid3, i, 0, path);
+        ret = SetupDiEnumDeviceInfo(set2, i, &device);
+        ok(ret, "Failed to get device info, error %#lx.\n", GetLastError());
+        ok(IsEqualGUID(&device.ClassGuid, &guid3), "Got unexpected class %s.\n", wine_dbgstr_guid(&device.ClassGuid));
+        ret = SetupDiGetDeviceInstanceIdA(set2, &device, instance_id, sizeof(instance_id), NULL);
+        ok(ret, "Got unexpected error %#lx.\n", GetLastError());
+        todo_wine ok(!stricmp(instance_id, test_dev_names[i]), "Got unexpected id %s.\n", instance_id);
+    }
+    ok(i == ARRAY_SIZE(test_dev_names), "Unexpected number of devices in set %lu.\n", i);
+    check_device_info(set2, i, NULL, NULL);
+    check_device_iface(set2, NULL, &iface_guid3, i, 0, NULL);
+
+    /*
+     * cfgmgr32 functions for interfaces behave the same as they did prior to
+     * registration.
+     */
+    cr = CM_Get_Device_Interface_ListA(&iface_guid3, NULL, buffer, sizeof(buffer), CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES);
+    ok(!cr, "Got %#lx.\n", cr);
+    i = 0;
+    for (char *path = buffer; *path; path = path + strlen(path) + 1, i++)
+    {
+        char exp_path[MAX_PATH];
+
+        create_device_iface_path(test_dev_names[i], &iface_guid3, exp_path);
+        todo_wine ok(!stricmp(path, exp_path), "Got unexpected path %s.\n", path);
+    }
+
+    /* Destroy/remove all registered devices. */
+    for (i = 0; i < ARRAY_SIZE(test_dev_names); i++)
+    {
+        ret = SetupDiEnumDeviceInfo(set, i, &device);
+        ok(ret, "Failed to get device, error %#lx.\n", GetLastError());
+        SetupDiRemoveDevice(set, &device);
+    }
+
+    ret = SetupDiDestroyDeviceInfoList(set);
+    ok(ret, "Failed to destroy device list, error %#lx.\n", GetLastError());
+}
+
 START_TEST(devinst)
 {
     static BOOL (WINAPI *pIsWow64Process)(HANDLE, BOOL *);
@@ -4845,18 +6029,22 @@ START_TEST(devinst)
     test_devnode();
     test_device_interface_key();
     test_open_device_interface_key();
+    test_device_interface_properties();
     test_device_install_params();
     test_driver_list();
     test_call_class_installer();
     test_get_class_devs();
     test_SetupDiOpenDeviceInterface();
     test_device_enum();
+    test_class_device_order();
 
     if (!testsign_create_cert(&ctx))
         return;
 
     test_copy_oem_inf(&ctx);
+    test_copy_oem_inf_missing_file(&ctx);
     test_driver_store(&ctx);
+    test_install_device();
 
     testsign_cleanup(&ctx);
 }

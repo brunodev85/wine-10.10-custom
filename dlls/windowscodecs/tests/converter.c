@@ -250,7 +250,8 @@ static BOOL compare_bits(const struct bitmap_data *expect, UINT buffersize, cons
     }
     else if (IsEqualGUID(expect->format, &GUID_WICPixelFormat32bppGrayFloat)
             || IsEqualGUID(expect->format, &GUID_WICPixelFormat128bppRGBFloat)
-            || IsEqualGUID(expect->format, &GUID_WICPixelFormat128bppRGBAFloat))
+            || IsEqualGUID(expect->format, &GUID_WICPixelFormat128bppRGBAFloat)
+            || IsEqualGUID(expect->format, &GUID_WICPixelFormat128bppPRGBAFloat))
     {
         UINT i;
         const float *a=(const float*)expect->bits, *b=(const float*)converted_bits;
@@ -331,7 +332,8 @@ static BOOL compare_bits(const struct bitmap_data *expect, UINT buffersize, cons
 
 static BOOL is_indexed_format(const GUID *format)
 {
-    if (IsEqualGUID(format, &GUID_WICPixelFormat1bppIndexed) ||
+    if (IsEqualGUID(format, &GUID_WICPixelFormatBlackWhite) ||
+        IsEqualGUID(format, &GUID_WICPixelFormat1bppIndexed) ||
         IsEqualGUID(format, &GUID_WICPixelFormat2bppIndexed) ||
         IsEqualGUID(format, &GUID_WICPixelFormat4bppIndexed) ||
         IsEqualGUID(format, &GUID_WICPixelFormat8bppIndexed))
@@ -365,6 +367,17 @@ static void compare_bitmap_data(const struct bitmap_data *src, const struct bitm
     ok(SUCCEEDED(hr), "GetPixelFormat(%s) failed, hr=%lx\n", name, hr);
     ok(IsEqualGUID(&dst_pixelformat, expect->format), "got unexpected pixel format %s (%s)\n", wine_dbgstr_guid(&dst_pixelformat), name);
 
+    /* The result of conversion of color to indexed formats depends on
+     * optimized palette generation implementation. We either need to
+     * assign our own palette, or just skip the comparison.
+     */
+    if ((is_indexed_format(src->format) != is_indexed_format(expect->format)) ||
+        (is_indexed_format(src->format) && is_indexed_format(expect->format) && src->bpp != expect->bpp))
+    {
+        skip("Skipping bits comparison for %s\n", name);
+        return;
+    }
+
     prc.X = 0;
     prc.Y = 0;
     prc.Width = expect->width;
@@ -377,21 +390,13 @@ static void compare_bitmap_data(const struct bitmap_data *src, const struct bitm
     memset(converted_bits, 0xaa, buffersize);
     hr = IWICBitmapSource_CopyPixels(source, &prc, stride, buffersize, converted_bits);
     ok(SUCCEEDED(hr), "CopyPixels(%s) failed, hr=%lx\n", name, hr);
-
-    /* The result of conversion of color to indexed formats depends on
-     * optimized palette generation implementation. We either need to
-     * assign our own palette, or just skip the comparison.
-     */
-    if (!(!is_indexed_format(src->format) && is_indexed_format(expect->format)))
-        ok(compare_bits(expect, buffersize, converted_bits), "unexpected pixel data (%s)\n", name);
+    ok(compare_bits(expect, buffersize, converted_bits), "unexpected pixel data (%s)\n", name);
 
     /* Test with NULL rectangle - should copy the whole bitmap */
     memset(converted_bits, 0xaa, buffersize);
     hr = IWICBitmapSource_CopyPixels(source, NULL, stride, buffersize, converted_bits);
     ok(SUCCEEDED(hr), "CopyPixels(%s,rc=NULL) failed, hr=%lx\n", name, hr);
-    /* see comment above */
-    if (!(!is_indexed_format(src->format) && is_indexed_format(expect->format)))
-        ok(compare_bits(expect, buffersize, converted_bits), "unexpected pixel data (%s)\n", name);
+    ok(compare_bits(expect, buffersize, converted_bits), "unexpected pixel data (%s)\n", name);
 
     HeapFree(GetProcessHeap(), 0, converted_bits);
 }
@@ -555,6 +560,42 @@ static const struct bitmap_data testdata_32bppPBGRA = {
 static const struct bitmap_data testdata_32bppPRGBA = {
     &GUID_WICPixelFormat32bppPRGBA, 32, bits_32bppPBGRA, 32, 4, 96.0, 96.0};
 
+static const WORD bits_64bppPRGBA[] = {
+    0,0,0x504f,0x5050, 0,0x504f,0,0x5050, 0x504f,0,0,0x5050, 0,0,0,0x5050,
+    0,0,0x504f,0x5050, 0,0x504f,0,0x5050, 0x504f,0,0,0x5050, 0,0,0,0x5050,
+    0,0,0x504f,0x5050, 0,0x504f,0,0x5050, 0x504f,0,0,0x5050, 0,0,0,0x5050,
+    0,0,0x504f,0x5050, 0,0x504f,0,0x5050, 0x504f,0,0,0x5050, 0,0,0,0x5050,
+    0,0,0x504f,0x5050, 0,0x504f,0,0x5050, 0x504f,0,0,0x5050, 0,0,0,0x5050,
+    0,0,0x504f,0x5050, 0,0x504f,0,0x5050, 0x504f,0,0,0x5050, 0,0,0,0x5050,
+    0,0,0x504f,0x5050, 0,0x504f,0,0x5050, 0x504f,0,0,0x5050, 0,0,0,0x5050,
+    0,0,0x504f,0x5050, 0,0x504f,0,0x5050, 0x504f,0,0,0x5050, 0,0,0,0x5050,
+    0x504f,0x504f,0,0x5050, 0x504f,0,0x504f,0x5050, 0,0x504f,0x504f,0x5050, 0x504f,0x504f,0x504f,0x5050,
+    0x504f,0x504f,0,0x5050, 0x504f,0,0x504f,0x5050, 0,0x504f,0x504f,0x5050, 0x504f,0x504f,0x504f,0x5050,
+    0x504f,0x504f,0,0x5050, 0x504f,0,0x504f,0x5050, 0,0x504f,0x504f,0x5050, 0x504f,0x504f,0x504f,0x5050,
+    0x504f,0x504f,0,0x5050, 0x504f,0,0x504f,0x5050, 0,0x504f,0x504f,0x5050, 0x504f,0x504f,0x504f,0x5050,
+    0x504f,0x504f,0,0x5050, 0x504f,0,0x504f,0x5050, 0,0x504f,0x504f,0x5050, 0x504f,0x504f,0x504f,0x5050,
+    0x504f,0x504f,0,0x5050, 0x504f,0,0x504f,0x5050, 0,0x504f,0x504f,0x5050, 0x504f,0x504f,0x504f,0x5050,
+    0x504f,0x504f,0,0x5050, 0x504f,0,0x504f,0x5050, 0,0x504f,0x504f,0x5050, 0x504f,0x504f,0x504f,0x5050,
+    0x504f,0x504f,0,0x5050, 0x504f,0,0x504f,0x5050, 0,0x504f,0x504f,0x5050, 0x504f,0x504f,0x504f,0x5050,
+    0x00f1,0x00f1,0x00f1,0x5050, 0x01e3,0x01e3,0x01e3,0x5050, 0x03c7,0x03c7,0x03c7,0x5050, 0x04b9,0x04b9,0x04b9,0x5050,
+    0x05fb,0x05fb,0x05fb,0x5050, 0x06ed,0x06ed,0x06ed,0x5050, 0x08d1,0x08d1,0x08d1,0x5050, 0x09c3,0x09c3,0x09c3,0x5050,
+    0x0b05,0x0b05,0x0b05,0x5050, 0x0bf7,0x0bf7,0x0bf7,0x5050, 0x0ce9,0x0ce9,0x0ce9,0x5050, 0x0ecd,0x0ecd,0x0ecd,0x5050,
+    0x0ecd,0x0ecd,0x0ecd,0x5050, 0x1101,0x1101,0x1101,0x5050, 0x11f3,0x11f3,0x11f3,0x5050, 0x13d7,0x13d7,0x13d7,0x5050,
+    0x14c9,0x14c9,0x14c9,0x5050, 0x160b,0x160b,0x160b,0x5050, 0x16fd,0x16fd,0x16fd,0x5050, 0x18e1,0x18e1,0x18e1,0x5050,
+    0x19d3,0x19d3,0x19d3,0x5050, 0x1b15,0x1b15,0x1b15,0x5050, 0x1c07,0x1c07,0x1c07,0x5050, 0x1deb,0x1deb,0x1deb,0x5050,
+    0x1edd,0x1edd,0x1edd,0x5050, 0x1edd,0x1edd,0x1edd,0x5050, 0x2111,0x2111,0x2111,0x5050, 0x2203,0x2203,0x2203,0x5050,
+    0x23e7,0x23e7,0x23e7,0x5050, 0x24d9,0x24d9,0x24d9,0x5050, 0x261b,0x261b,0x261b,0x5050, 0x270d,0x270d,0x270d,0x5050,
+    0x28f1,0x28f1,0x28f1,0x5050, 0x29e3,0x29e3,0x29e3,0x5050, 0x2b25,0x2b25,0x2b25,0x5050, 0x2c17,0x2c17,0x2c17,0x5050,
+    0x2dfb,0x2dfb,0x2dfb,0x5050, 0x2eed,0x2eed,0x2eed,0x5050, 0x3121,0x3121,0x3121,0x5050, 0x3121,0x3121,0x3121,0x5050,
+    0x3213,0x3213,0x3213,0x5050, 0x33f7,0x33f7,0x33f7,0x5050, 0x34e9,0x34e9,0x34e9,0x5050, 0x362b,0x362b,0x362b,0x5050,
+    0x371d,0x371d,0x371d,0x5050, 0x3901,0x3901,0x3901,0x5050, 0x39f3,0x39f3,0x39f3,0x5050, 0x3b35,0x3b35,0x3b35,0x5050,
+    0x3c27,0x3c27,0x3c27,0x5050, 0x3e0b,0x3e0b,0x3e0b,0x5050, 0x3efd,0x3efd,0x3efd,0x5050, 0x4131,0x4131,0x4131,0x5050,
+    0x4131,0x4131,0x4131,0x5050, 0x4315,0x4315,0x4315,0x5050, 0x4407,0x4407,0x4407,0x5050, 0x44f9,0x44f9,0x44f9,0x5050,
+    0x463b,0x463b,0x463b,0x5050, 0x472d,0x472d,0x472d,0x5050, 0x4911,0x4911,0x4911,0x5050, 0x4a03,0x4a03,0x4a03,0x5050,
+    0x4b45,0x4b45,0x4b45,0x5050, 0x4c37,0x4c37,0x4c37,0x5050, 0x4e1b,0x4e1b,0x4e1b,0x5050, 0x4f0d,0x4f0d,0x4f0d,0x5050};
+static const struct bitmap_data testdata_64bppPRGBA = {
+    &GUID_WICPixelFormat64bppPRGBA, 64, (BYTE*)bits_64bppPRGBA, 32, 4, 96.0, 96.0};
+
 static const BYTE bits_64bppRGBA[] = {
     128,0,128,0,128,255,128,255, 128,0,128,255,128,0,128,255, 128,255,128,0,128,0,128,255, 128,0,128,0,128,0,128,255, 128,0,128,0,128,255,128,255, 128,0,128,255,128,0,128,255, 128,255,128,0,128,0,128,255, 128,0,128,0,128,0,128,255,
     128,0,128,0,128,255,128,255, 128,0,128,255,128,0,128,255, 128,255,128,0,128,0,128,255, 128,0,128,0,128,0,128,255, 128,0,128,0,128,255,128,255, 128,0,128,255,128,0,128,255, 128,255,128,0,128,0,128,255, 128,0,128,0,128,0,128,255,
@@ -632,6 +673,39 @@ static const BYTE bits_24bppBGR_gray[] = {
 static const struct bitmap_data testdata_24bppBGR_gray = {
     &GUID_WICPixelFormat24bppBGR, 24, bits_24bppBGR_gray, 32, 2, 96.0, 96.0};
 
+static const BYTE bits_8bppNoAlpha[] = {
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255};
+static const struct bitmap_data testdata_8bppNoAlpha = {
+    &GUID_WICPixelFormat8bppAlpha, 8, bits_8bppNoAlpha, 32, 2, 96.0, 96.0};
+
+static const BYTE bits_8bppAlpha[] = {
+    1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,
+    17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,
+    33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,
+    49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64};
+
+static const struct bitmap_data testdata_8bppAlpha = {
+    &GUID_WICPixelFormat8bppAlpha, 8, bits_8bppAlpha, 32, 2, 96.0, 96.0};
+
+static const BYTE bits_32bppRGBA_1_64[] = {
+    0,0,0,1, 0,0,0,2, 0,0,0,3, 0,0,0,4, 0,0,0,5, 0,0,0,6, 0,0,0,7, 0,0,0,8,
+    0,0,0,9, 0,0,0,10, 0,0,0,11, 0,0,0,12, 0,0,0,13, 0,0,0,14, 0,0,0,15, 0,0,0,16,
+    0,0,0,17, 0,0,0,18, 0,0,0,19, 0,0,0,20, 0,0,0,21, 0,0,0,22, 0,0,0,23, 0,0,0,24,
+    0,0,0,25, 0,0,0,26, 0,0,0,27, 0,0,0,28, 0,0,0,29, 0,0,0,30, 0,0,0,31, 0,0,0,32,
+    0,0,0,33, 0,0,0,34, 0,0,0,35, 0,0,0,36, 0,0,0,37, 0,0,0,38, 0,0,0,39, 0,0,0,40,
+    0,0,0,41, 0,0,0,42, 0,0,0,43, 0,0,0,44, 0,0,0,45, 0,0,0,46, 0,0,0,47, 0,0,0,48,
+    0,0,0,49, 0,0,0,50, 0,0,0,51, 0,0,0,52, 0,0,0,53, 0,0,0,54, 0,0,0,55, 0,0,0,56,
+    0,0,0,57, 0,0,0,58, 0,0,0,59, 0,0,0,60, 0,0,0,61, 0,0,0,62, 0,0,0,63, 0,0,0,64};
+static const struct bitmap_data testdata_32bppRGBA_1_64 = {
+    &GUID_WICPixelFormat32bppRGBA, 32, bits_32bppRGBA_1_64, 32, 2, 96.0, 96.0};
+static const struct bitmap_data testdata_32bppBGRA_1_64 = {
+    &GUID_WICPixelFormat32bppBGRA, 32, bits_32bppRGBA_1_64, 32, 2, 96.0, 96.0};
+static const struct bitmap_data testdata_32bppPBGRA_1_64 = {
+    &GUID_WICPixelFormat32bppPBGRA, 32, bits_32bppRGBA_1_64, 32, 2, 96.0, 96.0};
+
 #define TO_16bppBGRA5551(b,g,r,a) ( \
         ((a >> 7) << 15) | \
         ((r >> 3) << 10) | \
@@ -659,6 +733,26 @@ static const WORD bits_48bppRGB[] = {
 static const struct bitmap_data testdata_48bppRGB = {
     &GUID_WICPixelFormat48bppRGB, 48, (BYTE*)bits_48bppRGB, 3, 2, 96.0, 96.0};
 
+static const WORD bits_64bppRGBA_1[] = {
+    0,0,0xffff,0xffff, 0,0xffff,0,0xffff, 0xffff,0,0,0xffff, 0,0,0,0xffff,
+    0,0,0xffff,0xffff, 0,0xffff,0,0xffff, 0xffff,0,0,0xffff, 0,0,0,0xffff,
+    0,0,0xffff,0xffff, 0,0xffff,0,0xffff, 0xffff,0,0,0xffff, 0,0,0,0xffff,
+    0,0,0xffff,0xffff, 0,0xffff,0,0xffff, 0xffff,0,0,0xffff, 0,0,0,0xffff,
+    0,0,0xffff,0xffff, 0,0xffff,0,0xffff, 0xffff,0,0,0xffff, 0,0,0,0xffff,
+    0,0,0xffff,0xffff, 0,0xffff,0,0xffff, 0xffff,0,0,0xffff, 0,0,0,0xffff,
+    0,0,0xffff,0xffff, 0,0xffff,0,0xffff, 0xffff,0,0,0xffff, 0,0,0,0xffff,
+    0,0,0xffff,0xffff, 0,0xffff,0,0xffff, 0xffff,0,0,0xffff, 0,0,0,0xffff,
+    0xffff,0xffff,0,0xffff, 0xffff,0,0xffff,0xffff, 0,0xffff,0xffff,0xffff, 0xffff,0xffff,0xffff,0xffff,
+    0xffff,0xffff,0,0xffff, 0xffff,0,0xffff,0xffff, 0,0xffff,0xffff,0xffff, 0xffff,0xffff,0xffff,0xffff,
+    0xffff,0xffff,0,0xffff, 0xffff,0,0xffff,0xffff, 0,0xffff,0xffff,0xffff, 0xffff,0xffff,0xffff,0xffff,
+    0xffff,0xffff,0,0xffff, 0xffff,0,0xffff,0xffff, 0,0xffff,0xffff,0xffff, 0xffff,0xffff,0xffff,0xffff,
+    0xffff,0xffff,0,0xffff, 0xffff,0,0xffff,0xffff, 0,0xffff,0xffff,0xffff, 0xffff,0xffff,0xffff,0xffff,
+    0xffff,0xffff,0,0xffff, 0xffff,0,0xffff,0xffff, 0,0xffff,0xffff,0xffff, 0xffff,0xffff,0xffff,0xffff,
+    0xffff,0xffff,0,0xffff, 0xffff,0,0xffff,0xffff, 0,0xffff,0xffff,0xffff, 0xffff,0xffff,0xffff,0xffff,
+    0xffff,0xffff,0,0xffff, 0xffff,0,0xffff,0xffff, 0,0xffff,0xffff,0xffff, 0xffff,0xffff,0xffff,0xffff};
+static const struct bitmap_data testdata_64bppRGBA_1 = {
+    &GUID_WICPixelFormat64bppRGBA, 64, (BYTE*)bits_64bppRGBA_1, 32, 2, 96.0, 96.0};
+
 static const WORD bits_64bppRGBA_2[] = {
     0,0,0,65535, 0,65535,0,65535, 32767,32768,32767,65535,
     65535,65535,65535,65535, 10,10,10,65535, 0,0,10,65535,};
@@ -684,11 +778,23 @@ static const BYTE bits_32bppBGRA_3[] = {
 static const struct bitmap_data testdata_32bppBGRA_3 = {
     &GUID_WICPixelFormat32bppBGRA, 32, bits_32bppBGRA_3, 3, 2, 96.0, 96.0};
 
+static const BYTE bits_32bppBGRA_4[] = {
+    0,0,0,255, 255,255,255,255, 125,125,125,255,
+    255,255,255,255, 125,125,125,255, 0,0,0,255};
+static const struct bitmap_data testdata_32bppBGRA_4 = {
+    &GUID_WICPixelFormat32bppBGRA, 32, bits_32bppBGRA_4, 3, 2, 96.0, 96.0};
+
 static const WORD bits_48bppRGBHalf[] = {
     0,0,0, 0,0x3c00,0, 0x3c00,0,0,
     0,0,0x3c00, 0,0x3290,0, 0x3290,0,0 };
 static const struct bitmap_data testdata_48bppRGBHalf = {
     &GUID_WICPixelFormat48bppRGBHalf, 48, (const BYTE *)bits_48bppRGBHalf, 3, 2, 96.0, 96.0};
+
+static const WORD bits_16bppGrayHalf[] = {
+    0, 0x3c00, 0x3290,
+    0x3c00, 0x3290, 0 };
+static const struct bitmap_data testdata_16bppGrayHalf = {
+    &GUID_WICPixelFormat16bppGrayHalf, 16, (const BYTE *)bits_16bppGrayHalf, 3, 2, 96.0, 96.0};
 
 static const float bits_128bppRGBFloat[] = {
     0.0f,0.0f,0.0f,1.0f, 0.0f,1.0f,0.0f,1.0f, 0.214039f,0.214053f,0.214039f,1.0f,
@@ -702,6 +808,12 @@ static const float bits_128bppRGBFloat_2[] = {
 static const struct bitmap_data testdata_128bppRGBFloat_2 = {
     &GUID_WICPixelFormat128bppRGBFloat, 128, (const BYTE *)bits_128bppRGBFloat_2, 3, 2, 96.0, 96.0};
 
+static const float bits_128bppRGBFloat_3[] = {
+    0.0f,0.0f,0.0f,1.0f, 1.0f,1.0f,1.0f,1.0f, 0.205079f,0.205079f,0.205079f,1.0f,
+    1.0f,1.0f,1.0f,1.0f, 0.205079f,0.205079f,0.205079f,1.0f, 0.0f,0.0f,0.0f,1.0f};
+static const struct bitmap_data testdata_128bppRGBFloat_3 = {
+    &GUID_WICPixelFormat128bppRGBFloat, 128, (const BYTE *)bits_128bppRGBFloat_3, 3, 2, 96.0, 96.0};
+
 static const BYTE bits_24bppBGR_2[] = {
     0,0,0, 0,255,0, 0,0,255,
     255,0,0, 0,125,0, 0,0,125};
@@ -714,6 +826,12 @@ static const BYTE bits_32bppBGRA_2[] = {
 static const struct bitmap_data testdata_32bppBGRA_2 = {
     &GUID_WICPixelFormat32bppBGRA, 32, bits_32bppBGRA_2, 3, 2, 96.0, 96.0};
 
+static const WORD bits_64bppPRGBA_2[] = {
+    0,0,0,0, 0,0x8888,0x0001,0x8888, 0xffff,0,0,0xffff,
+    0,0xffff,0x7d7d,0xffff, 0,0x7d7d,0,0xffff, 0x3efd,0,0,0x8080};
+static const struct bitmap_data testdata_64bppPRGBA_2 = {
+    &GUID_WICPixelFormat64bppPRGBA, 64, (BYTE *)bits_64bppPRGBA_2, 3, 2, 96.0, 96.0};
+
 static const float bits_128bppRGBAFloat[] = {
     0.0f,0.0f,0.0f,1.0f, 0.0f,1.0f,0.0f,1.0f, 1.0f,0.0f,0.0f,1.0f,
     0.0f,0.0f,1.0f,1.0f, 0.0f,0.205079f,0.0f,1.0f, 0.205079f,0.0f,0.0f,1.0f};
@@ -725,6 +843,18 @@ static const float bits_128bppRGBAFloat_2[] = {
     0.0f,0.0f,1.0f,0.0f, 0.0f,0.205079f,0.0f,1.0f, 0.205079f,0.0f,0.0f,0.5019f};
 static const struct bitmap_data testdata_128bppRGBAFloat_2 = {
     &GUID_WICPixelFormat128bppRGBAFloat, 128, (const BYTE *)bits_128bppRGBAFloat_2, 3, 2, 96.0, 96.0};
+
+static const float bits_128bppRGBAFloat_3[] = {
+    0.0f,0.0f,0.0f,0.0f, 0.0f,1.0f,0.000002f,0.533333f, 1.0f,0.0f,0.0f,1.0f,
+    0.0f,1.0f,0.205079f,1.0f, 0.0f,0.205079f,0.0f,1.0f, 0.205065f,0.0f,0.0f,0.501961f};
+static const struct bitmap_data testdata_128bppRGBAFloat_3 = {
+    &GUID_WICPixelFormat128bppRGBAFloat, 128, (const BYTE *)bits_128bppRGBAFloat_3, 3, 2, 96.0, 96.0};
+
+static const float bits_128bppPRGBAFloat[] = {
+    0.0f,0.0f,0.0f,0.0f, 0.0f,0.533333f,0.000001f,0.533333, 1.0f,0.0f,0.0f,1.0f,
+    0.0f,1.0f,0.205079f,1.0f, 0.0f,0.205079f,0.0f,1.0f, 0.102935f,0.0f,0.0f,0.501961f};
+static const struct bitmap_data testdata_128bppPRGBAFloat = {
+    &GUID_WICPixelFormat128bppPRGBAFloat, 128, (const BYTE *)bits_128bppPRGBAFloat, 3, 2, 96.0, 96.0};
 
 static void test_conversion(const struct bitmap_data *src, const struct bitmap_data *dst, const char *name, BOOL todo)
 {
@@ -812,37 +942,37 @@ static void test_can_convert(void)
     td[] =
     {
         {WIC_PIXEL_FORMAT(Undefined)},
-        {WIC_PIXEL_FORMAT(1bppIndexed), TRUE, TRUE, 35},
+        {WIC_PIXEL_FORMAT(1bppIndexed), TRUE, TRUE, 33},
         {WIC_PIXEL_FORMAT(2bppIndexed), TRUE, TRUE, 35},
         {WIC_PIXEL_FORMAT(4bppIndexed), TRUE, TRUE, 35},
-        {WIC_PIXEL_FORMAT(8bppIndexed), TRUE, TRUE, 26},
+        {WIC_PIXEL_FORMAT(8bppIndexed), TRUE, TRUE, 11},
         {WIC_PIXEL_FORMAT(BlackWhite), TRUE, TRUE, 35},
         {WIC_PIXEL_FORMAT(2bppGray), TRUE, TRUE, 35},
         {WIC_PIXEL_FORMAT(4bppGray), TRUE, TRUE, 35},
-        {WIC_PIXEL_FORMAT(8bppGray), TRUE, TRUE, 26},
+        {WIC_PIXEL_FORMAT(8bppGray), TRUE, TRUE, 11},
         {WIC_PIXEL_FORMAT(16bppGray), TRUE, TRUE, 35},
 
-        {WIC_PIXEL_FORMAT(8bppAlpha), TRUE, TRUE, 35, TRUE},
+        {WIC_PIXEL_FORMAT(8bppAlpha), TRUE, TRUE, 11},
 
         {WIC_PIXEL_FORMAT(16bppBGR555), TRUE, TRUE, 35},
         {WIC_PIXEL_FORMAT(16bppBGR565), TRUE, TRUE, 35},
         {WIC_PIXEL_FORMAT(16bppBGRA5551), TRUE, TRUE, 33, TRUE},
-        {WIC_PIXEL_FORMAT(24bppBGR), TRUE, TRUE, 27},
-        {WIC_PIXEL_FORMAT(24bppRGB), TRUE, TRUE, 30},
-        {WIC_PIXEL_FORMAT(32bppBGR), TRUE, TRUE, 13},
-        {WIC_PIXEL_FORMAT(32bppBGRA), TRUE, TRUE, 13},
-        {WIC_PIXEL_FORMAT(32bppPBGRA), TRUE, TRUE, 13},
+        {WIC_PIXEL_FORMAT(24bppBGR), TRUE, TRUE, 11},
+        {WIC_PIXEL_FORMAT(24bppRGB), TRUE, TRUE, 29},
+        {WIC_PIXEL_FORMAT(32bppBGR), TRUE, TRUE, 12},
+        {WIC_PIXEL_FORMAT(32bppBGRA), TRUE, TRUE, 12},
+        {WIC_PIXEL_FORMAT(32bppPBGRA), TRUE, TRUE, 12},
         {WIC_PIXEL_FORMAT(32bppRGB), TRUE, TRUE, 11, TRUE},
         {WIC_PIXEL_FORMAT(32bppRGBA), TRUE, TRUE, 11, TRUE},
         {WIC_PIXEL_FORMAT(32bppPRGBA), TRUE, TRUE, 11, TRUE},
-        {WIC_PIXEL_FORMAT(32bppGrayFloat), TRUE, TRUE, 12},
+        {WIC_PIXEL_FORMAT(32bppGrayFloat), TRUE, TRUE, 11},
 
         {WIC_PIXEL_FORMAT(48bppRGB), TRUE, TRUE, 35},
         {WIC_PIXEL_FORMAT(48bppBGR), TRUE, TRUE, 35, TRUE},
         {WIC_PIXEL_FORMAT(64bppRGB), TRUE, TRUE, 35, TRUE},
-        {WIC_PIXEL_FORMAT(64bppRGBA), TRUE, TRUE, 33},
+        {WIC_PIXEL_FORMAT(64bppRGBA), TRUE, TRUE, 31},
         {WIC_PIXEL_FORMAT(64bppBGRA), TRUE, TRUE, 35, TRUE},
-        {WIC_PIXEL_FORMAT(64bppPRGBA), TRUE, TRUE, 35},
+        {WIC_PIXEL_FORMAT(64bppPRGBA), TRUE, TRUE, 32},
         {WIC_PIXEL_FORMAT(64bppPBGRA), TRUE, TRUE, 35, TRUE},
 
         {WIC_PIXEL_FORMAT(16bppGrayFixedPoint)},
@@ -851,8 +981,8 @@ static void test_can_convert(void)
         {WIC_PIXEL_FORMAT(48bppBGRFixedPoint)},
         {WIC_PIXEL_FORMAT(96bppRGBFixedPoint)},
         {WIC_PIXEL_FORMAT(96bppRGBFloat), TRUE, TRUE, 35, TRUE},
-        {WIC_PIXEL_FORMAT(128bppRGBAFloat), TRUE, TRUE, 33},
-        {WIC_PIXEL_FORMAT(128bppPRGBAFloat), TRUE, TRUE, 35},
+        {WIC_PIXEL_FORMAT(128bppRGBAFloat), TRUE, TRUE, 32},
+        {WIC_PIXEL_FORMAT(128bppPRGBAFloat), TRUE, TRUE, 33},
         {WIC_PIXEL_FORMAT(128bppRGBFloat), TRUE, TRUE, 33},
 
         {WIC_PIXEL_FORMAT(32bppCMYK)},
@@ -961,7 +1091,7 @@ static void test_can_convert(void)
         }
 
         todo_wine_if (td[j].dst_todo_count == todo_count && todo_count != 0)
-        ok(todo_count == 0 || broken(todo_count == 35 || todo_count == 11 || todo_count == 4 || todo_count == 1),
+        ok(todo_count == 0 || broken(todo_count == 31 || todo_count == 11 || todo_count == 4 || todo_count == 1),
             "CanConvert missing %d expected source formats to destination format %s.\n",
             todo_count, td[j].name);
     }
@@ -2158,7 +2288,7 @@ static void test_converter_8bppIndexed(void)
     hr = IWICFormatConverter_Initialize(converter, &src_obj->IWICBitmapSource_iface,
                                         &GUID_WICPixelFormat1bppIndexed, WICBitmapDitherTypeNone,
                                         NULL, 0.0, WICBitmapPaletteTypeMedianCut);
-    todo_wine ok(hr == S_OK, "unexpected error %#lx\n", hr);
+    ok(hr == S_OK, "unexpected error %#lx\n", hr);
     IWICFormatConverter_Release(converter);
 
     hr = IWICImagingFactory_CreateFormatConverter(factory, &converter);
@@ -2166,7 +2296,7 @@ static void test_converter_8bppIndexed(void)
     hr = IWICFormatConverter_Initialize(converter, &src_obj->IWICBitmapSource_iface,
                                         &GUID_WICPixelFormat1bppIndexed, WICBitmapDitherTypeNone,
                                         NULL, 0.0, WICBitmapPaletteTypeFixedBW);
-    todo_wine ok(hr == S_OK, "unexpected error %#lx\n", hr);
+    ok(hr == S_OK, "unexpected error %#lx\n", hr);
     IWICFormatConverter_Release(converter);
 
     hr = IWICImagingFactory_CreateFormatConverter(factory, &converter);
@@ -2305,11 +2435,17 @@ START_TEST(converter)
     test_conversion(&testdata_24bppRGB, &testdata_4bppIndexed, "24bppRGB -> 4bppIndexed", TRUE);
     test_conversion(&testdata_24bppRGB, &testdata_8bppIndexed, "24bppRGB -> 8bppIndexed", FALSE);
 
+    test_conversion(&testdata_BlackWhite, &testdata_1bppIndexed, "BlackWhite -> 1bppIndexed", FALSE);
     test_conversion(&testdata_BlackWhite, &testdata_8bppIndexed_BW, "BlackWhite -> 8bppIndexed", FALSE);
     test_conversion(&testdata_BlackWhite, &testdata_24bppBGR_BW, "BlackWhite -> 24bppBGR", FALSE);
-    test_conversion(&testdata_1bppIndexed, &testdata_8bppIndexed_BW, "1bppIndexed -> 8bppIndexed", TRUE);
-    test_conversion(&testdata_2bppIndexed, &testdata_8bppIndexed_4colors, "2bppIndexed -> 8bppIndexed", TRUE);
-    test_conversion(&testdata_4bppIndexed, &testdata_8bppIndexed, "4bppIndexed -> 8bppIndexed", TRUE);
+    test_conversion(&testdata_1bppIndexed, &testdata_BlackWhite, "1bppIndexed -> BlackWhite", FALSE);
+    test_conversion(&testdata_24bppBGR_BW, &testdata_BlackWhite, "24bppBGR -> BlackWhite", FALSE);
+    test_conversion(&testdata_1bppIndexed, &testdata_8bppIndexed_BW, "1bppIndexed -> 8bppIndexed", FALSE);
+    test_conversion(&testdata_2bppIndexed, &testdata_8bppIndexed_4colors, "2bppIndexed -> 8bppIndexed", FALSE);
+    test_conversion(&testdata_4bppIndexed, &testdata_8bppIndexed, "4bppIndexed -> 8bppIndexed", FALSE);
+
+    test_conversion(&testdata_8bppIndexed, &testdata_24bppRGB, "8bppIndexed -> 24bppRGB", FALSE);
+    test_conversion(&testdata_8bppIndexed, &testdata_24bppBGR, "8bppIndexed -> 24bppBGR", FALSE);
 
     test_conversion(&testdata_32bppBGRA, &testdata_32bppBGR, "BGRA -> BGR", FALSE);
     test_conversion(&testdata_32bppBGR, &testdata_32bppBGRA, "BGR -> BGRA", FALSE);
@@ -2318,6 +2454,7 @@ START_TEST(converter)
 
     test_conversion(&testdata_32bppRGBA, &testdata_32bppRGB, "RGBA -> RGB", FALSE);
     test_conversion(&testdata_32bppRGB, &testdata_32bppRGBA, "RGB -> RGBA", FALSE);
+    test_conversion(&testdata_32bppRGB, &testdata_32bppBGRA, "RGB -> BGRA", FALSE);
     test_conversion(&testdata_32bppRGBA, &testdata_32bppRGBA, "RGBA -> RGBA", FALSE);
     test_conversion(&testdata_32bppRGBA80, &testdata_32bppPRGBA, "RGBA -> PRGBA", FALSE);
 
@@ -2346,17 +2483,37 @@ START_TEST(converter)
     test_conversion(&testdata_32bppGrayFloat, &testdata_24bppBGR_gray, "32bppGrayFloat -> 24bppBGR gray", FALSE);
     test_conversion(&testdata_32bppGrayFloat, &testdata_8bppGray, "32bppGrayFloat -> 8bppGray", FALSE);
     test_conversion(&testdata_32bppBGRA, &testdata_16bppBGRA5551, "32bppBGRA -> 16bppBGRA5551", FALSE);
+
+    test_conversion(&testdata_24bppBGR, &testdata_64bppRGBA_1, "24bppBGR -> 64bppRGBA", FALSE);
+    test_conversion(&testdata_32bppRGBA, &testdata_64bppRGBA_1, "32bppRGBA -> 64bppRGBA", FALSE);
+    test_conversion(&testdata_32bppBGRA, &testdata_64bppRGBA_1, "32bppBGRA -> 64bppRGBA", FALSE);
     test_conversion(&testdata_48bppRGB, &testdata_64bppRGBA_2, "48bppRGB -> 64bppRGBA", FALSE);
+
+    test_conversion(&testdata_32bppPBGRA, &testdata_64bppPRGBA, "32bppPBGRA -> 64bppPRGBA", FALSE);
+    test_conversion(&testdata_32bppBGRA80, &testdata_64bppPRGBA, "32bppBGRA -> 64bppPRGBA", FALSE);
 
     test_conversion(&testdata_48bppRGB, &testdata_128bppRGBFloat, "48bppRGB -> 128bppRGBFloat", FALSE);
     test_conversion(&testdata_24bppBGR_2, &testdata_128bppRGBAFloat, "24bppBGR -> 128bppRGBAFloat", FALSE);
     test_conversion(&testdata_32bppBGRA_2, &testdata_128bppRGBAFloat_2, "32bppBGRA -> 128bppRGBAFloat", FALSE);
+    test_conversion(&testdata_64bppPRGBA_2, &testdata_128bppRGBAFloat_3, "64bppPRGBA -> 128bppRGBAFloat", FALSE);
     test_conversion(&testdata_96bppRGBFloat, &testdata_128bppRGBFloat, "96bppRGBFloat -> 128bppRGBFloat", FALSE);
     test_conversion(&testdata_96bppRGBFloat_2, &testdata_32bppBGRA_3, "96bppRGBFloat -> 32bppBGRA", FALSE);
     test_conversion(&testdata_128bppRGBAFloat_2, &testdata_32bppBGRA_2, "128bppRGBAFloat -> 32bppBGRA", FALSE);
 
+    test_conversion(&testdata_64bppPRGBA_2, &testdata_128bppPRGBAFloat, "64bppPRGBA -> 128bppPRGBAFloat", FALSE);
+
     test_conversion(&testdata_48bppRGBHalf, &testdata_32bppBGRA_3, "48bppRGBHalf -> 32bppBGRA", FALSE);
     test_conversion(&testdata_48bppRGBHalf, &testdata_128bppRGBFloat_2, "48bppRGBHalf -> 128bppRGBFloat", FALSE);
+
+    test_conversion(&testdata_16bppGrayHalf, &testdata_32bppBGRA_4, "16bppGrayHalf -> 32bppBGRA", FALSE);
+    test_conversion(&testdata_16bppGrayHalf, &testdata_128bppRGBFloat_3, "16bppGrayHalf -> 128bppRGBFloat", FALSE);
+
+    test_conversion(&testdata_8bppGray, &testdata_8bppNoAlpha, "8bppGray -> 8bppAlpha", FALSE);
+    test_conversion(&testdata_24bppRGB, &testdata_8bppNoAlpha, "24bppRGB -> 8bppAlpha", FALSE);
+    test_conversion(&testdata_32bppRGB, &testdata_8bppNoAlpha, "32bppRGB -> 8bppAlpha", FALSE);
+    test_conversion(&testdata_32bppRGBA_1_64, &testdata_8bppAlpha, "32bppRGBA -> 8bppAlpha", FALSE);
+    test_conversion(&testdata_32bppBGRA_1_64, &testdata_8bppAlpha, "32bppBGRA -> 8bppAlpha", FALSE);
+    test_conversion(&testdata_32bppPBGRA_1_64, &testdata_8bppAlpha, "32bppPBGRA -> 8bppAlpha", FALSE);
 
     test_invalid_conversion();
     test_default_converter();

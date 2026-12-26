@@ -36,35 +36,39 @@ struct device_desc
     UINT vid;
     UINT pid;
     UINT version;
-    UINT input;
-    UINT uid;
+    UINT interface;
+    UINT bus_type;
+    UINT bus_id; /* USB: class << 16 | subclass << 8 | protocol, -1 when unset */
     BOOL is_gamepad;
     BOOL is_hidraw;
-    BOOL is_bluetooth;
+
+    WCHAR parent[MAX_PATH]; /* backend specific string uniquely identifying the device parent */
+    UINT index;             /* index in the parent child devices, (hint only, in case of collisions) */
 
     WCHAR manufacturer[MAX_PATH];
     WCHAR product[MAX_PATH];
     WCHAR serialnumber[MAX_PATH];
 };
 
-struct sdl_bus_options
+struct device_options
 {
-    BOOL split_controllers;
-    BOOL map_controllers;
-    /* freed after bus_init */
-    UINT mappings_count;
-    char **mappings;
+    struct list entry;
+    UINT vid;
+    UINT pid;
+    INT hidraw;
 };
 
-struct udev_bus_options
+struct bus_options
 {
+    BOOL disable_sdl;
     BOOL disable_hidraw;
     BOOL disable_input;
     BOOL disable_udevd;
-};
-
-struct iohid_bus_options
-{
+    BOOL split_controllers;
+    BOOL map_controllers;
+    UINT mappings_count;
+    struct list devices;
+    char **mappings;
 };
 
 enum bus_event_type
@@ -73,6 +77,14 @@ enum bus_event_type
     BUS_EVENT_TYPE_DEVICE_REMOVED,
     BUS_EVENT_TYPE_DEVICE_CREATED,
     BUS_EVENT_TYPE_INPUT_REPORT,
+};
+
+enum bus_type
+{
+    BUS_TYPE_UNKNOWN,
+    BUS_TYPE_USB,
+    BUS_TYPE_BLUETOOTH,
+    BUS_TYPE_COUNT,
 };
 
 struct bus_event
@@ -153,9 +165,9 @@ enum unix_funcs
 static inline const char *debugstr_device_desc(struct device_desc *desc)
 {
     if (!desc) return "(null)";
-    return wine_dbg_sprintf("{vid %04x, pid %04x, version %04x, input %d, uid %08x, is_gamepad %u, is_hidraw %u, is_bluetooth %u}",
-                            desc->vid, desc->pid, desc->version, desc->input, desc->uid,
-                            desc->is_gamepad, desc->is_hidraw, desc->is_bluetooth);
+    return wine_dbg_sprintf("{vid %04x, pid %04x, version %04x, interface %d, index %08x, is_gamepad %u, is_hidraw %u, bus_type %u, bus_id %08x}",
+                            desc->vid, desc->pid, desc->version, desc->interface, desc->index,
+                            desc->is_gamepad, desc->is_hidraw, desc->bus_type, desc->bus_id);
 }
 
 static inline BOOL is_xbox_gamepad(WORD vid, WORD pid)

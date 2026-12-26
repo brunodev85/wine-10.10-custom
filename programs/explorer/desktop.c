@@ -922,7 +922,7 @@ static BOOL get_default_enable_shell( const WCHAR *name )
     DWORD size = sizeof(result);
 
     /* For the magic desktop name "shell" return TRUE */
-    if (!lstrcmpiW( name, L"shell" )) return TRUE;    
+    if (!lstrcmpiW( name, L"shell" )) return TRUE;
 
     /* @@ Wine registry key: HKCU\Software\Wine\Explorer\Desktops */
     if (!RegOpenKeyW( HKEY_CURRENT_USER, L"Software\\Wine\\Explorer\\Desktops", &hkey ))

@@ -67,10 +67,7 @@
 #include "commctrl.h"
 #include "winerror.h"
 #include "winreg.h"
-#define NO_SHLWAPI_STREAM
-#include "shlwapi.h"
 #include "comctl32.h"
-#include "uxtheme.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(commctrl);
@@ -94,43 +91,81 @@ static const WORD wPattern55AA[] =
 
 static const WCHAR strCC32SubclassInfo[] = L"CC32SubclassInfo";
 
-static void unregister_versioned_classes(void)
+static const struct
 {
-#define VERSION "6.0.2600.2982!"
-    static const char *classes[] =
+    const WCHAR *nameW;
+    void (*fn_register)(void);
+}
+classes[] =
+{
+#if __WINE_COMCTL32_VERSION == 6
+    {L"Button", BUTTON_Register},
+    {L"ComboBox", COMBO_Register},
+    {L"ComboBoxEx32", COMBOEX_Register},
+    {L"ComboLBox", COMBOLBOX_Register},
+    {L"Edit", EDIT_Register},
+    {L"ListBox", LISTBOX_Register},
+    {L"msctls_hotkey32", HOTKEY_Register},
+    {L"msctls_progress32", PROGRESS_Register},
+    {L"msctls_statusbar32", STATUS_Register},
+    {L"msctls_trackbar32", TRACKBAR_Register},
+    {L"msctls_updown32", UPDOWN_Register},
+    {L"NativeFontCtl", NATIVEFONT_Register},
+    {L"ReBarWindow32", REBAR_Register},
+    {L"Static", STATIC_Register},
+    {L"SysAnimate32", ANIMATE_Register},
+    {L"SysDateTimePick32", DATETIME_Register},
+    {L"SysHeader32", HEADER_Register},
+    {L"SysIPAddress32", IPADDRESS_Register},
+    {L"SysLink", SYSLINK_Register},
+    {L"SysListView32", LISTVIEW_Register},
+    {L"SysMonthCal32", MONTHCAL_Register},
+    {L"SysPager", PAGER_Register},
+    {L"SysTabControl32", TAB_Register},
+    {L"SysTreeView32", TREEVIEW_Register},
+    {L"ToolbarWindow32", TOOLBAR_Register},
+    {L"tooltips_class32", TOOLTIPS_Register},
+#else
+    {L"ComboBoxEx32", COMBOEX_Register},
+    {L"msctls_hotkey32", HOTKEY_Register},
+    {L"msctls_progress32", PROGRESS_Register},
+    {L"msctls_statusbar32", STATUS_Register},
+    {L"msctls_trackbar32", TRACKBAR_Register},
+    {L"msctls_updown32", UPDOWN_Register},
+    {L"NativeFontCtl", NATIVEFONT_Register},
+    {L"ReBarWindow32", REBAR_Register},
+    {L"SysAnimate32", ANIMATE_Register},
+    {L"SysDateTimePick32", DATETIME_Register},
+    {L"SysHeader32", HEADER_Register},
+    {L"SysIPAddress32", IPADDRESS_Register},
+    {L"SysListView32", LISTVIEW_Register},
+    {L"SysMonthCal32", MONTHCAL_Register},
+    {L"SysPager", PAGER_Register},
+    {L"SysTabControl32", TAB_Register},
+    {L"SysTreeView32", TREEVIEW_Register},
+    {L"ToolbarWindow32", TOOLBAR_Register},
+    {L"tooltips_class32", TOOLTIPS_Register},
+#endif /* __WINE_COMCTL32_VERSION == 6 */
+};
+
+static void unregister_classes(void)
+{
+    for (unsigned int i = 0; i < ARRAY_SIZE(classes); i++)
     {
-        VERSION WC_BUTTONA,
-        VERSION WC_COMBOBOXA,
-        VERSION "ComboLBox",
-        VERSION WC_EDITA,
-        VERSION WC_LISTBOXA,
-        VERSION WC_STATICA,
-    };
-    int i;
+#if __WINE_COMCTL32_VERSION == 6
+        WCHAR versioned_class[40];
 
-    for (i = 0; i < ARRAY_SIZE(classes); i++)
-        UnregisterClassA(classes[i], NULL);
-
-#undef VERSION
+        wcscpy(versioned_class, L"6.0.2600.2982!");
+        wcscat(versioned_class, classes[i].nameW);
+        UnregisterClassW(versioned_class, NULL);
+#else
+        UnregisterClassW(classes[i].nameW, NULL);
+#endif
+    }
 }
 
-BOOL WINAPI RegisterClassNameW(const WCHAR *class)
+BOOLEAN WINAPI RegisterClassNameW(const WCHAR *class)
 {
-    static const struct
-    {
-        const WCHAR nameW[16];
-        void (*fn_register)(void);
-    }
-    classes[] =
-    {
-        { L"Button",    BUTTON_Register },
-        { L"ComboBox",  COMBO_Register },
-        { L"ComboLBox", COMBOLBOX_Register },
-        { L"Edit",      EDIT_Register },
-        { L"ListBox",   LISTBOX_Register },
-        { L"Static",    STATIC_Register },
-    };
-
     int min = 0, max = ARRAY_SIZE(classes) - 1;
 
     while (min <= max)
@@ -183,58 +218,13 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
 
 	    /* Get all the colors at DLL load */
 	    COMCTL32_RefreshSysColors();
-
-            /* like comctl32 5.82+ register all the common control classes */
-            ANIMATE_Register ();
-            COMBOEX_Register ();
-            DATETIME_Register ();
-            FLATSB_Register ();
-            HEADER_Register ();
-            HOTKEY_Register ();
-            IPADDRESS_Register ();
-            LISTVIEW_Register ();
-            MONTHCAL_Register ();
-            NATIVEFONT_Register ();
-            PAGER_Register ();
-            PROGRESS_Register ();
-            REBAR_Register ();
-            STATUS_Register ();
-            SYSLINK_Register ();
-            TAB_Register ();
-            TOOLBAR_Register ();
-            TOOLTIPS_Register ();
-            TRACKBAR_Register ();
-            TREEVIEW_Register ();
-            UPDOWN_Register ();
             break;
 
 	case DLL_PROCESS_DETACH:
             if (lpvReserved) break;
 
             /* unregister all common control classes */
-            ANIMATE_Unregister ();
-            COMBOEX_Unregister ();
-            DATETIME_Unregister ();
-            FLATSB_Unregister ();
-            HEADER_Unregister ();
-            HOTKEY_Unregister ();
-            IPADDRESS_Unregister ();
-            LISTVIEW_Unregister ();
-            MONTHCAL_Unregister ();
-            NATIVEFONT_Unregister ();
-            PAGER_Unregister ();
-            PROGRESS_Unregister ();
-            REBAR_Unregister ();
-            STATUS_Unregister ();
-            SYSLINK_Unregister ();
-            TAB_Unregister ();
-            TOOLBAR_Unregister ();
-            TOOLTIPS_Unregister ();
-            TRACKBAR_Unregister ();
-            TREEVIEW_Unregister ();
-            UPDOWN_Unregister ();
-
-            unregister_versioned_classes ();
+            unregister_classes ();
 
             /* delete local pattern brush */
             DeleteObject (COMCTL32_hPattern55AABrush);
@@ -945,40 +935,7 @@ CreateToolbar (HWND hwnd, DWORD style, UINT wID, INT nBitmaps,
 }
 
 
-/***********************************************************************
- * DllGetVersion [COMCTL32.@]
- *
- * Retrieves version information of the 'COMCTL32.DLL'
- *
- * PARAMS
- *     pdvi [O] pointer to version information structure.
- *
- * RETURNS
- *     Success: S_OK
- *     Failure: E_INVALIDARG
- *
- * NOTES
- *     Returns version of a comctl32.dll from IE4.01 SP1.
- */
-
-HRESULT WINAPI DllGetVersion (DLLVERSIONINFO *pdvi)
-{
-    if (pdvi->cbSize != sizeof(DLLVERSIONINFO)) {
-        WARN("wrong DLLVERSIONINFO size from app\n");
-	return E_INVALIDARG;
-    }
-
-    pdvi->dwMajorVersion = COMCTL32_VERSION;
-    pdvi->dwMinorVersion = COMCTL32_VERSION_MINOR;
-    pdvi->dwBuildNumber = 2919;
-    pdvi->dwPlatformID = 6304;
-
-    TRACE("%lu.%lu.%lu.%lu\n", pdvi->dwMajorVersion, pdvi->dwMinorVersion,
-            pdvi->dwBuildNumber, pdvi->dwPlatformID);
-
-    return S_OK;
-}
-
+#if __WINE_COMCTL32_VERSION == 6
 /***********************************************************************
  *		DllInstall (COMCTL32.@)
  *
@@ -993,6 +950,7 @@ HRESULT WINAPI DllInstall(BOOL bInstall, LPCWSTR cmdline)
     TRACE("(%u, %s): stub\n", bInstall, debugstr_w(cmdline));
     return S_OK;
 }
+#endif /* __WINE_COMCTL32_VERSION == 6 */
 
 /***********************************************************************
  * _TrackMouseEvent [COMCTL32.@]
@@ -1652,6 +1610,7 @@ LRESULT WINAPI SetPathWordBreakProc(HWND hwnd, BOOL bSet)
         (LPARAM)(bSet ? PathWordBreakProc : NULL));
 }
 
+#if __WINE_COMCTL32_VERSION == 6
 /***********************************************************************
  * DrawShadowText [COMCTL32.@]
  *
@@ -1733,6 +1692,7 @@ HRESULT WINAPI LoadIconMetric(HINSTANCE hinst, const WCHAR *name, int size, HICO
 
     return LoadIconWithScaleDown(hinst, name, cx, cy, icon);
 }
+#endif /* __WINE_COMCTL32_VERSION == 6 */
 
 static const WCHAR strMRUList[] = L"MRUList";
 
@@ -3127,4 +3087,135 @@ LRESULT COMCTL32_forward_notify_to_ansi_window(HWND hwnd_notify, NMHDR *hdr, WCH
     }
     /* Other notifications, no need to convert */
     return SendMessageW(hwnd_notify, WM_NOTIFY, hdr->idFrom, (LPARAM)hdr);
+}
+
+void COMCTL32_OpenThemeForWindow(HWND hwnd, const WCHAR *theme_class)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    OpenThemeData(hwnd, theme_class);
+#endif
+}
+
+void COMCTL32_CloseThemeForWindow(HWND hwnd)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    CloseThemeData(GetWindowTheme(hwnd));
+#endif
+}
+
+/* A helper to handle CCM_SETVERSION messages */
+LRESULT COMCTL32_SetVersion(INT *current_version, INT new_version)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    return *current_version;
+#else
+    INT old_version;
+
+    if (new_version > 5)
+        return -1;
+
+    old_version = *current_version;
+    *current_version = new_version;
+    return old_version;
+#endif
+}
+
+/* A helper to handle WM_THEMECHANGED messages */
+LRESULT COMCTL32_ThemeChanged(HWND hwnd, const WCHAR *theme_class, BOOL invalidate, BOOL erase)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    if (theme_class)
+    {
+        COMCTL32_CloseThemeForWindow(hwnd);
+        COMCTL32_OpenThemeForWindow(hwnd, theme_class);
+    }
+
+    if (invalidate)
+        InvalidateRect(hwnd, NULL, erase);
+    return 0;
+#else
+    return DefWindowProcW(hwnd, WM_THEMECHANGED, 0, 0);
+#endif
+}
+
+/* A helper to handle WM_NCPAINT messages
+ *
+ * If theme_class is specified, open the specified theme class. Otherwise, get the theme class from
+ * the window.
+ */
+LRESULT COMCTL32_NCPaint(HWND hwnd, WPARAM wp, LPARAM lp, const WCHAR *theme_class)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    HRGN region = (HRGN)wp, clipRgn;
+    INT cxEdge, cyEdge;
+    HTHEME theme;
+    LONG exStyle;
+    HDC dc;
+    RECT r;
+
+    exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    if (!(exStyle & WS_EX_CLIENTEDGE))
+        return DefWindowProcW(hwnd, WM_NCPAINT, wp, lp);
+
+    if (theme_class)
+        theme = OpenThemeDataForDpi(NULL, theme_class, GetDpiForWindow(hwnd));
+    else
+        theme = GetWindowTheme(hwnd);
+    if (!theme)
+        return DefWindowProcW(hwnd, WM_NCPAINT, wp, lp);
+
+    cxEdge = GetSystemMetrics(SM_CXEDGE);
+    cyEdge = GetSystemMetrics(SM_CYEDGE);
+    GetWindowRect(hwnd, &r);
+
+    /* New clipping region passed to default proc to exclude border */
+    clipRgn = CreateRectRgn(r.left + cxEdge, r.top + cyEdge, r.right - cxEdge, r.bottom - cyEdge);
+    if (region != (HRGN)1)
+        CombineRgn(clipRgn, clipRgn, region, RGN_AND);
+    OffsetRect(&r, -r.left, -r.top);
+
+    dc = GetDCEx(hwnd, region, DCX_WINDOW | DCX_INTERSECTRGN);
+    if (IsThemeBackgroundPartiallyTransparent(theme, 0, 0))
+        DrawThemeParentBackground(hwnd, dc, &r);
+    DrawThemeBackground(theme, dc, 0, 0, &r, 0);
+    ReleaseDC(hwnd, dc);
+    if (theme_class)
+        CloseThemeData(theme);
+
+    /* Call default proc to get the scrollbars etc. also painted */
+    DefWindowProcW(hwnd, WM_NCPAINT, (WPARAM)clipRgn, 0);
+    DeleteObject(clipRgn);
+    return 0;
+#else
+    return DefWindowProcW(hwnd, WM_NCPAINT, wp, lp);
+#endif
+}
+
+BOOL COMCTL32_IsThemed(HWND hwnd)
+{
+#if __WINE_COMCTL32_VERSION == 6
+    return !!GetWindowTheme(hwnd);
+#else
+    return FALSE;
+#endif
+}
+
+HRGN set_control_clipping( HDC hdc, const RECT *rect )
+{
+    RECT rc = *rect;
+    HRGN hrgn = CreateRectRgn( 0, 0, 0, 0 );
+
+    if (GetClipRgn( hdc, hrgn ) != 1)
+    {
+        DeleteObject( hrgn );
+        hrgn = 0;
+    }
+    DPtoLP( hdc, (POINT *)&rc, 2 );
+    if (GetLayout( hdc ) & LAYOUT_RTL)  /* compensate for the shifting done by IntersectClipRect */
+    {
+        rc.left++;
+        rc.right++;
+    }
+    IntersectClipRect( hdc, rc.left, rc.top, rc.right, rc.bottom );
+    return hrgn;
 }

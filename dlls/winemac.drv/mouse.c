@@ -25,10 +25,7 @@
 #endif
 
 #include "config.h"
-
-#define OEMRESOURCE
 #include "macdrv.h"
-#include "wine/server.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(cursor);
 
@@ -122,33 +119,16 @@ static const CFStringRef cocoa_cursor_names[] =
 
 
 /***********************************************************************
- *              send_mouse_input
+ *              macdrv_send_mouse_input
  *
- * Update the various window states on a mouse event.
+ * Send mouse input directly to win32u.
  */
-static void send_mouse_input(HWND hwnd, macdrv_window cocoa_window, UINT flags, int x, int y,
-                             DWORD mouse_data, BOOL drag, unsigned long time)
+void macdrv_send_mouse_input(HWND hwnd, UINT flags, int x, int y,
+                             DWORD mouse_data, unsigned long time, const struct raw_mouse *raw)
 {
     INPUT input;
-    HWND top_level_hwnd;
 
-    top_level_hwnd = NtUserGetAncestor(hwnd, GA_ROOT);
-
-    if ((flags & MOUSEEVENTF_MOVE) && (flags & MOUSEEVENTF_ABSOLUTE) && !drag &&
-        cocoa_window != macdrv_thread_data()->capture_window)
-    {
-        /* update the wine server Z-order */
-        SERVER_START_REQ(update_window_zorder)
-        {
-            req->window      = wine_server_user_handle(top_level_hwnd);
-            req->rect.left   = x;
-            req->rect.top    = y;
-            req->rect.right  = x + 1;
-            req->rect.bottom = y + 1;
-            wine_server_call(req);
-        }
-        SERVER_END_REQ;
-    }
+    if (flags & MOUSEEVENTF_ABSOLUTE || x || y) flags |= MOUSEEVENTF_MOVE;
 
     input.type              = INPUT_MOUSE;
     input.mi.dx             = x;
@@ -158,7 +138,8 @@ static void send_mouse_input(HWND hwnd, macdrv_window cocoa_window, UINT flags, 
     input.mi.time           = time;
     input.mi.dwExtraInfo    = 0;
 
-    NtUserSendHardwareInput(top_level_hwnd, 0, &input, 0);
+    NtUserSendHardwareInput(hwnd, macdrv_gcmouse_input_active() ? SEND_HWMSG_RAWINPUT : 0,
+                            &input, (LPARAM)raw);
 }
 
 
@@ -192,7 +173,7 @@ CFStringRef copy_system_cursor_name(ICONINFOEXW *info)
     }
 
     /* @@ Wine registry key: HKCU\Software\Wine\Mac Driver\Cursors */
-    if (!(key = open_hkcu_key("Software\\Wine\\Mac Driver\\Cursors")))
+    if ((key = open_hkcu_key("Software\\Wine\\Mac Driver\\Cursors")))
     {
         char buffer[2048];
         KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buffer;
@@ -665,9 +646,7 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
 
     TRACE("%s %u\n", wine_dbgstr_rect(clip), reset);
 
-    if (reset) return TRUE;
-
-    if (clip)
+    if (!reset && clip)
     {
         rect = CGRectMake(clip->left, clip->top, max(1, clip->right - clip->left),
                           max(1, clip->bottom - clip->top));
@@ -704,13 +683,12 @@ BOOL macdrv_GetCursorPos(LPPOINT pos)
 /***********************************************************************
  *              SetCapture (MACDRV.@)
  */
- void macdrv_SetCapture(HWND hwnd, UINT flags)
+ void macdrv_SetCapture(HWND hwnd, UINT flags, HWND previous)
 {
     struct macdrv_thread_data *thread_data = macdrv_thread_data();
-    HWND top = NtUserGetAncestor(hwnd, GA_ROOT);
-    macdrv_window cocoa_window = macdrv_get_cocoa_window(top, FALSE);
+    WineWindow *cocoa_window = macdrv_get_cocoa_window(hwnd, FALSE);
 
-    TRACE("hwnd %p top %p/%p flags 0x%08x\n", hwnd, top, cocoa_window, flags);
+    TRACE("hwnd %p/%p flags 0x%08x previous %p\n", hwnd, cocoa_window, flags, previous);
 
     if (!thread_data) return;
 
@@ -845,99 +823,6 @@ BOOL macdrv_SetCursorPos(INT x, INT y)
     else
         ERR("failed to warp to %d,%d\n", x, y);
     return ret;
-}
-
-
-/***********************************************************************
- *              macdrv_mouse_button
- *
- * Handler for MOUSE_BUTTON events.
- */
-void macdrv_mouse_button(HWND hwnd, const macdrv_event *event)
-{
-    UINT flags = 0;
-    WORD data = 0;
-
-    TRACE("win %p button %d %s at (%d,%d) time %lu (%lu ticks ago)\n", hwnd, event->mouse_button.button,
-          (event->mouse_button.pressed ? "pressed" : "released"),
-          event->mouse_button.x, event->mouse_button.y,
-          event->mouse_button.time_ms, (NtGetTickCount() - event->mouse_button.time_ms));
-
-    if (event->mouse_button.pressed)
-    {
-        switch (event->mouse_button.button)
-        {
-        case 0: flags |= MOUSEEVENTF_LEFTDOWN; break;
-        case 1: flags |= MOUSEEVENTF_RIGHTDOWN; break;
-        case 2: flags |= MOUSEEVENTF_MIDDLEDOWN; break;
-        default:
-            flags |= MOUSEEVENTF_XDOWN;
-            data = 1 << (event->mouse_button.button - 3);
-            break;
-        }
-    }
-    else
-    {
-        switch (event->mouse_button.button)
-        {
-        case 0: flags |= MOUSEEVENTF_LEFTUP; break;
-        case 1: flags |= MOUSEEVENTF_RIGHTUP; break;
-        case 2: flags |= MOUSEEVENTF_MIDDLEUP; break;
-        default:
-            flags |= MOUSEEVENTF_XUP;
-            data = 1 << (event->mouse_button.button - 3);
-            break;
-        }
-    }
-
-    send_mouse_input(hwnd, event->window, flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
-                     event->mouse_button.x, event->mouse_button.y,
-                     data, FALSE, event->mouse_button.time_ms);
-}
-
-
-/***********************************************************************
- *              macdrv_mouse_moved
- *
- * Handler for MOUSE_MOVED_RELATIVE and MOUSE_MOVED_ABSOLUTE events.
- */
-void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
-{
-    UINT flags = MOUSEEVENTF_MOVE;
-
-    TRACE("win %p/%p %s (%d,%d) drag %d time %lu (%lu ticks ago)\n", hwnd, event->window,
-          (event->type == MOUSE_MOVED_RELATIVE) ? "relative" : "absolute",
-          event->mouse_moved.x, event->mouse_moved.y, event->mouse_moved.drag,
-          event->mouse_moved.time_ms, (NtGetTickCount() - event->mouse_moved.time_ms));
-
-    if (event->type == MOUSE_MOVED_ABSOLUTE)
-        flags |= MOUSEEVENTF_ABSOLUTE;
-
-    send_mouse_input(hwnd, event->window, flags, event->mouse_moved.x, event->mouse_moved.y,
-                     0, event->mouse_moved.drag, event->mouse_moved.time_ms);
-}
-
-
-/***********************************************************************
- *              macdrv_mouse_scroll
- *
- * Handler for MOUSE_SCROLL events.
- */
-void macdrv_mouse_scroll(HWND hwnd, const macdrv_event *event)
-{
-    TRACE("win %p/%p scroll (%d,%d) at (%d,%d) time %lu (%lu ticks ago)\n", hwnd,
-          event->window, event->mouse_scroll.x_scroll, event->mouse_scroll.y_scroll,
-          event->mouse_scroll.x, event->mouse_scroll.y,
-          event->mouse_scroll.time_ms, (NtGetTickCount() - event->mouse_scroll.time_ms));
-
-    if (event->mouse_scroll.y_scroll)
-        send_mouse_input(hwnd, event->window, MOUSEEVENTF_WHEEL | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
-                         event->mouse_scroll.x, event->mouse_scroll.y,
-                         event->mouse_scroll.y_scroll, FALSE, event->mouse_scroll.time_ms);
-    if (event->mouse_scroll.x_scroll)
-        send_mouse_input(hwnd, event->window, MOUSEEVENTF_HWHEEL | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
-                         event->mouse_scroll.x, event->mouse_scroll.y,
-                         event->mouse_scroll.x_scroll, FALSE, event->mouse_scroll.time_ms);
 }
 
 

@@ -2039,7 +2039,7 @@ static const CSIDL_DATA CSIDL_Data[] =
     },
     { /* 0x6e */
         .id         = &FOLDERID_UserProgramFiles,
-        .type       = CSIDL_Type_Disallowed, /* FIXME */
+        .type       = CSIDL_Type_User,
         .category   = KF_CATEGORY_PERUSER,
         .name       = L"UserProgramFiles",
         .parent     = &FOLDERID_LocalAppData,
@@ -2074,7 +2074,35 @@ static const CSIDL_DATA CSIDL_Data[] =
         .name       = L"VideosLibrary",
         .path       = L"Videos.library-ms",
         .parsing    = L"::{031E4825-7B94-4dc3-B131-E946B44C8DD5}\\{491E922F-5643-4af4-A7EB-4E7A138D8174}",
-    }
+    },
+    { /* 0x73 */
+        .id         = &FOLDERID_AccountPictures,
+        .type       = CSIDL_Type_User,
+        .category   = KF_CATEGORY_PERUSER,
+        .name       = L"AccountPictures",
+        .parent     = &FOLDERID_RoamingAppData,
+        .path       = L"Microsoft\\Windows\\AccountPictures",
+        .attributes = FILE_ATTRIBUTE_READONLY,
+        .flags      = KFDF_PRECREATE | KFDF_ROAMABLE,
+    },
+    { /* 0x74 */
+        .id         = &FOLDERID_Screenshots,
+        .type       = CSIDL_Type_User,
+        .category   = KF_CATEGORY_PERUSER,
+        .name       = L"Screenshots",
+        .parent     = &FOLDERID_Pictures,
+        .path       = L"Screenshots",
+        .flags      = KFDF_PRECREATE | KFDF_ROAMABLE,
+    },
+    { /* 0x75 */
+        .id         = &FOLDERID_AppDataDocuments,
+        .type       = CSIDL_Type_User,
+        .category   = KF_CATEGORY_PERUSER,
+        .name       = L"AppDataDocuments",
+        .parent     = &FOLDERID_LocalAppData,
+        .path       = L"Documents",
+        .flags      = KFDF_PRECREATE | KFDF_ROAMABLE,
+    },
 };
 
 static int csidl_from_id( const KNOWNFOLDERID *id )
@@ -2085,7 +2113,7 @@ static int csidl_from_id( const KNOWNFOLDERID *id )
     return -1;
 }
 
-static HRESULT _SHExpandEnvironmentStrings(LPCWSTR szSrc, LPWSTR szDest);
+static HRESULT _SHExpandEnvironmentStrings(HANDLE hToken, LPCWSTR szSrc, LPWSTR szDest);
 
 /* Gets the value named value from the registry key
  * rootKey\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders
@@ -2096,7 +2124,7 @@ static HRESULT _SHExpandEnvironmentStrings(LPCWSTR szSrc, LPWSTR szDest);
  * Returns successful error code if the value was retrieved from the registry,
  * and a failure otherwise.
  */
-static HRESULT _SHGetUserShellFolderPath(HKEY rootKey, LPCWSTR userPrefix,
+static HRESULT _SHGetUserShellFolderPath(HANDLE hToken, HKEY rootKey, LPCWSTR userPrefix,
  LPCWSTR value, LPWSTR path)
 {
     HRESULT hr;
@@ -2105,7 +2133,7 @@ static HRESULT _SHGetUserShellFolderPath(HKEY rootKey, LPCWSTR userPrefix,
     HKEY userShellFolderKey, shellFolderKey;
     DWORD dwType, dwPathLen;
 
-    TRACE("%p,%s,%s,%p\n",rootKey, debugstr_w(userPrefix), debugstr_w(value),
+    TRACE("%p,%p,%s,%s,%p\n",hToken,rootKey, debugstr_w(userPrefix), debugstr_w(value),
      path);
 
     if (userPrefix)
@@ -2149,7 +2177,7 @@ static HRESULT _SHGetUserShellFolderPath(HKEY rootKey, LPCWSTR userPrefix,
         {
             WCHAR szTemp[MAX_PATH];
 
-            _SHExpandEnvironmentStrings(path, szTemp);
+            _SHExpandEnvironmentStrings(hToken, path, szTemp);
             lstrcpynW(path, szTemp, MAX_PATH);
         }
         ret = RegSetValueExW(shellFolderKey, value, 0, REG_SZ, (LPBYTE)path,
@@ -2421,9 +2449,9 @@ static HRESULT _SHGetUserProfilePath(HANDLE hToken, DWORD dwFlags, BYTE folder,
             szValueName = &buffer[0];
         }
 
-        hr = _SHGetUserShellFolderPath(hRootKey, userPrefix, szValueName, pszPath);
+        hr = _SHGetUserShellFolderPath(hToken, hRootKey, userPrefix, szValueName, pszPath);
         if (FAILED(hr) && hRootKey != HKEY_LOCAL_MACHINE)
-            hr = _SHGetUserShellFolderPath(HKEY_LOCAL_MACHINE, NULL, szValueName, pszPath);
+            hr = _SHGetUserShellFolderPath(NULL, HKEY_LOCAL_MACHINE, NULL, szValueName, pszPath);
         if (FAILED(hr))
             hr = _SHGetDefaultValue(folder, pszPath);
         if (userPrefix != NULL && userPrefix != DefaultW)
@@ -2457,7 +2485,7 @@ static HRESULT _SHGetAllUsersProfilePath(DWORD dwFlags, BYTE folder,
         hr = _SHGetDefaultValue(folder, pszPath);
     else
     {
-        hr = _SHGetUserShellFolderPath(HKEY_LOCAL_MACHINE, NULL,
+        hr = _SHGetUserShellFolderPath(NULL, HKEY_LOCAL_MACHINE, NULL,
          CSIDL_Data[folder].value, pszPath);
         if (FAILED(hr))
             hr = _SHGetDefaultValue(folder, pszPath);
@@ -2529,13 +2557,13 @@ static HRESULT _SHGetProfilesValue(HKEY profilesKey, LPCWSTR szValueName,
  * If one of the directly handled environment variables is expanded, only
  * expands a single variable, and only in the beginning of szSrc.
  */
-static HRESULT _SHExpandEnvironmentStrings(LPCWSTR szSrc, LPWSTR szDest)
+static HRESULT _SHExpandEnvironmentStrings(HANDLE hToken, LPCWSTR szSrc, LPWSTR szDest)
 {
     HRESULT hr;
     WCHAR szTemp[MAX_PATH], szProfilesPrefix[MAX_PATH] = { 0 };
     HKEY key = NULL;
 
-    TRACE("%s, %p\n", debugstr_w(szSrc), szDest);
+    TRACE("%p, %s, %p\n", hToken, debugstr_w(szSrc), szDest);
 
     if (!szSrc || !szDest) return E_INVALIDARG;
 
@@ -2613,12 +2641,56 @@ static HRESULT _SHExpandEnvironmentStrings(LPCWSTR szSrc, LPWSTR szDest)
         }
         else if (!wcsnicmp(szTemp, L"%USERPROFILE%", lstrlenW(L"%USERPROFILE%")))
         {
-            WCHAR userName[MAX_PATH];
-            DWORD userLen = MAX_PATH;
+            DWORD_PTR sid_data[(sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE) / sizeof(DWORD_PTR)];
+            DWORD size = sizeof(sid_data), user_length = MAX_PATH, domain_length = MAX_PATH;
+            TOKEN_USER *token_user = (TOKEN_USER *)sid_data;
+            WCHAR user_name[MAX_PATH], domain[MAX_PATH];
+            SID_NAME_USE name_use;
 
-            lstrcpyW(szDest, szProfilesPrefix);
-            GetUserNameW(userName, &userLen);
-            PathAppendW(szDest, userName);
+            if (hToken == (HANDLE)-1)
+            {
+                lstrcpyW(szDest, szProfilesPrefix);
+                PathAppendW(szDest, L"Default");
+            }
+            else
+            {
+                if (hToken == NULL)
+                    hToken = GetCurrentThreadEffectiveToken();
+
+                if (!GetTokenInformation(hToken, TokenUser, token_user, size, &size))
+                {
+                    hr = E_FAIL;
+                    goto end;
+                }
+
+                if (IsWellKnownSid(token_user->User.Sid, WinLocalSystemSid))
+                {
+                    GetSystemDirectoryW(szDest, MAX_PATH);
+                    PathAppendW(szDest, L"config\\systemprofile");
+                }
+                else if (IsWellKnownSid(token_user->User.Sid, WinLocalServiceSid))
+                {
+                    GetWindowsDirectoryW(szDest, MAX_PATH);
+                    PathAppendW(szDest, L"ServiceProfiles\\LocalService");
+                }
+                else if (IsWellKnownSid(token_user->User.Sid, WinNetworkServiceSid))
+                {
+                    GetWindowsDirectoryW(szDest, MAX_PATH);
+                    PathAppendW(szDest, L"ServiceProfiles\\NetworkService");
+                }
+                else
+                {
+                    lstrcpyW(szDest, szProfilesPrefix);
+                    if (!LookupAccountSidW(NULL, token_user->User.Sid, user_name, &user_length,
+                                           domain, &domain_length, &name_use))
+                    {
+                        hr = E_FAIL;
+                        goto end;
+                    }
+                    PathAppendW(szDest, user_name);
+                }
+            }
+
             PathAppendW(szDest, szTemp + lstrlenW(L"%USERPROFILE%"));
         }
         else if (!wcsnicmp(szTemp, L"%SystemDrive%", lstrlenW(L"%SystemDrive%")))
@@ -2657,7 +2729,7 @@ static BOOL WINAPI init_xdg_dirs( INIT_ONCE *once, void *param, void **context )
     HANDLE file;
     DWORD len;
 
-    if (!(var = _wgetenv( L"XDG_CONFIG_HOME" )) || var[0] != '/')
+    if (!(var = _wgetenv( L"WINE_HOST_XDG_CONFIG_HOME" )) || var[0] != '/')
     {
         if (!(var = _wgetenv( L"WINEHOMEDIR" ))) return TRUE;
         fmt = L"%s/.config/user-dirs.dirs";
@@ -2974,7 +3046,7 @@ HRESULT WINAPI SHGetFolderPathAndSubDirW(
 
     /* Expand environment strings if necessary */
     if (*szTemp == '%')
-        hr = _SHExpandEnvironmentStrings(szTemp, szBuildPath);
+        hr = _SHExpandEnvironmentStrings(hToken, szTemp, szBuildPath);
     else
         lstrcpyW(szBuildPath, szTemp);
 
@@ -3010,7 +3082,8 @@ HRESULT WINAPI SHGetFolderPathAndSubDirW(
 
     /* create symbolic links rather than directories for specific
      * user shell folders */
-    _SHCreateSymbolicLink(folder, szBuildPath);
+    if (!pszSubPath)
+        _SHCreateSymbolicLink(folder, szBuildPath);
 
     /* create directory/directories */
     ret = SHCreateDirectoryExW(hwndOwner, szBuildPath, NULL);
@@ -3281,6 +3354,16 @@ static HRESULT create_extra_folders(void)
         hr = SHGetFolderPathAndSubDirW(0, CSIDL_APPDATA | CSIDL_FLAG_CREATE, NULL,
                                        SHGFP_TYPE_DEFAULT, L"Microsoft\\Windows\\Themes", path);
     }
+    if (SUCCEEDED(hr))
+    {
+        hr = SHGetFolderPathAndSubDirW(0, CSIDL_APPDATA | CSIDL_FLAG_CREATE, NULL,
+                                       SHGFP_TYPE_DEFAULT, L"Microsoft\\Windows\\AccountPictures", path);
+    }
+    if (SUCCEEDED(hr))
+    {
+        hr = SHGetFolderPathAndSubDirW(0, CSIDL_MYPICTURES | CSIDL_FLAG_CREATE, NULL,
+                                       SHGFP_TYPE_DEFAULT, L"Screenshots", path);
+    }
     return hr;
 }
 
@@ -3313,7 +3396,9 @@ static HRESULT set_folder_attributes(void)
         { &CLSID_RecycleBin, FALSE, FALSE, FALSE,
           SFGAO_FOLDER|SFGAO_DROPTARGET|SFGAO_HASPROPSHEET },
         { &CLSID_ControlPanel, FALSE, TRUE, TRUE,
-          SFGAO_FOLDER|SFGAO_HASSUBFOLDER }
+          SFGAO_FOLDER|SFGAO_HASSUBFOLDER },
+        { &CLSID_Printers, FALSE, FALSE, FALSE,
+          SFGAO_FOLDER|SFGAO_CANLINK }
     };
 
     unsigned int i;
@@ -4599,7 +4684,7 @@ HRESULT WINAPI SHGetKnownFolderIDList(REFKNOWNFOLDERID rfid, DWORD flags, HANDLE
         FIXME("user token is not used.\n");
 
     *pidl = NULL;
-    if (IsEqualIID(rfid, &FOLDERID_Desktop))
+    if (IsEqualIID(rfid, &FOLDERID_Desktop) && !(flags & KF_FLAG_NO_ALIAS))
         *pidl = _ILCreateDesktop();
     else if (IsEqualIID(rfid, &FOLDERID_RecycleBinFolder))
         *pidl = _ILCreateBitBucket();

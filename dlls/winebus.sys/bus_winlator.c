@@ -1,4 +1,4 @@
-/* 
+/*
  * Gamepad support for Winlator
  *
  * Copyright 2026 BrunoSX
@@ -146,7 +146,7 @@ static void set_gamepad_state_request(int slot, int left_motor_speed, int right_
     sendto(server_fd, buffer, sizeof(buffer), 0, (struct sockaddr*)&client_addr, sizeof(client_addr));
 }
 
-static void release_gamepad_request( void ) 
+static void release_gamepad_request( void )
 {
     char buffer[64];
     buffer[0] = REQUEST_CODE_RELEASE_GAMEPAD;
@@ -216,7 +216,7 @@ static NTSTATUS gamepad_haptics_stop(struct unix_device *iface)
     if (!impl->vibration) return STATUS_NOT_SUPPORTED;
 
     set_gamepad_state_request(impl->index, 0, 0, 0);
-    return STATUS_SUCCESS;   
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS gamepad_physical_device_control(struct unix_device *iface, USAGE control)
@@ -320,7 +320,9 @@ static void gamepad_create(int index, char *data)
     BOOL vibration = data[2] == 1 ? TRUE : FALSE;
     struct device_desc desc =
     {
-        .input = -1,
+        .interface = -1,
+        .bus_id = -1,
+        .parent = {'/','b','u','s','/','w','i','n','l','a','t','o','r',0},
         .manufacturer = {'W','i','n','l','a','t','o','r',0},
         .version = 0,
         .vid = *(short*)(data + 3),
@@ -375,7 +377,7 @@ static void update_gamepad_list(char *data)
         {
             gamepad_create(i, data + j + 1);
         }
-        else if (!connected && impl && 
+        else if (!connected && impl &&
                                impl->state != GAMEPAD_STATE_DISCONNECTED)
         {
             impl->state = GAMEPAD_STATE_DISCONNECTED;
@@ -391,9 +393,13 @@ static void gamepad_set_state(int slot, char *data)
     BOOL pressed;
     short buttons, axis_value;
     struct gamepad *impl = find_device_from_index(slot);
-    struct unix_device *iface = &impl->unix_device;
-    struct hid_device_state *state = &iface->hid_device_state;
+    struct unix_device *iface;
+    struct hid_device_state *state;
     LONG dpad_x = 0, dpad_y = 0;
+
+    if (!impl) return;  /* state for a pad we don't know about yet */
+    iface = &impl->unix_device;
+    state = &iface->hid_device_state;
 
     if (impl->state != GAMEPAD_STATE_STARTED)
     {

@@ -36,7 +36,6 @@
 #include "tlhelp32.h"
 
 #include "wine/test.h"
-#include "wine/heap.h"
 
 /* PROCESS_ALL_ACCESS in Vista+ PSDKs is incompatible with older Windows versions */
 #define PROCESS_ALL_ACCESS_NT4 (PROCESS_ALL_ACCESS & ~0xf000)
@@ -80,7 +79,6 @@ static BOOL   (WINAPI *pSetInformationJobObject)(HANDLE job, JOBOBJECTINFOCLASS 
 static HANDLE (WINAPI *pCreateIoCompletionPort)(HANDLE file, HANDLE existing_port, ULONG_PTR key, DWORD threads);
 static BOOL   (WINAPI *pGetNumaProcessorNode)(UCHAR, PUCHAR);
 static NTSTATUS (WINAPI *pNtQueryInformationProcess)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
-static NTSTATUS (WINAPI *pNtQueryInformationThread)(HANDLE, THREADINFOCLASS, PVOID, ULONG, PULONG);
 static NTSTATUS (WINAPI *pNtQuerySystemInformationEx)(SYSTEM_INFORMATION_CLASS, void*, ULONG, void*, ULONG, ULONG*);
 static DWORD  (WINAPI *pWTSGetActiveConsoleSessionId)(void);
 static HANDLE (WINAPI *pCreateToolhelp32Snapshot)(DWORD, DWORD);
@@ -89,7 +87,6 @@ static BOOL   (WINAPI *pProcess32Next)(HANDLE, PROCESSENTRY32*);
 static BOOL   (WINAPI *pThread32First)(HANDLE, THREADENTRY32*);
 static BOOL   (WINAPI *pThread32Next)(HANDLE, THREADENTRY32*);
 static BOOL   (WINAPI *pGetLogicalProcessorInformationEx)(LOGICAL_PROCESSOR_RELATIONSHIP,SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*,DWORD*);
-static SIZE_T (WINAPI *pGetLargePageMinimum)(void);
 static BOOL   (WINAPI *pGetSystemCpuSetInformation)(SYSTEM_CPU_SET_INFORMATION*,ULONG,ULONG*,HANDLE,ULONG);
 static BOOL   (WINAPI *pInitializeProcThreadAttributeList)(struct _PROC_THREAD_ATTRIBUTE_LIST*, DWORD, DWORD, SIZE_T*);
 static BOOL   (WINAPI *pUpdateProcThreadAttribute)(struct _PROC_THREAD_ATTRIBUTE_LIST*, DWORD, DWORD_PTR, void *,SIZE_T,void*,SIZE_T*);
@@ -97,6 +94,12 @@ static void   (WINAPI *pDeleteProcThreadAttributeList)(struct _PROC_THREAD_ATTRI
 static DWORD  (WINAPI *pGetActiveProcessorCount)(WORD);
 static DWORD  (WINAPI *pGetMaximumProcessorCount)(WORD);
 static BOOL   (WINAPI *pGetProcessInformation)(HANDLE,PROCESS_INFORMATION_CLASS,void*,DWORD);
+static void (WINAPI *pClosePseudoConsole)(HPCON);
+static HRESULT (WINAPI *pCreatePseudoConsole)(COORD,HANDLE,HANDLE,DWORD,HPCON*);
+
+#if defined(__x86_64__) || defined(__i386__)
+static NTSTATUS (WINAPI *pNtQueryInformationThread)(HANDLE, THREADINFOCLASS, PVOID, ULONG, PULONG);
+#endif
 
 /* ############################### */
 static char     base[MAX_PATH];
@@ -208,13 +211,6 @@ static WCHAR*   decodeW(const char* str)
     return ptr;
 }
 
-static void wait_and_close_child_process(PROCESS_INFORMATION *pi)
-{
-    wait_child_process(pi->hProcess);
-    CloseHandle(pi->hThread);
-    CloseHandle(pi->hProcess);
-}
-
 static void reload_child_info(const char* resfile)
 {
     /* This forces the profile functions to reload the resource file
@@ -250,8 +246,10 @@ static BOOL init(void)
     hntdll    = GetModuleHandleA("ntdll.dll");
 
     pNtQueryInformationProcess = (void *)GetProcAddress(hntdll, "NtQueryInformationProcess");
-    pNtQueryInformationThread = (void *)GetProcAddress(hntdll, "NtQueryInformationThread");
     pNtQuerySystemInformationEx = (void *)GetProcAddress(hntdll, "NtQuerySystemInformationEx");
+#if defined(__x86_64__) || defined(__i386__)
+    pNtQueryInformationThread = (void *)GetProcAddress(hntdll, "NtQueryInformationThread");
+#endif
 
     pGetNativeSystemInfo = (void *) GetProcAddress(hkernel32, "GetNativeSystemInfo");
     pGetSystemRegistryQuota = (void *) GetProcAddress(hkernel32, "GetSystemRegistryQuota");
@@ -276,7 +274,6 @@ static BOOL init(void)
     pThread32First = (void *)GetProcAddress(hkernel32, "Thread32First");
     pThread32Next = (void *)GetProcAddress(hkernel32, "Thread32Next");
     pGetLogicalProcessorInformationEx = (void *)GetProcAddress(hkernel32, "GetLogicalProcessorInformationEx");
-    pGetLargePageMinimum = (void *)GetProcAddress(hkernel32, "GetLargePageMinimum");
     pGetSystemCpuSetInformation = (void *)GetProcAddress(hkernel32, "GetSystemCpuSetInformation");
     pInitializeProcThreadAttributeList = (void *)GetProcAddress(hkernel32, "InitializeProcThreadAttributeList");
     pUpdateProcThreadAttribute = (void *)GetProcAddress(hkernel32, "UpdateProcThreadAttribute");
@@ -284,6 +281,8 @@ static BOOL init(void)
     pGetActiveProcessorCount = (void *)GetProcAddress(hkernel32, "GetActiveProcessorCount");
     pGetMaximumProcessorCount = (void *)GetProcAddress(hkernel32, "GetMaximumProcessorCount");
     pGetProcessInformation = (void *)GetProcAddress(hkernel32, "GetProcessInformation");
+    pCreatePseudoConsole = (void *)GetProcAddress(hkernel32, "CreatePseudoConsole");
+    pClosePseudoConsole = (void *)GetProcAddress(hkernel32, "ClosePseudoConsole");
 
     return TRUE;
 }
@@ -605,7 +604,7 @@ static int strCmp(const char* s1, const char* s2, BOOL sensitive)
     if (!s1 && !s2) return 0;
     if (!s2) return -1;
     if (!s1) return 1;
-    return (sensitive) ? strcmp(s1, s2) : strcasecmp(s1, s2);
+    return (sensitive) ? strcmp(s1, s2) : stricmp(s1, s2);
 }
 
 static void ok_child_string( int line, const char *sect, const char *key,
@@ -625,11 +624,11 @@ static void ok_child_stringWA( int line, const char *sect, const char *key,
     WCHAR* result = getChildStringW( sect, key );
 
     len = MultiByteToWideChar( CP_ACP, 0, expect, -1, NULL, 0);
-    expectW = HeapAlloc(GetProcessHeap(),0,len*sizeof(WCHAR));
+    expectW = malloc(len*sizeof(WCHAR));
     MultiByteToWideChar( CP_ACP, 0, expect, -1, expectW, len);
 
     len = WideCharToMultiByte( CP_ACP, 0, result, -1, NULL, 0, NULL, NULL);
-    resultA = HeapAlloc(GetProcessHeap(),0,len*sizeof(CHAR));
+    resultA = malloc(len*sizeof(CHAR));
     WideCharToMultiByte( CP_ACP, 0, result, -1, resultA, len, NULL, NULL);
 
     if (sensitive)
@@ -638,8 +637,8 @@ static void ok_child_stringWA( int line, const char *sect, const char *key,
     else
         ok_(__FILE__, line)( lstrcmpiW(result, expectW) == 0, "%s:%s expected '%s', got '%s'\n",
                          sect, key, expect ? expect : "(null)", resultA );
-    HeapFree(GetProcessHeap(),0,expectW);
-    HeapFree(GetProcessHeap(),0,resultA);
+    free(expectW);
+    free(resultA);
 }
 
 static void ok_child_int( int line, const char *sect, const char *key, UINT expect )
@@ -679,7 +678,7 @@ static void test_Startup(void)
     get_file_name(resfile);
     sprintf(buffer, "\"%s\" process dump \"%s\"", selfname, resfile);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info), "CreateProcess\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     GetStartupInfoA(&si);
@@ -715,7 +714,7 @@ static void test_Startup(void)
     get_file_name(resfile);
     sprintf(buffer, "\"%s\" process dump \"%s\"", selfname, resfile);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info), "CreateProcess\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     okChildInt("StartupInfoA", "cb", startup.cb);
@@ -751,7 +750,7 @@ static void test_Startup(void)
     get_file_name(resfile);
     sprintf(buffer, "\"%s\" process dump \"%s\"", selfname, resfile);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info), "CreateProcess\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     okChildInt("StartupInfoA", "cb", startup.cb);
@@ -787,7 +786,7 @@ static void test_Startup(void)
     get_file_name(resfile);
     sprintf(buffer, "\"%s\" process dump \"%s\"", selfname, resfile);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info), "CreateProcess\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     okChildInt("StartupInfoA", "cb", startup.cb);
@@ -823,7 +822,7 @@ static void test_Startup(void)
     get_file_name(resfile);
     sprintf(buffer, "\"%s\" process dump \"%s\"", selfname, resfile);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info), "CreateProcess\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     okChildInt("StartupInfoA", "cb", startup.cb);
@@ -861,7 +860,7 @@ static void test_Startup(void)
     get_file_name(resfile);
     sprintf(buffer, "\"%s\" process dump \"%s\"", selfname, resfile);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info), "CreateProcess\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     okChildInt("StartupInfoA", "cb", startup.cb);
@@ -897,7 +896,7 @@ static void test_Startup(void)
     get_file_name(resfile);
     sprintf(buffer, "\"%s\" process dump \"%s\"", selfname, resfile);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info), "CreateProcess\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     okChildInt("StartupInfoA", "cb", startup.cb);
@@ -957,7 +956,7 @@ static void test_CommandLine(void)
     ok(startup.lpTitle == NULL, "lpTitle is not NULL\n");
     ok(startup.dwFlags == STARTF_USESHOWWINDOW, "unexpected dwFlags %04lx\n", startup.dwFlags);
     ok(startup.wShowWindow == SW_SHOWNORMAL, "unexpected wShowWindow %d\n", startup.wShowWindow);
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     okChildInt("Arguments", "argcA", 5);
@@ -971,7 +970,7 @@ static void test_CommandLine(void)
     get_file_name(resfile);
     sprintf(buffer, "\"%s\" process dump \"%s\" \"a\\\"b\\\\\" c\\\" d", selfname, resfile);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info), "CreateProcess\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     okChildInt("Arguments", "argcA", 7);
@@ -997,7 +996,7 @@ static void test_CommandLine(void)
     SetLastError(0xdeadbeef);
     ret = CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
     ok(ret, "CreateProcess (%s) failed : %ld\n", buffer, GetLastError());
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     sprintf(buffer, "./%s", exename);
@@ -1014,7 +1013,7 @@ static void test_CommandLine(void)
     SetLastError(0xdeadbeef);
     ret = CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
     ok(ret, "CreateProcess (%s) failed : %ld\n", buffer, GetLastError());
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     sprintf(buffer, ".\\%s", exename);
@@ -1030,7 +1029,7 @@ static void test_CommandLine(void)
     SetLastError(0xdeadbeef);
     ret = CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
     ok(ret, "CreateProcess (%s) failed : %ld\n", buffer, GetLastError());
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     if (p) sprintf(buffer, "..%s/%s", p, exename);
@@ -1052,7 +1051,7 @@ static void test_CommandLine(void)
     SetLastError(0xdeadbeef);
     ret = CreateProcessA(buffer, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
     ok(ret, "CreateProcess (%s) failed : %ld\n", buffer, GetLastError());
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     okChildString("Arguments", "argvA0", "dummy");
@@ -1078,10 +1077,7 @@ static void test_CommandLine(void)
     SetLastError(0xdeadbeef);
     ret = CreateProcessA(buffer, NULL, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
     ok(!ret, "CreateProcessA unexpectedly succeeded\n");
-    ok(GetLastError() == ERROR_PATH_NOT_FOUND ||
-       broken(GetLastError() == ERROR_FILE_NOT_FOUND) /* Win9x/WinME */ ||
-       broken(GetLastError() == ERROR_ACCESS_DENIED) /* Win98 */,
-       "Expected ERROR_PATH_NOT_FOUND, got %ld\n", GetLastError());
+    ok(GetLastError() == ERROR_PATH_NOT_FOUND, "Expected ERROR_PATH_NOT_FOUND, got %ld\n", GetLastError());
 
     buffer2[0] = '\0';
 
@@ -1089,20 +1085,59 @@ static void test_CommandLine(void)
     SetLastError(0xdeadbeef);
     ret = CreateProcessA(buffer, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
     ok(!ret, "CreateProcessA unexpectedly succeeded\n");
-    ok(GetLastError() == ERROR_PATH_NOT_FOUND ||
-       broken(GetLastError() == ERROR_FILE_NOT_FOUND) /* Win9x/WinME */ ||
-       broken(GetLastError() == ERROR_ACCESS_DENIED) /* Win98 */,
-       "Expected ERROR_PATH_NOT_FOUND, got %ld\n", GetLastError());
+    ok(GetLastError() == ERROR_PATH_NOT_FOUND, "Expected ERROR_PATH_NOT_FOUND, got %ld\n", GetLastError());
 
     /* Test empty command line parameter. */
     SetLastError(0xdeadbeef);
     ret = CreateProcessA(NULL, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
     ok(!ret, "CreateProcessA unexpectedly succeeded\n");
-    ok(GetLastError() == ERROR_FILE_NOT_FOUND ||
-       GetLastError() == ERROR_PATH_NOT_FOUND /* NT4 */ ||
-       GetLastError() == ERROR_BAD_PATHNAME /* Win98 */ ||
-       GetLastError() == ERROR_INVALID_PARAMETER /* Win7 */,
-       "Expected ERROR_FILE_NOT_FOUND, got %ld\n", GetLastError());
+    ok(GetLastError() == ERROR_INVALID_PARAMETER, "Expected ERROR_INVALID_PARAMETER, got %ld\n", GetLastError());
+
+    strcpy(buffer2, " " );
+    SetLastError(0xdeadbeef);
+    ret = CreateProcessA(NULL, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
+    ok(!ret, "CreateProcessA unexpectedly succeeded\n");
+    ok(GetLastError() == ERROR_INVALID_PARAMETER, "Expected ERROR_INVALID_PARAMETER, got %ld\n", GetLastError());
+    strcpy(buffer2, " notepad.exe" );
+    SetLastError(0xdeadbeef);
+    ret = CreateProcessA(NULL, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
+    ok(!ret, "CreateProcessA unexpectedly succeeded\n");
+    ok(GetLastError() == ERROR_INVALID_PARAMETER, "Expected ERROR_INVALID_PARAMETER, got %ld\n", GetLastError());
+    strcpy(buffer2, "\tnotepad.exe" );
+    SetLastError(0xdeadbeef);
+    ret = CreateProcessA(NULL, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
+    ok(!ret, "CreateProcessA unexpectedly succeeded\n");
+    ok(GetLastError() == ERROR_INVALID_PARAMETER, "Expected ERROR_INVALID_PARAMETER, got %ld\n", GetLastError());
+    strcpy(buffer2, "\"\"" );
+    SetLastError(0xdeadbeef);
+    ret = CreateProcessA(NULL, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
+    ok(!ret, "CreateProcessA unexpectedly succeeded\n");
+    ok(GetLastError() == ERROR_INVALID_PARAMETER, "Expected ERROR_INVALID_PARAMETER, got %ld\n", GetLastError());
+    strcpy(buffer2, "\" \"" );
+    SetLastError(0xdeadbeef);
+    ret = CreateProcessA(NULL, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
+    ok(!ret, "CreateProcessA unexpectedly succeeded\n");
+    ok(GetLastError() == ERROR_INVALID_PARAMETER, "Expected ERROR_INVALID_PARAMETER, got %ld\n", GetLastError());
+    strcpy(buffer2, "\"\t\"" );
+    SetLastError(0xdeadbeef);
+    ret = CreateProcessA(NULL, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
+    ok(!ret, "CreateProcessA unexpectedly succeeded\n");
+    ok(GetLastError() == ERROR_FILE_NOT_FOUND, "Expected ERROR_FILE_NOT_FOUND, got %ld\n", GetLastError());
+    strcpy(buffer2, "\" notepad.exe\"" );
+    SetLastError(0xdeadbeef);
+    ret = CreateProcessA(NULL, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
+    ok(!ret, "CreateProcessA unexpectedly succeeded\n");
+    ok(GetLastError() == ERROR_FILE_NOT_FOUND, "Expected ERROR_FILE_NOT_FOUND, got %ld\n", GetLastError());
+    strcpy(buffer2, "\"\tnotepad.exe\"" );
+    SetLastError(0xdeadbeef);
+    ret = CreateProcessA(NULL, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
+    ok(!ret, "CreateProcessA unexpectedly succeeded\n");
+    ok(GetLastError() == ERROR_FILE_NOT_FOUND, "Expected ERROR_FILE_NOT_FOUND, got %ld\n", GetLastError());
+    strcpy(buffer2, "\"notepad\t\"" );
+    SetLastError(0xdeadbeef);
+    ret = CreateProcessA(NULL, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
+    ok(!ret, "CreateProcessA unexpectedly succeeded\n");
+    ok(GetLastError() == ERROR_FILE_NOT_FOUND, "Expected ERROR_FILE_NOT_FOUND, got %ld\n", GetLastError());
 
     strcpy(buffer, "doesnotexist.exe");
     strcpy(buffer2, "does not exist.exe");
@@ -1138,6 +1173,21 @@ static void test_CommandLine(void)
     cmdline = GetCommandLineW();
     ok(cmdline == cmdline_backup, "Expected cached address from TEB, got %p\n", cmdline);
     NtCurrentTeb()->Peb->ProcessParameters->CommandLine.Buffer = cmdline_backup;
+
+    /* Test quoted command line without file extension*/
+    sprintf(buffer, "%s", selfname);
+    p = strrchr(buffer, '.');
+    *p = 0;
+    get_file_name(resfile);
+    sprintf(buffer2, "\"%s \" process dump \"%s\"", buffer, resfile);
+    ret = CreateProcessA(NULL, buffer2, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info);
+    ok(ret, "CreateProcess (%s) failed : %ld\n", buffer, GetLastError());
+    if (ret)
+    {
+        wait_child_process(&info);
+        release_memory();
+        DeleteFileA(resfile);
+    }
 }
 
 static void test_Directory(void)
@@ -1158,7 +1208,7 @@ static void test_Directory(void)
     sprintf(buffer, "\"%s\" process dump \"%s\"", selfname, resfile);
     GetWindowsDirectoryA( windir, sizeof(windir) );
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, windir, &startup, &info), "CreateProcess\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     okChildIString("Misc", "CurrDirA", windir);
@@ -1186,11 +1236,10 @@ static void test_Toolhelp(void)
     STARTUPINFOA        startup;
     PROCESS_INFORMATION info;
     HANDLE              process, thread, snapshot;
-    DWORD               nested_pid;
     PROCESSENTRY32      pe;
     THREADENTRY32       te;
-    DWORD               ret;
     int                 i;
+    DWORD ret, nested_pid, exit_code;
 
     memset(&startup, 0, sizeof(startup));
     startup.cb = sizeof(startup);
@@ -1200,7 +1249,7 @@ static void test_Toolhelp(void)
     get_file_name(resfile);
     sprintf(buffer, "\"%s\" process dump \"%s\"", selfname, resfile);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info), "CreateProcess failed\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     okChildInt("Toolhelp", "cntUsage", 0);
@@ -1216,14 +1265,14 @@ static void test_Toolhelp(void)
     get_file_name(resfile);
     sprintf(buffer, "\"%s\" process nested \"%s\"", selfname, resfile);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info), "CreateProcess failed\n");
-    wait_child_process(info.hProcess);
+    ret = WaitForSingleObject(info.hProcess, 1000);
+    ok(ret == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", ret);
 
     process = OpenProcess(PROCESS_ALL_ACCESS_NT4, FALSE, info.dwProcessId);
     ok(process != NULL, "OpenProcess failed %lu\n", GetLastError());
     CloseHandle(process);
 
-    CloseHandle(info.hProcess);
-    CloseHandle(info.hThread);
+    wait_child_process(&info);
 
     for (i = 0; i < 20; i++)
     {
@@ -1277,7 +1326,11 @@ static void test_Toolhelp(void)
     ok(ret == 1, "expected 1, got %lu\n", ret);
     CloseHandle(thread);
 
-    wait_child_process(process);
+    ret = WaitForSingleObject(process, 30000);
+    ok(!ret, "got %ld\n", ret);
+    ret = GetExitCodeProcess(process, &exit_code);
+    ok(!exit_code, "got exit code %#lx\n", exit_code);
+
     CloseHandle(process);
 
     reload_child_info(resfile);
@@ -1376,7 +1429,7 @@ static void test_Environment(void)
     get_file_name(resfile);
     sprintf(buffer, "\"%s\" process dump \"%s\"", selfname, resfile);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, NULL, NULL, &startup, &info), "CreateProcess\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     env = GetEnvironmentStringsA();
@@ -1403,7 +1456,7 @@ static void test_Environment(void)
     }
     /* Add space for additional environment variables */
     child_env_len += 256;
-    child_env = HeapAlloc(GetProcessHeap(), 0, child_env_len);
+    child_env = malloc(child_env_len);
 
     ptr = child_env;
     sprintf(ptr, "=%c:=%s", 'C', "C:\\FOO\\BAR");
@@ -1429,12 +1482,12 @@ static void test_Environment(void)
     }
     *ptr = '\0';
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0L, child_env, NULL, &startup, &info), "CreateProcess\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     cmpEnvironment(child_env);
 
-    HeapFree(GetProcessHeap(), 0, child_env);
+    free(child_env);
     FreeEnvironmentStringsA(env);
     release_memory();
     DeleteFileA(resfile);
@@ -1463,7 +1516,7 @@ static  void    test_SuspendFlag(void)
     ok(GetExitCodeThread(info.hThread, &exit_status) && exit_status == STILL_ACTIVE, "thread still running\n");
     ok(ResumeThread(info.hThread) == 1, "Resuming thread\n");
 
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     GetStartupInfoA(&us);
 
@@ -1523,7 +1576,7 @@ static  void    test_DebuggingFlag(void)
     } while (de.dwDebugEventCode != EXIT_PROCESS_DEBUG_EVENT);
 
     ok(dbg, "I have seen a debug event\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     GetStartupInfoA(&us);
 
@@ -1601,7 +1654,7 @@ static void test_Console(void)
     get_file_name(resfile);
     sprintf(buffer, "\"%s\" process dump \"%s\" console", selfname, resfile);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &info), "CreateProcess\n");
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     /* now get the modification the child has made, and resets parents expected values */
@@ -1727,7 +1780,7 @@ static void test_Console(void)
     /* the child may also send the final "n tests executed" string, so read it to avoid a deadlock */
     ReadFile(hParentIn, buffer, sizeof(buffer), &w, NULL);
 
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     reload_child_info(resfile);
     okChildString("StdHandle", "msg", msg);
@@ -2678,6 +2731,7 @@ static void test_IsProcessInJob(void)
     HANDLE job, job2;
     PROCESS_INFORMATION pi;
     BOOL ret, out;
+    DWORD dwret;
 
     if (!pIsProcessInJob)
     {
@@ -2730,17 +2784,18 @@ static void test_IsProcessInJob(void)
     ok(out, "IsProcessInJob returned out=%u\n", out);
 
     TerminateProcess(pi.hProcess, 0);
-    wait_child_process(pi.hProcess);
+    dwret = WaitForSingleObject(pi.hProcess, 1000);
+    ok(dwret == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", dwret);
 
     out = FALSE;
     ret = pIsProcessInJob(pi.hProcess, job, &out);
     ok(ret, "IsProcessInJob error %lu\n", GetLastError());
     ok(out, "IsProcessInJob returned out=%u\n", out);
+    Sleep(100);
     test_assigned_proc(job, 0);
     test_accounting(job, 1, 0, 0);
 
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
+    wait_child_process(&pi);
     CloseHandle(job);
     CloseHandle(job2);
 }
@@ -2784,7 +2839,8 @@ static void test_TerminateJobObject(void)
 
     /* Test adding an already terminated process to a job object */
     create_process("exit", &pi);
-    wait_child_process(pi.hProcess);
+    dwret = WaitForSingleObject(pi.hProcess, 1000);
+    ok(dwret == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", dwret);
 
     SetLastError(0xdeadbeef);
     ret = pAssignProcessToJobObject(job, pi.hProcess);
@@ -2793,9 +2849,7 @@ static void test_TerminateJobObject(void)
     test_assigned_proc(job, 0);
     test_accounting(job, 1, 0, 0);
 
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-
+    wait_child_process(&pi);
     CloseHandle(job);
 }
 
@@ -2825,7 +2879,7 @@ static void test_QueryInformationJobObject(void)
     ok(ret, "AssignProcessToJobObject error %lu\n", GetLastError());
 
     ReleaseSemaphore(sem, 1, NULL);
-    wait_and_close_child_process(&pi[0]);
+    wait_child_process(&pi[0]);
 
     create_process("wait", &pi[0]);
     ret = pAssignProcessToJobObject(job, pi[0].hProcess);
@@ -2974,19 +3028,15 @@ static void test_CompletionPort(void)
     test_completion(port, JOB_OBJECT_MSG_NEW_PROCESS, (DWORD_PTR)job, pi.dwProcessId, 0);
 
     TerminateProcess(pi.hProcess, 0);
-    wait_child_process(pi.hProcess);
+    wait_child_process(&pi);
 
     test_completion(port, JOB_OBJECT_MSG_EXIT_PROCESS, (DWORD_PTR)job, pi.dwProcessId, 0);
     TerminateProcess(pi2.hProcess, 0);
-    wait_child_process(pi2.hProcess);
-    CloseHandle(pi2.hProcess);
-    CloseHandle(pi2.hThread);
+    wait_child_process(&pi2);
 
     test_completion(port, JOB_OBJECT_MSG_EXIT_PROCESS, (DWORD_PTR)job, pi2.dwProcessId, 0);
     test_completion(port, JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, (DWORD_PTR)job, 0, 100);
 
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
     CloseHandle(job);
     CloseHandle(port);
 }
@@ -3113,7 +3163,7 @@ static void test_WaitForJobObject(void)
     dwret = WaitForSingleObject(job, 100);
     ok(dwret == WAIT_TIMEOUT, "WaitForSingleObject returned %lu\n", dwret);
 
-    wait_and_close_child_process(&pi);
+    wait_child_process(&pi);
     CloseHandle(job);
     CloseHandle(sem);
 }
@@ -3154,7 +3204,7 @@ static void test_jobInheritance(HANDLE job)
     test_assigned_proc(job, 2, GetCurrentProcessId(), pi.dwProcessId);
     test_accounting(job, 2, 2, 0);
 
-    wait_and_close_child_process(&pi);
+    wait_child_process(&pi);
 }
 
 static void test_BreakawayOk(HANDLE parent_job)
@@ -3190,7 +3240,7 @@ static void test_BreakawayOk(HANDLE parent_job)
     if (ret)
     {
         TerminateProcess(pi.hProcess, 0);
-        wait_and_close_child_process(&pi);
+        wait_child_process(&pi);
     }
 
     if (nested_jobs)
@@ -3215,7 +3265,7 @@ static void test_BreakawayOk(HANDLE parent_job)
         ok(out, "IsProcessInJob returned out=%u\n", out);
 
         TerminateProcess(pi.hProcess, 0);
-        wait_and_close_child_process(&pi);
+        wait_child_process(&pi);
     }
 
     limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
@@ -3238,7 +3288,7 @@ static void test_BreakawayOk(HANDLE parent_job)
     ok(ret, "IsProcessInJob error %lu\n", GetLastError());
     ok(!out, "IsProcessInJob returned out=%u\n", out);
 
-    wait_and_close_child_process(&pi);
+    wait_child_process(&pi);
 
     limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
     ret = pSetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit_info, sizeof(limit_info));
@@ -3256,7 +3306,7 @@ static void test_BreakawayOk(HANDLE parent_job)
         test_accounting(job, 1, 1, 0);
     }
 
-    wait_and_close_child_process(&pi);
+    wait_child_process(&pi);
 
     /* unset breakaway ok */
     limit_info.BasicLimitInformation.LimitFlags = 0;
@@ -3407,6 +3457,42 @@ static BOOL build_startupinfo( STARTUPINFOA *startup, unsigned args, HANDLE hstd
     return needs_close;
 }
 
+static BOOL build_startupinfoex( STARTUPINFOEXA *startup, unsigned args, HANDLE hstd[4], HPCON *pseudo_console )
+{
+    HANDLE output_read, input_write;
+    HANDLE output_write, input_read;
+    SIZE_T attr_size;
+    COORD size = {80, 32};
+    HRESULT hres;
+    BOOL ret, needs_close;
+
+    ret = CreatePipe(&input_read, &input_write, NULL, 0);
+    ok(ret, "Couldn't create pipe\n");
+    ret = CreatePipe(&output_read, &output_write, NULL, 0);
+    ok(ret, "Couldn't create pipe\n");
+
+    hres = pCreatePseudoConsole(size, input_read, output_write, 0, pseudo_console);
+    ok(hres == S_OK, "CreatePseudoConsole failed: %08lx\n", hres);
+
+    memset(startup, 0, sizeof(*startup));
+    needs_close = build_startupinfo(&startup->StartupInfo, args, hstd);
+    startup->StartupInfo.cb = sizeof(*startup);
+
+    pInitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    startup->lpAttributeList = HeapAlloc(GetProcessHeap(), 0, attr_size);
+    pInitializeProcThreadAttributeList(startup->lpAttributeList, 1, 0, &attr_size);
+    pUpdateProcThreadAttribute(startup->lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, *pseudo_console,
+                               sizeof(*pseudo_console), NULL, NULL);
+
+    hstd[2] = output_read;
+    hstd[3] = input_write;
+
+    CloseHandle(output_write);
+    CloseHandle(input_read);
+
+    return needs_close;
+}
+
 struct std_handle_test
 {
     /* input */
@@ -3502,6 +3588,41 @@ static void test_StdHandleInheritance(void)
         /* all others handles type behave as H_DISK */
         {ARG_STD         | ARG_CP_INHERIT | ARG_HANDLE_INHERIT | H_DISK,     HATTR_NULL},
         {ARG_STARTUPINFO | ARG_CP_INHERIT | ARG_HANDLE_INHERIT | H_DISK,     HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_DISK},
+    },
+    pseudoconsole_cui[] =
+    {
+        /* all others handles type behave as H_DISK */
+        {ARG_STARTUPINFO | ARG_CP_INHERIT | ARG_HANDLE_INHERIT | H_DISK,      HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_DISK},
+        {ARG_STD         | ARG_CP_INHERIT | ARG_HANDLE_INHERIT | H_DISK,      HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_DISK},
+
+        /* all others handles type behave as H_DISK */
+        {ARG_STARTUPINFO |                  ARG_HANDLE_INHERIT | H_DISK,      HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
+        {ARG_STD         |                  ARG_HANDLE_INHERIT | H_DISK,      HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_DISK},
+
+        /* all others handles type behave as H_DISK (except H_CONSOLE) */
+        {ARG_STARTUPINFO |                                       H_DISK,      HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
+        {ARG_STD         |                                       H_DISK,      HATTR_TYPE | FILE_TYPE_DISK},
+
+        /* all others handles type behave as H_DISK (except H_CONSOLE) */
+        {ARG_STARTUPINFO |                  ARG_HANDLE_PROTECT | H_DISK,      HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
+        {ARG_STD         |                  ARG_HANDLE_PROTECT | H_DISK,      HATTR_TYPE | HATTR_PROTECT | FILE_TYPE_DISK},
+
+        /* all others handles type behave as H_DISK */
+        {ARG_STARTUPINFO | ARG_CP_INHERIT |                      H_DISK,      HATTR_DANGLING, .is_broken = HATTR_TYPE | FILE_TYPE_UNKNOWN},
+        {ARG_STD         | ARG_CP_INHERIT |                      H_DISK,      HATTR_DANGLING},
+
+        {ARG_STARTUPINFO |                                       H_DEVIL,     HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
+        {ARG_STD         |                                       H_DEVIL,     HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
+        {ARG_STARTUPINFO |                                       H_INVALID,   HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
+        {ARG_STD         |                                       H_INVALID,   HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
+        {ARG_STARTUPINFO |                                       H_NULL,      HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
+        {ARG_STD         |                                       H_NULL,      HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
+
+        /* looks like parent handle is not inherited */
+        {ARG_STARTUPINFO |                                       H_CONSOLE,   HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
+        {ARG_STD         |                                       H_CONSOLE,   HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
+        {ARG_STARTUPINFO |                  ARG_HANDLE_PROTECT | H_CONSOLE,   HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
+        {ARG_STD         |                  ARG_HANDLE_PROTECT | H_CONSOLE,   HATTR_TYPE | HATTR_INHERIT | FILE_TYPE_CHAR},
     };
     static const struct
     {
@@ -3514,10 +3635,13 @@ static void test_StdHandleInheritance(void)
     tests[] =
     {
 #define X(d, cg, s) {(d), (cg), s, ARRAY_SIZE(s), #s}
-        X(0,                TRUE,  nothing_cui),
-        X(0,                FALSE, nothing_gui),
-        X(DETACHED_PROCESS, TRUE,  detached_cui),
-        X(DETACHED_PROCESS, FALSE, detached_gui),
+        X(0,                                               TRUE,  nothing_cui),
+        X(0,                                               FALSE, nothing_gui),
+        X(DETACHED_PROCESS,                                TRUE,  detached_cui),
+        X(DETACHED_PROCESS,                                FALSE, detached_gui),
+        X(EXTENDED_STARTUPINFO_PRESENT,                    TRUE,  pseudoconsole_cui),
+        X(EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS, TRUE,  detached_cui),
+        /* not testing gui + pseudo console, behaves like without pseudo console */
 #undef X
     };
 
@@ -3539,18 +3663,28 @@ static void test_StdHandleInheritance(void)
     {
         const struct std_handle_test* std_tests = tests[j].tests;
 
+        if ((tests[j].cp_flags & EXTENDED_STARTUPINFO_PRESENT) &&
+            (!pCreatePseudoConsole || !pClosePseudoConsole || !pInitializeProcThreadAttributeList || !pUpdateProcThreadAttribute))
+        {
+            win_skip("No pseudo-console support, skipping test\n");
+            continue;
+        }
         for (i = 0; i < tests[j].count; i++)
         {
-            STARTUPINFOA startup;
-            HANDLE hstd[2] = {};
+            STARTUPINFOEXA startup;
+            HPCON pseudo_console;
+            HANDLE hstd[4] = {};
             BOOL needs_close;
 
             winetest_push_context("%s[%u] ", tests[j].descr, i);
-            needs_close = build_startupinfo( &startup, std_tests[i].args, hstd );
+            if (tests[j].cp_flags & EXTENDED_STARTUPINFO_PRESENT)
+                needs_close = build_startupinfoex( &startup, std_tests[i].args, hstd, &pseudo_console );
+            else
+                needs_close = build_startupinfo( &startup.StartupInfo, std_tests[i].args, hstd );
 
             ret = check_run_child(tests[j].use_cui ? cuiexec : guiexec,
                                   tests[j].cp_flags, !!(std_tests[i].args & ARG_CP_INHERIT),
-                                  &startup);
+                                  &startup.StartupInfo);
             ok(ret, "Couldn't run child\n");
             reload_child_info(resfile);
 
@@ -3598,6 +3732,13 @@ static void test_StdHandleInheritance(void)
                 CloseHandle(hstd[0]);
                 SetHandleInformation(hstd[1], HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
                 CloseHandle(hstd[1]);
+            }
+            if (tests[j].cp_flags & EXTENDED_STARTUPINFO_PRESENT)
+            {
+                HeapFree(GetProcessHeap(), 0, startup.lpAttributeList);
+                pClosePseudoConsole(pseudo_console);
+                CloseHandle(hstd[2]);
+                CloseHandle(hstd[3]);
             }
             winetest_pop_context();
         }
@@ -3783,7 +3924,7 @@ static void test_SuspendProcessNewThread(void)
      * is set by the TerminateProcess() call.
      */
     TerminateProcess(pi.hProcess, 0);
-    wait_and_close_child_process(&pi);
+    wait_child_process(&pi);
 }
 
 static void test_SuspendProcessState(void)
@@ -4231,8 +4372,12 @@ static void test_process_info(HANDLE hproc)
             break;
         case ProcessCookie:
             if (is_current)
+            {
                 ok(status == STATUS_SUCCESS || status == STATUS_INVALID_PARAMETER /* before win8 */,
                    "for info %lu got %08lx (ret_len %lu)\n", i, status, ret_len);
+                if (!status)
+                    ok( *(ULONG *)buf, "got 0.\n" );
+            }
             else
                 ok(status == STATUS_INVALID_PARAMETER /* before win8 */ || status == STATUS_ACCESS_DENIED,
                    "for info %lu got %08lx (ret_len %lu)\n", i, status, ret_len);
@@ -4286,11 +4431,11 @@ static void test_GetLogicalProcessorInformationEx(void)
     ok(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, error %ld\n", ret, GetLastError());
     ok(len > 0, "got %lu\n", len);
 
-    info = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, len);
+    info = calloc(len, 1);
     ret = pGetLogicalProcessorInformationEx(RelationAll, info, &len);
     ok(ret, "got %d, error %ld\n", ret, GetLastError());
     ok(info->Size > 0, "got %lu\n", info->Size);
-    HeapFree(GetProcessHeap(), 0, info);
+    free(info);
 }
 
 static void test_GetSystemCpuSetInformation(void)
@@ -4336,8 +4481,8 @@ static void test_GetSystemCpuSetInformation(void)
     ok(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
     ok(size == expected_size, "Got unexpected size %lu.\n", size);
 
-    info = heap_alloc(size);
-    info_nt = heap_alloc(size);
+    info = malloc(size);
+    info_nt = malloc(size);
 
     status = pNtQuerySystemInformationEx(SystemCpuSetInformation, &process, sizeof(process), info_nt, expected_size, NULL);
     ok(!status, "Got unexpected status %#lx.\n", status);
@@ -4350,21 +4495,8 @@ static void test_GetSystemCpuSetInformation(void)
 
     ok(!memcmp(info, info_nt, expected_size), "Info does not match NtQuerySystemInformationEx().\n");
 
-    heap_free(info_nt);
-    heap_free(info);
-}
-
-static void test_largepages(void)
-{
-    SIZE_T size;
-
-    if (!pGetLargePageMinimum) {
-        win_skip("No GetLargePageMinimum support.\n");
-        return;
-    }
-    size = pGetLargePageMinimum();
-
-    ok((size == 0) || (size == 2*1024*1024) || (size == 4*1024*1024), "GetLargePageMinimum reports %Id size\n", size);
+    free(info_nt);
+    free(info);
 }
 
 struct proc_thread_attr
@@ -4391,6 +4523,7 @@ static void test_ProcThreadAttributeList(void)
     int i;
     struct _PROC_THREAD_ATTRIBUTE_LIST list, expect_list;
     HANDLE handles[4];
+    GROUP_AFFINITY gaff = {.Group = 0, .Mask = 0xffff};
 
     if (!pInitializeProcThreadAttributeList)
     {
@@ -4490,6 +4623,17 @@ static void test_ProcThreadAttributeList(void)
         expect_list.attrs[i].value = handles;
     }
 
+    ret = pUpdateProcThreadAttribute(&list, 0, PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY, &gaff, sizeof(gaff), NULL, NULL);
+    ok(ret, "got %d gle %ld\n", ret, GetLastError());
+    if (ret)
+    {
+        unsigned int i = expect_list.count++;
+        expect_list.mask |= 1 << ProcThreadAttributeGroupAffinity;
+        expect_list.attrs[i].attr = PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY;
+        expect_list.attrs[i].size = sizeof(GROUP_AFFINITY);
+        expect_list.attrs[i].value = &gaff;
+    }
+
     ok(!memcmp(&list, &expect_list, size), "mismatch\n");
 
     pDeleteProcThreadAttributeList(&list);
@@ -4582,9 +4726,9 @@ static void test_parent_process_attribute(unsigned int level, HANDLE read_pipe)
         ret = CreateProcessA(NULL, buffer, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT,
                 NULL, NULL, (STARTUPINFOA *)&si, &info);
         ok(ret, "Got unexpected ret %#x, GetLastError() %u.\n", ret, GetLastError());
-        wait_and_close_child_process(&info);
+        wait_child_process(&info);
 #endif
-        si.lpAttributeList = heap_alloc(size);
+        si.lpAttributeList = malloc(size);
         ret = pInitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
         ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
         handle = OpenProcess(PROCESS_CREATE_PROCESS, TRUE, GetCurrentProcessId());
@@ -4594,12 +4738,12 @@ static void test_parent_process_attribute(unsigned int level, HANDLE read_pipe)
         ret = CreateProcessA(NULL, buffer, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
                 NULL, NULL, (STARTUPINFOA *)&si, &info);
         ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
-        wait_and_close_child_process(&info);
+        wait_child_process(&info);
         CloseHandle(handle);
         pDeleteProcThreadAttributeList(si.lpAttributeList);
-        heap_free(si.lpAttributeList);
+        free(si.lpAttributeList);
 
-        si.lpAttributeList = heap_alloc(size);
+        si.lpAttributeList = malloc(size);
         ret = pInitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
         ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
         handle = (HANDLE)0xdeadbeef;
@@ -4611,9 +4755,9 @@ static void test_parent_process_attribute(unsigned int level, HANDLE read_pipe)
         ok(!ret && GetLastError() == ERROR_INVALID_HANDLE, "Got unexpected ret %#x, GetLastError() %lu.\n",
                 ret, GetLastError());
         pDeleteProcThreadAttributeList(si.lpAttributeList);
-        heap_free(si.lpAttributeList);
+        free(si.lpAttributeList);
 
-        si.lpAttributeList = heap_alloc(size);
+        si.lpAttributeList = malloc(size);
         ret = pInitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
         ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
         handle = NULL;
@@ -4625,9 +4769,9 @@ static void test_parent_process_attribute(unsigned int level, HANDLE read_pipe)
         ok(!ret && GetLastError() == ERROR_INVALID_HANDLE, "Got unexpected ret %#x, GetLastError() %lu.\n",
                 ret, GetLastError());
         pDeleteProcThreadAttributeList(si.lpAttributeList);
-        heap_free(si.lpAttributeList);
+        free(si.lpAttributeList);
 
-        si.lpAttributeList = heap_alloc(size);
+        si.lpAttributeList = malloc(size);
         ret = pInitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
         ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
         handle = GetCurrentProcess();
@@ -4640,11 +4784,11 @@ static void test_parent_process_attribute(unsigned int level, HANDLE read_pipe)
         ok(ret || broken(!ret && GetLastError() == ERROR_INVALID_HANDLE),
                 "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
         if (ret)
-            wait_and_close_child_process(&info);
+            wait_child_process(&info);
         pDeleteProcThreadAttributeList(si.lpAttributeList);
-        heap_free(si.lpAttributeList);
+        free(si.lpAttributeList);
 
-        si.lpAttributeList = heap_alloc(size);
+        si.lpAttributeList = malloc(size);
         ret = pInitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
         ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
 
@@ -4663,7 +4807,7 @@ static void test_parent_process_attribute(unsigned int level, HANDLE read_pipe)
     if (level)
     {
         pDeleteProcThreadAttributeList(si.lpAttributeList);
-        heap_free(si.lpAttributeList);
+        free(si.lpAttributeList);
         CloseHandle(parent);
     }
     else
@@ -4671,7 +4815,7 @@ static void test_parent_process_attribute(unsigned int level, HANDLE read_pipe)
         ret = WriteFile(write_pipe, &parent_data, sizeof(parent_data), &size, NULL);
     }
 
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     if (!level)
     {
@@ -4723,7 +4867,7 @@ static void test_handle_list_attribute(BOOL child, HANDLE handle1, HANDLE handle
 
     memset(&si, 0, sizeof(si));
     si.StartupInfo.cb = sizeof(si);
-    si.lpAttributeList = heap_alloc(size);
+    si.lpAttributeList = malloc(size);
     ret = pInitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
     ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
 
@@ -4743,7 +4887,7 @@ static void test_handle_list_attribute(BOOL child, HANDLE handle1, HANDLE handle
             (STARTUPINFOA *)&si, &info);
     ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
 
-    wait_and_close_child_process(&info);
+    wait_child_process(&info);
 
     CloseHandle(pipe[0]);
     CloseHandle(pipe[1]);
@@ -4764,7 +4908,9 @@ static void test_dead_process(void)
     NTSTATUS status;
 
     create_process("exit", &pi);
-    wait_child_process(pi.hProcess);
+
+    status = WaitForSingleObject( pi.hProcess, 30000 );
+    ok( !status, "got %ld\n", status );
     Sleep(100);
 
     memset( data, 0, sizeof(data) );
@@ -4806,12 +4952,13 @@ static void test_dead_process(void)
         offset += spi->NextEntryOffset;
     } while (spi->NextEntryOffset);
     ok( !found, "process still enumerated\n" );
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
+
+    wait_child_process( &pi );
 }
 
 static void test_nested_jobs_child(unsigned int index)
 {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION job_info;
     JOBOBJECT_ASSOCIATE_COMPLETION_PORT port_info;
     HANDLE job, job_parent, job_other, port;
     PROCESS_INFORMATION pi;
@@ -4851,6 +4998,15 @@ static void test_nested_jobs_child(unsigned int index)
     ret = pAssignProcessToJobObject(job, pi.hProcess);
     ok(ret, "AssignProcessToJobObject error %lu\n", GetLastError());
 
+    ret = pQueryInformationJobObject(NULL, JobObjectBasicAccountingInformation, &job_info,
+            sizeof(job_info), NULL);
+    ok(ret, "got error %lu.\n", GetLastError());
+
+    ret = pQueryInformationJobObject(INVALID_HANDLE_VALUE, JobObjectBasicAccountingInformation, &job_info,
+            sizeof(job_info), NULL);
+    ok(!ret, "got ret %d.\n", ret);
+    ok(GetLastError() == ERROR_INVALID_HANDLE, "got error %lu.\n", GetLastError());
+
     out = FALSE;
     ret = pIsProcessInJob(pi.hProcess, NULL, &out);
     ok(ret, "IsProcessInJob error %lu\n", GetLastError());
@@ -4875,9 +5031,7 @@ static void test_nested_jobs_child(unsigned int index)
     ok(ret, "AssignProcessToJobObject error %lu\n", GetLastError());
 
     TerminateProcess(pi.hProcess, 0);
-    wait_child_process(pi.hProcess);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
+    wait_child_process(&pi);
 
     dead_pid = pi.dwProcessId;
 
@@ -4942,10 +5096,8 @@ static void test_nested_jobs_child(unsigned int index)
 
 done:
     TerminateProcess(pi.hProcess, 0);
-    wait_child_process(pi.hProcess);
+    wait_child_process(&pi);
 
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
     CloseHandle(job_parent);
     CloseHandle(job);
     CloseHandle(job_other);
@@ -5002,9 +5154,7 @@ static void test_nested_jobs(void)
             ok(GetLastError() == ERROR_ACCESS_DENIED, "Got unexpected error %lu.\n", GetLastError());
 
             TerminateProcess(info[1].hProcess, 0);
-            wait_child_process(info[1].hProcess);
-            CloseHandle(info[1].hProcess);
-            CloseHandle(info[1].hThread);
+            wait_child_process(&info[1]);
 
             ret = pAssignProcessToJobObject(job2, info[0].hProcess);
             ok(!ret, "AssignProcessToJobObject succeeded\n");
@@ -5012,9 +5162,7 @@ static void test_nested_jobs(void)
         }
 
         TerminateProcess(info[0].hProcess, 0);
-        wait_child_process(info[0].hProcess);
-        CloseHandle(info[0].hProcess);
-        CloseHandle(info[0].hThread);
+        wait_child_process(&info[0]);
     }
 
     if (already_in_job)
@@ -5033,16 +5181,11 @@ static void test_nested_jobs(void)
     sprintf(buffer, "\"%s\" process nested_jobs 0", selfname);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0, NULL, NULL, &si, &info[0]),
             "CreateProcess failed\n");
-    wait_child_process(info[0].hProcess);
+    wait_child_process(&info[0]);
     sprintf(buffer, "\"%s\" process nested_jobs 1", selfname);
     ok(CreateProcessA(NULL, buffer, NULL, NULL, FALSE, 0, NULL, NULL, &si, &info[1]),
         "CreateProcess failed\n");
-    wait_child_process(info[1].hProcess);
-    for (i = 0; i < 2; ++i)
-    {
-        CloseHandle(info[i].hProcess);
-        CloseHandle(info[i].hThread);
-    }
+    wait_child_process(&info[1]);
 
     CloseHandle(job1);
     CloseHandle(job2);
@@ -5074,7 +5217,7 @@ static void test_job_list_attribute(HANDLE parent_job)
     ret = pInitializeProcThreadAttributeList(NULL, 1, 0, &size);
     ok(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
             "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
-    attrs = heap_alloc(size);
+    attrs = malloc(size);
 
 
     jobs[0] = (HANDLE)0xdeadbeef;
@@ -5089,7 +5232,7 @@ static void test_job_list_attribute(HANDLE parent_job)
         /* Supported since Win10. */
         win_skip("PROC_THREAD_ATTRIBUTE_JOB_LIST is not supported.\n");
         pDeleteProcThreadAttributeList(attrs);
-        heap_free(attrs);
+        free(attrs);
         return;
     }
     ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
@@ -5144,7 +5287,7 @@ static void test_job_list_attribute(HANDLE parent_job)
     ok(out, "IsProcessInJob returned out=%u\n", out);
 
     TerminateProcess(pi.hProcess, 0);
-    wait_and_close_child_process(&pi);
+    wait_child_process(&pi);
 
     jobs[0] = pCreateJobObjectW(NULL, NULL);
     ok(!!jobs[0], "CreateJobObjectA error %lu\n", GetLastError());
@@ -5181,7 +5324,7 @@ static void test_job_list_attribute(HANDLE parent_job)
     ok(!out, "IsProcessInJob returned out=%u\n", out);
 
     TerminateProcess(pi.hProcess, 0);
-    wait_and_close_child_process(&pi);
+    wait_child_process(&pi);
 
     CloseHandle(jobs[1]);
     jobs[1] = pCreateJobObjectW(NULL, NULL);
@@ -5208,7 +5351,7 @@ static void test_job_list_attribute(HANDLE parent_job)
     ok(!out, "IsProcessInJob returned out=%u\n", out);
 
     TerminateProcess(pi.hProcess, 0);
-    wait_and_close_child_process(&pi);
+    wait_child_process(&pi);
 
     ret = pQueryInformationJobObject(jobs[0], JobObjectBasicAccountingInformation, &job_info,
             sizeof(job_info), NULL);
@@ -5299,7 +5442,7 @@ static void test_job_list_attribute(HANDLE parent_job)
     ok(out, "IsProcessInJob returned out=%u\n", out);
 
     TerminateProcess(pi.hProcess, 0);
-    wait_and_close_child_process(&pi);
+    wait_child_process(&pi);
 
     tmp = jobs[0];
     jobs[0] = jobs[1];
@@ -5344,7 +5487,7 @@ static void test_job_list_attribute(HANDLE parent_job)
     ok(out, "IsProcessInJob returned out=%u\n", out);
 
     TerminateProcess(pi.hProcess, 0);
-    wait_and_close_child_process(&pi);
+    wait_child_process(&pi);
 
     ret = pInitializeProcThreadAttributeList(attrs, 1, 0, &size);
     ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
@@ -5367,13 +5510,13 @@ static void test_job_list_attribute(HANDLE parent_job)
     ok(out, "IsProcessInJob returned out=%u\n", out);
 
     TerminateProcess(pi.hProcess, 0);
-    wait_and_close_child_process(&pi);
+    wait_child_process(&pi);
 
     CloseHandle(jobs[0]);
     CloseHandle(jobs[1]);
 
     pDeleteProcThreadAttributeList(attrs);
-    heap_free(attrs);
+    free(attrs);
 
     limit_info.BasicLimitInformation.LimitFlags = 0;
     ret = pSetInformationJobObject(parent_job, JobObjectExtendedLimitInformation, &limit_info, sizeof(limit_info));
@@ -5546,7 +5689,7 @@ static void test_GetProcessInformation(void)
     ok(ret, "Unexpected return value %d.\n", ret);
 
     process = GetCurrentProcess();
-    status = NtQuerySystemInformationEx( SystemSupportedProcessorArchitectures, &process, sizeof(process),
+    status = NtQuerySystemInformationEx( SystemSupportedProcessorArchitectures2, &process, sizeof(process),
             machines, sizeof(machines), NULL );
     ok(!status, "Failed to get architectures information.\n");
     for (i = 0; machines[i].Machine; i++)
@@ -5687,7 +5830,6 @@ START_TEST(process)
     test_session_info();
     test_GetLogicalProcessorInformationEx();
     test_GetSystemCpuSetInformation();
-    test_largepages();
     test_ProcThreadAttributeList();
     test_SuspendProcessState();
     test_SuspendProcessNewThread();

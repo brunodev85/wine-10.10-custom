@@ -151,6 +151,7 @@ struct strarray temp_files = { 0 };
 static const char *bindir;
 static const char *libdir;
 static const char *includedir;
+static const char *cc_cmd;
 static const char *wine_objdir;
 static const char *winebuild;
 static const char *lib_suffix;
@@ -170,7 +171,6 @@ enum file_type { file_na, file_other, file_obj, file_res, file_rc, file_arh, fil
 static bool is_pe;
 static bool is_static;
 static bool is_shared;
-static bool is_gui_app;
 static bool is_unicode_app;
 static bool is_win16_app;
 static bool is_arm64x;
@@ -187,6 +187,7 @@ static bool fake_module;
 static bool large_address_aware;
 static bool wine_builtin;
 static bool unwind_tables;
+static bool safeseh;
 static bool strip;
 static bool compile_only;
 static bool skip_link;
@@ -207,11 +208,9 @@ static struct strarray delayimports;
 
 static void cleanup_output_files(void)
 {
-    unsigned int i;
     if (output_file_name) unlink( output_file_name );
     if (output_implib) unlink( output_implib );
-    for (i = 0; i < output_debug_files.count; i++)
-        unlink( output_debug_files.str[i] );
+    STRARRAY_FOR_EACH( file, &output_debug_files) unlink( file );
 }
 
 static void clean_temp_files(void)
@@ -343,11 +342,9 @@ static enum file_type guess_lib_type(const char* dir, const char* library, char*
 
 static enum file_type get_lib_type(struct strarray path, const char *library, char** file)
 {
-    unsigned int i;
-
-    for (i = 0; i < path.count; i++)
+    STRARRAY_FOR_EACH( str, &path )
     {
-        enum file_type type = guess_lib_type(path.str[i], library, file);
+        enum file_type type = guess_lib_type(str, library, file);
 	if (type != file_na) return type;
     }
     return file_na;
@@ -357,7 +354,6 @@ static const char *find_binary( const char *name )
 {
     char *file_name, *args;
     struct strarray dirs = empty_strarray;
-    unsigned int i;
 
     if (strchr( name, '/' )) return name;
 
@@ -366,10 +362,10 @@ static const char *find_binary( const char *name )
 
     strarray_addall( &dirs, prefix_dirs );
     strarray_addall( &dirs, path_dirs );
-    for (i = 0; i < dirs.count; i++)
+    STRARRAY_FOR_EACH( dir, &dirs )
     {
         struct stat st;
-        char *prog = strmake( "%s/%s%s", dirs.str[i], file_name, EXEEXT );
+        char *prog = strmake( "%s/%s%s", dir, file_name, EXEEXT );
         if (stat( prog, &st ) == 0 && S_ISREG( st.st_mode ) && (st.st_mode & 0111))
             return args ? strmake( "%s %s", prog, args ) : prog;
         free( prog );
@@ -395,6 +391,17 @@ static int spawn(struct strarray args, int ignore_errors)
     return status;
 }
 
+static const char *get_target_name( enum target_cpu cpu )
+{
+    if (cpu != target.cpu)
+    {
+        const char *suffix = strchr( target_alias, '-' );
+        if (!suffix) suffix = "";
+        return strmake( "%s%s", get_cpu_name( cpu ), suffix );
+    }
+    return target_alias;
+}
+
 
 struct tool_names
 {
@@ -409,10 +416,30 @@ static const struct tool_names tool_cpp     = { "cpp",     "clang --driver-mode=
 static const struct tool_names tool_ld      = { "ld",      "ld.lld",                  LD };
 static const struct tool_names tool_objcopy = { "objcopy", "llvm-objcopy" };
 
-static struct strarray build_tool_name( const char *target_name, struct tool_names tool )
+static void add_clang_options( const char *target_name, struct strarray *ret )
 {
+    if (target_name)
+    {
+        strarray_add( ret, "-target" );
+        strarray_add( ret, target_name );
+    }
+    strarray_add( ret, "-Wno-unused-command-line-argument" );
+    strarray_add( ret, "-fuse-ld=lld" );
+    if (no_default_config) strarray_add( ret, "--no-default-config" );
+}
+
+static struct strarray build_tool_name( enum target_cpu cpu, struct tool_names tool )
+{
+    const char *target_name = get_target_name( cpu );
     const char *path, *str;
     struct strarray ret;
+
+    if (cc_cmd && !strncmp( tool.llvm_base, "clang", 5 ))
+    {
+        ret = strarray_fromstring( cc_cmd, " " );
+        if (is_llvm_pe_target( target ) || cpu != target.cpu) add_clang_options( target_name, &ret );
+        return ret;
+    }
 
     if (target_name && target_version)
         str = strmake( "%s-%s-%s", target_name, tool.base, target_version );
@@ -433,17 +460,7 @@ static struct strarray build_tool_name( const char *target_name, struct tool_nam
     if (!(path = find_binary( str ))) error( "Could not find %s\n", tool.base );
 
     ret = strarray_fromstring( path, " " );
-    if (!strncmp( tool.llvm_base, "clang", 5 ))
-    {
-        if (target_name)
-        {
-            strarray_add( &ret, "-target" );
-            strarray_add( &ret, target_name );
-        }
-        strarray_add( &ret, "-Wno-unused-command-line-argument" );
-        strarray_add( &ret, "-fuse-ld=lld" );
-        if (no_default_config) strarray_add( &ret, "--no-default-config" );
-    }
+    if (!strncmp( tool.llvm_base, "clang", 5 )) add_clang_options( target_name, &ret );
     return ret;
 }
 
@@ -452,11 +469,11 @@ static struct strarray get_translator(void)
     switch(processor)
     {
     case proc_cpp:
-        return build_tool_name( target_alias, tool_cpp );
+        return build_tool_name( target.cpu, tool_cpp );
     case proc_cc:
-        return build_tool_name( target_alias, tool_cc );
+        return build_tool_name( target.cpu, tool_cc );
     case proc_cxx:
-        return build_tool_name( target_alias, tool_cxx );
+        return build_tool_name( target.cpu, tool_cxx );
     }
     assert(0);
     return empty_strarray;
@@ -464,6 +481,8 @@ static struct strarray get_translator(void)
 
 static int try_link( struct strarray link_tool, const char *cflags )
 {
+    static const char *arm64ec_vars = "void *__os_arm64x_dispatch_ret = 0;\n"
+                                      "const unsigned int _load_config_used[0x50] = { sizeof(_load_config_used) };\n";
     const char *in = make_temp_file( "try_link", ".c" );
     const char *out = make_temp_file( "try_link", ".out" );
     const char *err = make_temp_file( "try_link", ".err" );
@@ -471,7 +490,8 @@ static int try_link( struct strarray link_tool, const char *cflags )
     int sout = -1, serr = -1;
     int ret;
 
-    create_file( in, 0644, "int %s(void){return 1;}\n", is_pe ? "mainCRTStartup" : "main");
+    create_file( in, 0644, "int %s(void){return 1;}\n%s", is_pe ? "mainCRTStartup" : "main",
+                 target.cpu == CPU_ARM64EC ? arm64ec_vars : "" );
 
     strarray_addall( &link, link_tool );
     strarray_add( &link, "-o" );
@@ -501,7 +521,7 @@ static struct strarray get_link_args( const char *output_name )
 {
     struct strarray link_args = get_translator();
     struct strarray flags = empty_strarray;
-    unsigned int i;
+    const char *version;
 
     strarray_addall( &link_args, linker_args );
 
@@ -538,7 +558,7 @@ static struct strarray get_link_args( const char *output_name )
         break;
 
     case PLATFORM_MINGW:
-    case PLATFORM_CYGWIN:
+    case PLATFORM_WINDOWS_GNU:
         strarray_add( &link_args, "-nodefaultlibs" );
         strarray_add( &link_args, "-nostartfiles" );
 
@@ -547,10 +567,9 @@ static struct strarray get_link_args( const char *output_name )
             strarray_add( &flags, "-shared" );
             strarray_add( &flags, "-Wl,--kill-at" );
         }
-        else strarray_add( &flags, is_gui_app ? "-mwindows" : "-mconsole" );
 
         if (is_unicode_app) strarray_add( &flags, "-municode" );
-        if (subsystem) strarray_add( &flags, strmake("-Wl,--subsystem,%s", subsystem ));
+        strarray_add( &flags, strmake( "-Wl,--subsystem,%s", subsystem ) );
 
         strarray_add( &flags, "-Wl,--exclude-all-symbols" );
         strarray_add( &flags, "-Wl,--nxcompat" );
@@ -563,13 +582,10 @@ static struct strarray get_link_args( const char *output_name )
             strarray_add( &flags, "-Wl,--large-address-aware" );
 
         if (entry_point)
-            strarray_add( &flags, strmake( "-Wl,--entry,%s%s", target.cpu == CPU_i386 ? "_" : "", entry_point ));
+            strarray_add( &flags, strmake( "-Wl,--entry=%s%s", (*entry_point && target.cpu == CPU_i386) ? "_" : "", entry_point ));
 
-        for (i = 0; i < output_debug_files.count; i++)
-        {
-            if (!strendswith(output_debug_files.str[i], ".pdb")) continue;
-            strarray_add(&link_args, strmake("-Wl,--pdb=%s", output_debug_files.str[i]));
-        }
+        STRARRAY_FOR_EACH( file, &output_debug_files )
+            if (strendswith(file, ".pdb")) strarray_add(&link_args, strmake("-Wl,--pdb=%s", file));
 
         if (use_build_id)
             strarray_add( &link_args, "-Wl,--build-id");
@@ -588,6 +604,9 @@ static struct strarray get_link_args( const char *output_name )
         else if (!try_link( link_args, "-Wl,--file-alignment,0x1000,--section-alignment,0x1000" ))
             strarray_add( &link_args, strmake( "-Wl,--file-alignment,%s,--section-alignment,%s",
                                                file_align, section_align ));
+        if (!entry_point || *entry_point)
+            strarray_add( &link_args, target.cpu == CPU_i386 ?
+                          "-Wl,--undefined,___wine_call_gcc_ctors" : "-Wl,--undefined,__wine_call_gcc_ctors" );
         strarray_addall( &link_args, flags );
         return link_args;
 
@@ -603,19 +622,29 @@ static struct strarray get_link_args( const char *output_name )
         if (is_unicode_app) strarray_add( &flags, "-municode" );
         if (nostartfiles) strarray_add( &flags, "-nostartfiles" );
         if (image_base) strarray_add( &flags, strmake("-Wl,-base:%s", image_base ));
-        if (entry_point) strarray_add( &flags, strmake( "-Wl,-entry:%s", entry_point ));
 
-        if (subsystem)
-            strarray_add( &flags, strmake("-Wl,-subsystem:%s", subsystem ));
-        else
-            strarray_add( &flags, strmake("-Wl,-subsystem:%s", is_gui_app ? "windows" : "console" ));
-
-        for (i = 0; i < output_debug_files.count; i++)
+        if (target.cpu == CPU_i386)
         {
-            if (strendswith(output_debug_files.str[i], ".pdb"))
+            if (large_address_aware) strarray_add( &flags, "-Wl,-largeaddressaware" );
+            if (!safeseh) strarray_add( &flags, "-Wl,-safeseh:no" );
+        }
+
+        if (entry_point)
+        {
+            if (*entry_point) strarray_add( &flags, strmake( "-Wl,-entry:%s", entry_point ));
+            else strarray_add( &flags, "-Wl,-noentry" );
+        }
+
+        if ((version = strchr( subsystem, ':' ))) subsystem = strmake( "%.*s,%s", (int)(version - subsystem), subsystem, version + 1 );
+        strarray_add( &flags, "-Xlinker" );
+        strarray_add( &flags, strmake( "-subsystem:%s", subsystem ) );
+
+        STRARRAY_FOR_EACH( file, &output_debug_files )
+        {
+            if (strendswith(file, ".pdb"))
             {
                 strarray_add(&link_args, "-Wl,-debug");
-                strarray_add(&link_args, strmake("-Wl,-pdb:%s", output_debug_files.str[i]));
+                strarray_add(&link_args, strmake("-Wl,-pdb:%s", file));
             }
             else strarray_add( &link_args, "-Wl,-debug:dwarf" );
         }
@@ -634,6 +663,7 @@ static struct strarray get_link_args( const char *output_name )
             strarray_add(&link_args, strmake("-Wl,-implib:%s", make_temp_file( output_name, ".lib" )));
 
         strarray_add( &link_args, strmake( "-Wl,-filealign:%s,-align:%s,-driver", file_align, section_align ));
+        strarray_add( &link_args, "-Wl,-merge:.CRT=.rdata" );
 
         strarray_addall( &link_args, flags );
         return link_args;
@@ -673,6 +703,7 @@ static const char *get_multiarch_dir( struct target target )
    case CPU_i386:    return "/i386-linux-gnu";
    case CPU_x86_64:  return "/x86_64-linux-gnu";
    case CPU_ARM:     return "/arm-linux-gnueabi";
+   case CPU_ARM64EC:
    case CPU_ARM64:   return "/aarch64-linux-gnu";
    default:
        assert(0);
@@ -866,7 +897,7 @@ static struct strarray get_compat_defines( int gcc_defs )
 static void compile( struct strarray files, const char *output_name, int compile_only )
 {
     struct strarray comp_args = get_translator();
-    unsigned int i, j;
+    unsigned int j;
     int gcc_defs = 0;
     struct strarray gcc;
     struct strarray gpp;
@@ -880,21 +911,23 @@ static void compile( struct strarray files, const char *output_name, int compile
 	/* mixing different C and C++ compilers isn't supported in configure anyway */
 	case proc_cc:
 	case proc_cxx:
-            gcc = build_tool_name( target_alias, tool_cc );
-            gpp = build_tool_name( target_alias, tool_cxx );
-            for ( j = 0; !gcc_defs && j < comp_args.count; j++ )
+            gcc = build_tool_name( target.cpu, tool_cc );
+            gpp = build_tool_name( target.cpu, tool_cxx );
+            STRARRAY_FOR_EACH( cc, &comp_args )
             {
-                const char *cc = comp_args.str[j];
-
-                for (i = 0; !gcc_defs && i < gcc.count; i++)
-                    gcc_defs = gcc.str[i][0] != '-' && strendswith(cc, gcc.str[i]);
-                for (i = 0; !gcc_defs && i < gpp.count; i++)
-                    gcc_defs = gpp.str[i][0] != '-' && strendswith(cc, gpp.str[i]);
+                STRARRAY_FOR_EACH( str, &gcc )
+                    if ((gcc_defs = str[0] != '-' && strendswith(cc, str))) break;
+                if (gcc_defs) break;
+                STRARRAY_FOR_EACH( str, &gpp )
+                    if ((gcc_defs = str[0] != '-' && strendswith(cc, str))) break;
+                if (gcc_defs) break;
             }
             break;
     }
 
     if (!is_pe) strarray_addall( &comp_args, get_compat_defines( gcc_defs ));
+    else if ((target.cpu == CPU_i386 || target.cpu == CPU_x86_64) && target.platform != PLATFORM_WINDOWS)
+        strarray_add(&comp_args, "-mlong-double-64");
 
     strarray_add(&comp_args, "-D__WINE__");
 
@@ -913,14 +946,14 @@ static void compile( struct strarray files, const char *output_name, int compile
     strarray_addall(&comp_args, compiler_args);
 
     /* last, but not least, the files */
-    for ( j = 0; j < files.count; j++ )
+    STRARRAY_FOR_EACH( file, &files )
     {
-        if (files.str[j][0] == '-')
+        if (file[0] == '-')
         {
             /* keep -x and bare '-' (i.e. stdin) options */
-            if (files.str[j][1] && files.str[j][1] != 'x') continue;
+            if (file[1] && file[1] != 'x') continue;
         }
-	strarray_add(&comp_args, files.str[j]);
+	strarray_add(&comp_args, file);
     }
 
     /* standard includes come last in the include search path */
@@ -975,7 +1008,6 @@ static struct strarray get_winebuild_args( const char *target )
 {
     const char *binary;
     struct strarray spec_args = empty_strarray;
-    unsigned int i;
 
     if (!(binary = find_binary( winebuild ))) error( "Could not find winebuild\n" );
     strarray_add( &spec_args, binary );
@@ -988,8 +1020,8 @@ static struct strarray get_winebuild_args( const char *target )
     }
     if (force_pointer_size)
         strarray_add(&spec_args, strmake("-m%u", 8 * force_pointer_size ));
-    for (i = 0; i < prefix_dirs.count; i++)
-        strarray_add( &spec_args, strmake( "-B%s", prefix_dirs.str[i] ));
+    STRARRAY_FOR_EACH( dir, &prefix_dirs )
+        strarray_add( &spec_args, strmake( "-B%s", dir ));
     strarray_addall( &spec_args, winebuild_args );
     return spec_args;
 }
@@ -1021,52 +1053,6 @@ static char *find_static_lib( const char *dll )
     return NULL;
 }
 
-static const char *find_libgcc(void)
-{
-    const char *out = make_temp_file( "find_libgcc", ".out" );
-    const char *err = make_temp_file( "find_libgcc", ".err" );
-    struct strarray link = get_translator();
-    int sout = -1, serr = -1, i;
-    char *libgcc, *p;
-    struct stat st;
-    size_t cnt;
-    int ret;
-
-    for (i = 0; i < linker_args.count; i++)
-	if (strcmp(linker_args.str[i], "--no-default-config" ))
-            strarray_add( &link, linker_args.str[i] );
-
-    strarray_add( &link, "-print-libgcc-file-name" );
-
-    sout = dup( fileno(stdout) );
-    freopen( out, "w", stdout );
-    serr = dup( fileno(stderr) );
-    freopen( err, "w", stderr );
-    ret = spawn( link, 1 );
-    if (sout >= 0)
-    {
-        dup2( sout, fileno(stdout) );
-        close( sout );
-    }
-    if (serr >= 0)
-    {
-        dup2( serr, fileno(stderr) );
-        close( serr );
-    }
-
-    if (ret || stat(out, &st) || !st.st_size) return NULL;
-
-    libgcc = xmalloc(st.st_size + 1);
-    sout = open(out, O_RDONLY);
-    if (sout == -1) return NULL;
-    cnt = read(sout, libgcc, st.st_size);
-    close(sout);
-    libgcc[cnt] = 0;
-    if ((p = strchr(libgcc, '\n'))) *p = 0;
-    return libgcc;
-}
-
-
 /* add specified library to the list of files */
 static void add_library( struct strarray lib_dirs, struct strarray *files, const char *library )
 {
@@ -1096,22 +1082,21 @@ static void add_library( struct strarray lib_dirs, struct strarray *files, const
 
 /* run winebuild to generate the .spec.o file */
 static void build_spec_obj( const char *spec_file, const char *output_file,
-                            const char *target_name, struct strarray files,
+                            enum target_cpu cpu, struct strarray files,
                             struct strarray resources, struct strarray *spec_objs )
 {
-    unsigned int i;
-    struct strarray spec_args = get_winebuild_args( target_name );
+    struct strarray spec_args = get_winebuild_args( get_target_name( cpu ));
     struct strarray tool;
     const char *spec_o_name, *output_name;
 
     /* get the filename from the path */
     output_name = get_basename( output_file );
 
-    tool = build_tool_name( target_name, tool_cc );
+    tool = build_tool_name( cpu == CPU_ARM64EC ? CPU_x86_64 : cpu, tool_cc );
     strarray_add( &spec_args, strmake( "--cc-cmd=%s", strarray_tostring( tool, " " )));
     if (!is_pe)
     {
-        tool = build_tool_name( target_name, tool_ld );
+        tool = build_tool_name( cpu, tool_ld );
         strarray_add( &spec_args, strmake( "--ld-cmd=%s", strarray_tostring( tool, " " )));
     }
 
@@ -1145,46 +1130,27 @@ static void build_spec_obj( const char *spec_file, const char *output_file,
         strarray_add(&spec_args, output_name);
     }
 
-    if (!is_shared)
-    {
-        strarray_add(&spec_args, "--subsystem");
-        strarray_add(&spec_args, is_gui_app ? "windows" : "console");
-        if (large_address_aware) strarray_add( &spec_args, "--large-address-aware" );
-    }
+    strarray_add( &spec_args, "--subsystem" );
+    strarray_add( &spec_args, subsystem );
 
-    if (target.platform == PLATFORM_WINDOWS && target.cpu == CPU_i386)
-        strarray_add(&spec_args, "--safeseh");
+    if (!is_shared && large_address_aware) strarray_add( &spec_args, "--large-address-aware" );
 
-    if (entry_point)
-    {
-        strarray_add(&spec_args, "--entry");
-        strarray_add(&spec_args, entry_point);
-    }
+    if (entry_point) strarray_add( &spec_args, strmake( "--entry=%s", entry_point ));
 
-    if (subsystem)
-    {
-        strarray_add(&spec_args, "--subsystem");
-        strarray_add(&spec_args, subsystem);
-    }
-
-    if (!is_pe)
-    {
-        for (i = 0; i < delayimports.count; i++)
-            strarray_add(&spec_args, strmake("-d%s", delayimports.str[i]));
-    }
+    if (!is_pe) STRARRAY_FOR_EACH( imp, &delayimports ) strarray_add(&spec_args, strmake("-d%s", imp));
 
     strarray_addall( &spec_args, resources );
 
     /* add other files */
     strarray_add(&spec_args, "--");
-    for (i = 0; i < files.count; i++)
+    STRARRAY_FOR_EACH( file, &files )
     {
-	switch(files.str[i][1])
+	switch(file[1])
 	{
 	    case 'd':
 	    case 'a':
 	    case 'o':
-		strarray_add(&spec_args, files.str[i] + 2);
+		strarray_add(&spec_args, file + 2);
 		break;
 	}
     }
@@ -1196,7 +1162,6 @@ static void build_spec_obj( const char *spec_file, const char *output_file,
 /* run winebuild to generate a data-only library */
 static void build_data_lib( const char *spec_file, const char *output_file, struct strarray files )
 {
-    unsigned int i;
     struct strarray spec_args = get_winebuild_args( target_alias );
 
     strarray_add(&spec_args, is_shared ? "--dll" : "--exe");
@@ -1207,10 +1172,12 @@ static void build_data_lib( const char *spec_file, const char *output_file, stru
         strarray_add(&spec_args, "-E");
         strarray_add(&spec_args, spec_file);
     }
+    strarray_add( &spec_args, "--data-only" );
+    strarray_add( &spec_args, "--subsystem" );
+    strarray_add( &spec_args, subsystem );
 
     /* add resource files */
-    for (i = 0; i < files.count; i++)
-	if (files.str[i][1] == 'r') strarray_add(&spec_args, files.str[i]);
+    STRARRAY_FOR_EACH( file, &files ) if (file[1] == 'r') strarray_add(&spec_args, file);
 
     spawn(spec_args, 0);
 }
@@ -1224,10 +1191,8 @@ static void build(struct strarray input_files, const char *output)
     struct strarray link_args;
     char *output_file;
     const char *output_name, *spec_file, *lang;
-    const char *libgcc = NULL;
     int generate_app_loader = 1;
     const char *crt_lib = NULL;
-    unsigned int i, j;
 
     /* NOTE: for the files array we'll use the following convention:
      *    -axxx:  xxx is an archive (.a)
@@ -1275,14 +1240,14 @@ static void build(struct strarray input_files, const char *output)
     else
     {
         strarray_add(&lib_dirs, strmake("%s/dlls", wine_objdir));
+        strarray_add(&lib_dirs, strmake("%s/libs", wine_objdir));
         strarray_addall(&lib_dirs, lib_path_dirs);
     }
 
     /* mark the files with their appropriate type */
     spec_file = lang = 0;
-    for ( j = 0; j < input_files.count; j++ )
+    STRARRAY_FOR_EACH( file, &input_files )
     {
-	const char* file = input_files.str[j];
 	if (file[0] != '-')
 	{
 	    switch(get_file_type(file))
@@ -1334,7 +1299,7 @@ static void build(struct strarray input_files, const char *output)
 
     if (!wine_objdir && !nodefaultlibs)
     {
-        if (is_gui_app)
+        if (!strncmp( subsystem, "windows", 7 ))
 	{
 	    add_library(lib_dirs, &files, "shell32");
 	    add_library(lib_dirs, &files, "comdlg32");
@@ -1343,10 +1308,15 @@ static void build(struct strarray input_files, const char *output)
         add_library(lib_dirs, &files, "advapi32");
         add_library(lib_dirs, &files, "user32");
         add_library(lib_dirs, &files, "winecrt0");
-        if (target.platform == PLATFORM_WINDOWS)
-            add_library(lib_dirs, &files, "compiler-rt");
+        if (is_pe) add_library(lib_dirs, &files, "compiler-rt");
         if (use_msvcrt)
         {
+            if (processor == proc_cxx)
+            {
+                add_library(lib_dirs, &files, "c++");
+                add_library(lib_dirs, &files, "msvcp140");
+                add_library(lib_dirs, &files, "vcruntime140");
+            }
             if (!crt_lib)
             {
                 if (strncmp( output_name, "msvcr", 5 ) &&
@@ -1364,30 +1334,27 @@ static void build(struct strarray input_files, const char *output)
     /* set default entry point, if needed */
     if (!entry_point)
     {
-        if (subsystem && !strcmp( subsystem, "native" ))
+        if (!strcmp( subsystem, "native" ))
             entry_point = (is_pe && target.cpu == CPU_i386) ? "DriverEntry@8" : "DriverEntry";
         else if (use_msvcrt && !is_shared && !is_win16_app)
             entry_point = is_unicode_app ? "wmainCRTStartup" : "mainCRTStartup";
     }
 
     /* run winebuild to generate the .spec.o file */
-    if (data_only)
+    if (data_only || (!is_pe && entry_point && !*entry_point))
     {
         build_data_lib( spec_file, output_file, files );
         return;
     }
 
-    for (i = 0; i < files.count; i++)
-	if (files.str[i][1] == 'r') strarray_add( &resources, files.str[i] );
+    STRARRAY_FOR_EACH( file, &files ) if (file[1] == 'r') strarray_add( &resources, file );
 
-    build_spec_obj( spec_file, output_file, target_alias, files, resources, &spec_objs );
     if (is_arm64x)
     {
-        const char *suffix = strchr( target_alias, '-' );
-        if (!suffix) suffix = "";
-        build_spec_obj( spec_file, output_file, strmake( "aarch64%s", suffix ),
-                        files, empty_strarray, &spec_objs );
+        build_spec_obj( spec_file, output_file, CPU_ARM64EC, files, resources, &spec_objs );
+        build_spec_obj( spec_file, output_file, CPU_ARM64, files, empty_strarray, &spec_objs );
     }
+    else build_spec_obj( spec_file, output_file, target.cpu, files, resources, &spec_objs );
 
     if (fake_module) return;  /* nothing else to do */
 
@@ -1396,41 +1363,28 @@ static void build(struct strarray input_files, const char *output)
 
     /* link everything together now */
     link_args = get_link_args( output_name );
-
-    switch (target.platform)
-    {
-    case PLATFORM_MINGW:
-    case PLATFORM_CYGWIN:
-        libgcc = find_libgcc();
-        if (!libgcc) libgcc = "-lgcc";
-        break;
-    default:
-        break;
-    }
-
     strarray_add(&link_args, "-o");
     strarray_add(&link_args, output_file_name);
 
-    for ( j = 0; j < lib_dirs.count; j++ )
-	strarray_add(&link_args, strmake("-L%s", lib_dirs.str[j]));
+    STRARRAY_FOR_EACH( dir, &lib_dirs ) strarray_add(&link_args, strmake("-L%s", dir));
 
     strarray_addall( &link_args, spec_objs );
 
     if (is_pe)
     {
-        for (j = 0; j < delayimports.count; j++)
+        STRARRAY_FOR_EACH( imp, &delayimports )
         {
             if (target.platform == PLATFORM_WINDOWS)
-                strarray_add(&link_args, strmake("-Wl,-delayload:%s", delayimports.str[j]));
+                strarray_add(&link_args, strmake("-Wl,-delayload:%s", imp));
             else
-                strarray_add(&link_args, strmake("-Wl,-delayload,%s",delayimports.str[j]));
+                strarray_add(&link_args, strmake("-Wl,-delayload,%s",imp));
         }
     }
 
-    for ( j = 0; j < files.count; j++ )
+    STRARRAY_FOR_EACH( file, &files )
     {
-	const char* name = files.str[j] + 2;
-	switch(files.str[j][1])
+	const char* name = file + 2;
+	switch(file[1])
 	{
 	    case 'l':
 		strarray_add(&link_args, strmake("-l%s", name));
@@ -1452,7 +1406,7 @@ static void build(struct strarray input_files, const char *output)
 		strarray_add(&link_args, name);
 		break;
 	    case 'W':
-		strarray_add(&link_args, files.str[j]);
+		strarray_add(&link_args, file);
 		break;
 	}
     }
@@ -1464,24 +1418,22 @@ static void build(struct strarray input_files, const char *output)
 	strarray_add(&link_args, "-lc");
     }
 
-    if (libgcc) strarray_add(&link_args, libgcc);
-
     atexit( cleanup_output_files );
 
     spawn(link_args, 0);
 
-    for (i = 0; i < output_debug_files.count; i++)
+    STRARRAY_FOR_EACH( file, &output_debug_files )
     {
         struct strarray tool, objcopy;
 
-        if (strendswith(output_debug_files.str[i], ".pdb")) continue;
-        objcopy = build_tool_name(target_alias, tool_objcopy);
+        if (strendswith(file, ".pdb")) continue;
+        objcopy = build_tool_name(target.cpu, tool_objcopy);
 
         tool = empty_strarray;
         strarray_addall( &tool, objcopy );
         strarray_add(&tool, "--only-keep-debug");
         strarray_add(&tool, output_file_name);
-        strarray_add(&tool, output_debug_files.str[i]);
+        strarray_add(&tool, file);
         spawn(tool, 1);
 
         tool = empty_strarray;
@@ -1493,7 +1445,7 @@ static void build(struct strarray input_files, const char *output)
         tool = empty_strarray;
         strarray_addall( &tool, objcopy );
         strarray_add(&tool, "--add-gnu-debuglink");
-        strarray_add(&tool, output_debug_files.str[i]);
+        strarray_add(&tool, file);
         strarray_add(&tool, output_file_name);
         spawn(tool, 0);
     }
@@ -1506,9 +1458,9 @@ static void build(struct strarray input_files, const char *output)
             error("--out-implib requires a .spec or .def file\n");
 
         implib_args = get_winebuild_args( target_alias );
-        tool = build_tool_name( target_alias, tool_cc );
+        tool = build_tool_name( target.cpu, tool_cc );
         strarray_add( &implib_args, strmake( "--cc-cmd=%s", strarray_tostring( tool, " " )));
-        tool = build_tool_name( target_alias, tool_ld );
+        tool = build_tool_name( target.cpu, tool_ld );
         strarray_add( &implib_args, strmake( "--ld-cmd=%s", strarray_tostring( tool, " " )));
 
         strarray_add(&implib_args, "--implib");
@@ -1640,6 +1592,7 @@ int main(int argc, char **argv)
     int i, c, next_is_arg = 0;
     int raw_compiler_arg, raw_linker_arg, raw_winebuild_arg;
     struct strarray args = empty_strarray;
+    bool is_gui_app = false;
     const char* option_arg;
     char* str;
 
@@ -1709,7 +1662,8 @@ int main(int argc, char **argv)
                     next_is_arg = strcmp("-target", args.str[i]) == 0;
                     break;
 		case '-':
-		    next_is_arg = (strcmp("--param", args.str[i]) == 0 ||
+		    next_is_arg = (strcmp("--cc-cmd", args.str[i]) == 0 ||
+                                   strcmp("--param", args.str[i]) == 0 ||
                                    strcmp("--sysroot", args.str[i]) == 0 ||
                                    strcmp("--target", args.str[i]) == 0 ||
                                    strcmp("--wine-objdir", args.str[i]) == 0 ||
@@ -1937,6 +1891,16 @@ int main(int argc, char **argv)
                                 entry_point = xstrdup( Wl.str[++j] );
                                 continue;
                             }
+                            if (!strncmp(Wl.str[j], "--entry=", 8))
+                            {
+                                entry_point = xstrdup( Wl.str[j] + 8 );
+                                continue;
+                            }
+                            if (!strcmp(Wl.str[j], "-noentry"))
+                            {
+                                entry_point = "";
+                                continue;
+                            }
                             if (!strcmp(Wl.str[j], "-delayload") && j < Wl.count - 1)
                             {
                                 strarray_add( &delayimports, Wl.str[++j] );
@@ -1972,13 +1936,13 @@ int main(int argc, char **argv)
                     }
 		    else if (strncmp("-Wb,", args.str[i], 4) == 0)
 		    {
-                        unsigned int j;
                         struct strarray Wb = strarray_fromstring(args.str[i] + 4, ",");
-                        for (j = 0; j < Wb.count; j++)
+                        STRARRAY_FOR_EACH( arg, &Wb )
                         {
-                            if (!strcmp(Wb.str[j], "--data-only")) data_only = true;
-                            if (!strcmp(Wb.str[j], "--fake-module")) fake_module = true;
-                            else strarray_add( &winebuild_args, Wb.str[j] );
+                            if (!strcmp(arg, "--data-only")) data_only = true;
+                            else if (!strcmp(arg, "--fake-module")) fake_module = true;
+                            else strarray_add( &winebuild_args, arg );
+                            if (!strcmp(arg, "--safeseh")) safeseh = true;
                         }
                         raw_compiler_arg = raw_linker_arg = 0;
 		    }
@@ -1995,6 +1959,11 @@ int main(int argc, char **argv)
                     {
                         no_default_config = true;
                         raw_compiler_arg = raw_linker_arg = 1;
+                    }
+                    else if (is_option( args, i, "--cc-cmd", &option_arg ))
+                    {
+                        cc_cmd = option_arg;
+                        raw_compiler_arg = raw_linker_arg = 0;
                     }
                     else if (is_option( args, i, "--sysroot", &option_arg ))
                     {
@@ -2067,6 +2036,14 @@ int main(int argc, char **argv)
         section_align = (target.cpu == CPU_ARM64 || target.cpu == CPU_ARM64EC) ? "0x10000" : "0x1000";
 
     if (!file_align) file_align = section_align;
+
+    if (!is_pe && target.cpu != CPU_i386 && target.cpu != CPU_x86_64)
+        error( "Non-PE builds are not supported on this platform. You need to use something like '--target=%s-windows'.\n",
+               target.cpu == CPU_ARM ? "arm" : "aarch64" );
+
+    if (!subsystem) subsystem = is_gui_app ? "windows" : "console";
+    if (!strcmp( subsystem, "windows" ) || !strcmp( subsystem, "console" ))
+        subsystem = strmake( "%s:6.0", subsystem );
 
     if (!winebuild)
     {

@@ -125,8 +125,7 @@ typedef unsigned char  WS_u_char;
 typedef unsigned short WS_u_short;
 typedef unsigned int   WS_u_int;
 typedef ULONG          WS_u_long;
-#elif (defined(_MSC_VER) || defined(__MINGW32__) || defined(__WATCOMC__)) && !defined(_BSDTYPES_DEFINED)
-/* MinGW doesn't define the u_xxx types */
+#elif (defined(__MINGW32__) || defined (_MSC_VER) || defined(__WINE_USE_MSVCRT)) && !defined(_BSDTYPES_DEFINED)
 typedef unsigned char  u_char;
 typedef unsigned short u_short;
 typedef unsigned int   u_int;
@@ -638,6 +637,48 @@ typedef struct /*WS(pollfd)*/
     SHORT revents;
 } WSAPOLLFD;
 
+typedef struct SOCK_NOTIFY_REGISTRATION
+{
+    SOCKET socket;
+    void *completionKey;
+    UINT16 eventFilter;
+    UINT8 operation;
+    UINT8 triggerFlags;
+    DWORD registrationResult;
+} SOCK_NOTIFY_REGISTRATION;
+
+#define SOCK_NOTIFY_REGISTER_EVENT_NONE     0x00
+#define SOCK_NOTIFY_REGISTER_EVENT_IN       0x01
+#define SOCK_NOTIFY_REGISTER_EVENT_OUT      0x02
+#define SOCK_NOTIFY_REGISTER_EVENT_HANGUP   0x04
+#define SOCK_NOTIFY_REGISTER_EVENTS_ALL     (SOCK_NOTIFY_REGISTER_EVENT_IN | SOCK_NOTIFY_REGISTER_EVENT_OUT | \
+                                             SOCK_NOTIFY_REGISTER_EVENT_HANGUP)
+
+#define SOCK_NOTIFY_EVENT_IN                SOCK_NOTIFY_REGISTER_EVENT_IN
+#define SOCK_NOTIFY_EVENT_OUT               SOCK_NOTIFY_REGISTER_EVENT_OUT
+#define SOCK_NOTIFY_EVENT_HANGUP            SOCK_NOTIFY_REGISTER_EVENT_HANGUP
+#define SOCK_NOTIFY_EVENT_ERR               0x40
+#define SOCK_NOTIFY_EVENT_REMOVE            0x80
+#define SOCK_NOTIFY_EVENTS_ALL              (SOCK_NOTIFY_REGISTER_EVENTS_ALL | SOCK_NOTIFY_EVENT_ERR | \
+                                             SOCK_NOTIFY_EVENT_REMOVE)
+
+#define SOCK_NOTIFY_OP_NONE                 0x00
+#define SOCK_NOTIFY_OP_ENABLE               0x01
+#define SOCK_NOTIFY_OP_DISABLE              0x02
+#define SOCK_NOTIFY_OP_REMOVE               0x04
+
+#define SOCK_NOTIFY_TRIGGER_ONESHOT         0x01
+#define SOCK_NOTIFY_TRIGGER_PERSISTENT      0x02
+#define SOCK_NOTIFY_TRIGGER_LEVEL           0x04
+#define SOCK_NOTIFY_TRIGGER_EDGE            0x08
+#define SOCK_NOTIFY_TRIGGER_ALL             (SOCK_NOTIFY_TRIGGER_ONESHOT | SOCK_NOTIFY_TRIGGER_PERSISTENT | \
+                                             SOCK_NOTIFY_TRIGGER_LEVEL | SOCK_NOTIFY_TRIGGER_EDGE)
+
+static inline UINT32 SocketNotificationRetrieveEvents(OVERLAPPED_ENTRY *notification)
+{
+    return notification->dwNumberOfBytesTransferred;
+}
+
 typedef struct WS(hostent)
 {
     char *h_name;
@@ -1114,6 +1155,7 @@ WINSOCK_API_LINKAGE int WINAPI WS(shutdown)(SOCKET, int);
 WINSOCK_API_LINKAGE SOCKET WINAPI WS(socket)(int, int, int);
 
 WINSOCK_API_LINKAGE int WINAPI GetHostNameW(WCHAR *, int);
+WINSOCK_API_LINKAGE DWORD WINAPI ProcessSocketNotifications(HANDLE, UINT32, SOCK_NOTIFY_REGISTRATION *, UINT32, ULONG, OVERLAPPED_ENTRY *, UINT32 *);
 WINSOCK_API_LINKAGE SOCKET WINAPI WSAAccept(SOCKET,struct WS(sockaddr)*,LPINT,LPCONDITIONPROC,DWORD_PTR);
 WINSOCK_API_LINKAGE INT WINAPI WSAAddressToStringA(LPSOCKADDR,DWORD,LPWSAPROTOCOL_INFOA,LPSTR,LPDWORD);
 WINSOCK_API_LINKAGE INT WINAPI WSAAddressToStringW(LPSOCKADDR,DWORD,LPWSAPROTOCOL_INFOW,LPWSTR,LPDWORD);
@@ -1267,7 +1309,7 @@ typedef INT (WINAPI *LPFN_WSASETSERVICEW)(LPWSAQUERYSETW,WSAESETSERVICEOP,DWORD)
 typedef SOCKET (WINAPI *LPFN_WSASOCKETA)(int,int,int,LPWSAPROTOCOL_INFOA,GROUP,DWORD);
 typedef SOCKET (WINAPI *LPFN_WSASOCKETW)(int,int,int,LPWSAPROTOCOL_INFOW,GROUP,DWORD);
 typedef INT (WINAPI *LPFN_WSASTRINGTOADDRESSA)(LPSTR,INT,LPWSAPROTOCOL_INFOA,LPSOCKADDR,LPINT);
-typedef INT (WINAPI *LPFN_WSASTRINGTOADDRESSW)(LPSTR,INT,LPWSAPROTOCOL_INFOA,LPSOCKADDR,LPINT);
+typedef INT (WINAPI *LPFN_WSASTRINGTOADDRESSW)(LPSTR,INT,LPWSAPROTOCOL_INFOW,LPSOCKADDR,LPINT);
 #define LPFN_WSASOCKET             WINELIB_NAME_AW(LPFN_WSASOCKET)
 #define LPFN_WSASTRINGTOADDRESS    WINELIB_NAME_AW(LPFN_WSASTRINGTOADDRESS)
 typedef DWORD (WINAPI *LPFN_WSAWAITFORMULTIPLEEVENTS)(DWORD,const WSAEVENT*,BOOL,DWORD,BOOL);

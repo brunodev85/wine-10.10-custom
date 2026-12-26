@@ -62,6 +62,7 @@ typedef struct {
     SHORT func_disp_idx;
     USHORT argc;
     USHORT default_value_cnt;
+    BOOLEAN noattr;
     VARTYPE prop_vt;
     VARTYPE *arg_types;
     func_arg_info_t *arg_info;
@@ -136,6 +137,8 @@ PRIVATE_TID_LIST
 #undef XIID
 #undef XDIID
 };
+
+static nsresult NSAPI dispex_unlink(void*);
 
 static HRESULT load_typelib(void)
 {
@@ -281,15 +284,14 @@ static BOOL is_arg_type_supported(VARTYPE vt)
     return FALSE;
 }
 
-static void add_func_info(dispex_data_t *data, tid_t tid, const FUNCDESC *desc, ITypeInfo *dti,
-                          dispex_hook_invoke_t hook, const WCHAR *name_override)
+static void add_func_info(dispex_data_t *data, tid_t tid, const FUNCDESC *desc, ITypeInfo *dti, const dispex_hook_t *hook)
 {
     func_info_t *info;
     BSTR name;
     HRESULT hres;
 
-    if(name_override)
-        name = SysAllocString(name_override);
+    if(hook && hook->name)
+        name = SysAllocString(hook->name);
     else if(desc->wFuncFlags & FUNCFLAG_FRESTRICTED)
         return;
     else {
@@ -332,7 +334,8 @@ static void add_func_info(dispex_data_t *data, tid_t tid, const FUNCDESC *desc, 
         info->tid = tid;
         info->func_disp_idx = -1;
         info->prop_vt = VT_EMPTY;
-        info->hook = hook;
+        info->hook = hook ? hook->invoke : NULL;
+        info->noattr = hook ? hook->noattr : FALSE;
     }else {
         SysFreeString(name);
     }
@@ -342,6 +345,7 @@ static void add_func_info(dispex_data_t *data, tid_t tid, const FUNCDESC *desc, 
 
         info->func_disp_idx = data->func_disp_cnt++;
         info->argc = desc->cParams;
+        info->noattr = TRUE;
 
         assert(info->argc < MAX_ARGS);
         assert(desc->funckind == FUNC_DISPATCH);
@@ -480,10 +484,8 @@ static HRESULT process_interface(dispex_data_t *data, tid_t tid, ITypeInfo *disp
             }
         }
 
-        if(!hook || hook->invoke || hook->name) {
-            add_func_info(data, tid, funcdesc, disp_typeinfo ? disp_typeinfo : typeinfo,
-                          hook ? hook->invoke : NULL, hook ? hook->name : NULL);
-        }
+        if(!hook || hook->invoke || hook->name || hook->noattr)
+            add_func_info(data, tid, funcdesc, disp_typeinfo ? disp_typeinfo : typeinfo, hook);
 
         ITypeInfo_ReleaseFuncDesc(typeinfo, funcdesc);
     }
@@ -868,6 +870,7 @@ static HRESULT dispex_value(DispatchEx *This, LCID lcid, WORD flags, DISPPARAMS 
         return This->info->vtbl->value(This, lcid, flags, params, res, ei, caller);
 
     switch(flags) {
+    case DISPATCH_PROPERTYGET | DISPATCH_METHOD:
     case DISPATCH_PROPERTYGET:
         V_VT(res) = VT_BSTR;
         hres = dispex_to_string(This, &V_BSTR(res));
@@ -1384,7 +1387,10 @@ HRESULT dispex_get_chain_builtin_id(DispatchEx *dispex, const WCHAR *name, DWORD
     const dispex_data_t *info = dispex->info;
     HRESULT hres;
 
-    assert(compat_mode >= COMPAT_MODE_IE9);
+    hres = get_builtin_id(info, name, flags, pid);
+    if(hres != DISP_E_UNKNOWNNAME || compat_mode < COMPAT_MODE_IE9)
+        return hres;
+    info = info->desc->prototype_info[compat_mode - COMPAT_MODE_IE9];
 
     for(;;) {
         hres = get_builtin_id(info, name, flags, pid);
@@ -1872,6 +1878,43 @@ HRESULT remove_attribute(DispatchEx *This, DISPID id, VARIANT_BOOL *success)
     }
 }
 
+BOOL is_builtin_attribute(DispatchEx *dispex, DISPID id)
+{
+    func_info_t *func;
+
+    if(get_dispid_type(id) != DISPEXPROP_BUILTIN)
+        return FALSE;
+
+    if(FAILED(get_builtin_func(dispex->info, id, &func)))
+        return FALSE;
+
+    return func->func_disp_idx < 0;
+}
+
+BOOL is_builtin_value(DispatchEx *dispex, DISPID id)
+{
+    func_info_t *func;
+
+    if(get_dispid_type(id) != DISPEXPROP_BUILTIN)
+        return FALSE;
+
+    if(FAILED(get_builtin_func(dispex->info, id, &func)))
+        return FALSE;
+
+    if(func->func_disp_idx < 0)
+        return TRUE;
+
+    if(dispex->dynamic_data && dispex->dynamic_data->func_disps) {
+        func_obj_entry_t *entry = dispex->dynamic_data->func_disps + func->func_disp_idx;
+
+        if(entry->func_obj && (V_VT(&entry->val) != VT_DISPATCH ||
+           V_DISPATCH(&entry->val) != (IDispatch*)&entry->func_obj->dispex.IWineJSDispatchHost_iface))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
 static dispex_data_t *ensure_dispex_info(dispex_static_data_t *desc, compat_mode_t compat_mode)
 {
     if(!desc->info_cache[compat_mode]) {
@@ -1996,6 +2039,25 @@ HRESULT dispex_to_string(DispatchEx *dispex, BSTR *ret)
     return *ret ? S_OK : E_OUTOFMEMORY;
 }
 
+BOOL dispex_builtin_is_noattr(DispatchEx *dispex, DISPID id)
+{
+    func_info_t *func;
+    HRESULT hres;
+
+    hres = get_builtin_func(dispex->info, id, &func);
+    assert(SUCCEEDED(hres));
+
+    if(func->func_disp_idx >= 0 && dispex->dynamic_data && dispex->dynamic_data->func_disps) {
+        func_obj_entry_t *entry = dispex->dynamic_data->func_disps + func->func_disp_idx;
+
+        if(entry->func_obj && (V_VT(&entry->val) != VT_DISPATCH ||
+           V_DISPATCH(&entry->val) != (IDispatch*)&entry->func_obj->dispex.IWineJSDispatchHost_iface))
+            return FALSE;
+    }
+
+    return func->noattr;
+}
+
 static inline DispatchEx *impl_from_IWineJSDispatchHost(IWineJSDispatchHost *iface)
 {
     return CONTAINING_RECORD(iface, DispatchEx, IWineJSDispatchHost_iface);
@@ -2017,7 +2079,10 @@ static HRESULT WINAPI DispatchEx_QueryInterface(IWineJSDispatchHost *iface, REFI
         *ppv = &This->IWineJSDispatchHost_iface;
     else if(IsEqualGUID(&IID_IWineJSDispatchHost, riid))
         *ppv = &This->IWineJSDispatchHost_iface;
-    else if(IsEqualGUID(&IID_nsXPCOMCycleCollectionParticipant, riid)) {
+    else if(IsEqualGUID(&IID_IWineGetJSDispatch, riid)) {
+        *ppv = This->jsdisp;
+        return S_OK;
+    }else if(IsEqualGUID(&IID_nsXPCOMCycleCollectionParticipant, riid)) {
         *ppv = &dispex_ccp;
         return S_OK;
     }else if(IsEqualGUID(&IID_nsCycleCollectionISupports, riid)) {
@@ -2813,6 +2878,27 @@ static HRESULT WINAPI JSDispatchHost_ToString(IWineJSDispatchHost *iface, BSTR *
     return dispex_to_string(This, str);
 }
 
+static ULONG WINAPI JSDispatchHost_GetRefCount(IWineJSDispatchHost *iface)
+{
+    DispatchEx *This = impl_from_IWineJSDispatchHost(iface);
+
+    return NS_REFCOUNT_VALUE(This->ccref);
+}
+
+static HRESULT WINAPI JSDispatchHost_Traverse(IWineJSDispatchHost *iface, void *context, const struct cc_traverse_ops *ops)
+{
+    DispatchEx *This = impl_from_IWineJSDispatchHost(iface);
+
+    return cc_participant_Traverse(&cc_participant, &This->IWineJSDispatchHost_iface, &dispex_ccp, context, ops);
+}
+
+static void WINAPI JSDispatchHost_Unlink(IWineJSDispatchHost *iface)
+{
+    DispatchEx *This = impl_from_IWineJSDispatchHost(iface);
+
+    dispex_unlink(&This->IWineJSDispatchHost_iface);
+}
+
 static IWineJSDispatchHostVtbl JSDispatchHostVtbl = {
     DispatchEx_QueryInterface,
     DispatchEx_AddRef,
@@ -2840,7 +2926,311 @@ static IWineJSDispatchHostVtbl JSDispatchHostVtbl = {
     JSDispatchHost_FillProperties,
     JSDispatchHost_GetOuterDispatch,
     JSDispatchHost_ToString,
+    JSDispatchHost_GetRefCount,
+    JSDispatchHost_Traverse,
+    JSDispatchHost_Unlink
 };
+
+struct cc_callback_ctx {
+    void *context;
+    const struct cc_traverse_ops *ops;
+    nsCycleCollectionTraversalCallback cb;
+    HRESULT hres;
+};
+
+static inline struct cc_callback_ctx *impl_from_nsCycleCollectionTraversalCallback(nsCycleCollectionTraversalCallback *cb)
+{
+    return CONTAINING_RECORD(cb, struct cc_callback_ctx, cb);
+}
+
+static void NSAPI cc_callback_DescribeRefCountedNode(nsCycleCollectionTraversalCallback *This, nsrefcnt refcount, const char *objName)
+{
+    struct cc_callback_ctx *ctx = impl_from_nsCycleCollectionTraversalCallback(This);
+    if(SUCCEEDED(ctx->hres))
+        ctx->hres = ctx->ops->advise_ref_count(ctx->context, refcount);
+}
+
+static void NSAPI cc_callback_DescribeGCedNode(nsCycleCollectionTraversalCallback *This, unsigned char isMarked, const char *objName, UINT64 compartmentAddress)
+{
+}
+
+static void NSAPI cc_callback_NoteXPCOMChild(nsCycleCollectionTraversalCallback *This, nsISupports *child)
+{
+    struct cc_callback_ctx *ctx = impl_from_nsCycleCollectionTraversalCallback(This);
+    if(ctx->hres == S_OK && child)
+        ctx->hres = ctx->ops->note_edge(ctx->context, (IUnknown*)child);
+}
+
+static void NSAPI cc_callback_NoteJSObject(nsCycleCollectionTraversalCallback *This, void *child)
+{
+    /* FIXME: somehow obtain the participant and traverse JS objects */
+}
+
+static void NSAPI cc_callback_NoteJSScript(nsCycleCollectionTraversalCallback *This, void *child)
+{
+}
+
+static void NSAPI cc_callback_NoteNativeChild(nsCycleCollectionTraversalCallback *This, void *child, nsCycleCollectionParticipant *participant)
+{
+    struct cc_callback_ctx *ctx = impl_from_nsCycleCollectionTraversalCallback(This);
+    if(ctx->hres == S_OK && child)
+        ctx->hres = ctx->ops->note_raw_edge(ctx->context, child, participant);
+}
+
+static void NSAPI cc_callback_NoteNextEdgeName(nsCycleCollectionTraversalCallback *This, const char *name)
+{
+}
+
+static const nsCycleCollectionTraversalCallbackVtbl cc_callback_vtbl = {
+    cc_callback_DescribeRefCountedNode,
+    cc_callback_DescribeGCedNode,
+    cc_callback_NoteXPCOMChild,
+    cc_callback_NoteJSObject,
+    cc_callback_NoteJSScript,
+    cc_callback_NoteNativeChild,
+    cc_callback_NoteNextEdgeName
+};
+
+HRESULT WINAPI cc_participant_Traverse(IWineCCParticipant *This, void *obj, void *participant, void *context, const struct cc_traverse_ops *ops)
+{
+    nsCycleCollectionParticipant *ccp = participant;
+    struct cc_callback_ctx ctx;
+    nsresult nsres;
+
+    ctx.cb.lpVtbl = &cc_callback_vtbl;
+    ctx.cb.flags = nsCycleCollectionTraversalCallback_WANT_ALL_TRACES;
+    ctx.context = context;
+    ctx.ops = ops;
+    ctx.hres = S_FALSE;
+
+    nsres = ccp->lpVtbl->Traverse(ccp, obj, &ctx.cb);
+    return NS_FAILED(nsres) ? map_nsresult(nsres) : ctx.hres;
+}
+
+static const IWineCCParticipantVtbl cc_participant_vtbl = {
+    cc_participant_Traverse,
+};
+
+IWineCCParticipant cc_participant = { .lpVtbl = &cc_participant_vtbl };
+
+struct EnumVARIANT {
+    IEnumVARIANT IEnumVARIANT_iface;
+    nsCycleCollectingAutoRefCnt ccref;
+
+    DispatchEx *collection;
+    ULONG iter;
+};
+
+static ExternalCycleCollectionParticipant enum_ccp;
+
+static inline struct EnumVARIANT *impl_from_IEnumVARIANT(IEnumVARIANT *iface)
+{
+    return CONTAINING_RECORD(iface, struct EnumVARIANT, IEnumVARIANT_iface);
+}
+
+static HRESULT WINAPI EnumVARIANT_QueryInterface(IEnumVARIANT *iface, REFIID riid, void **ppv)
+{
+    struct EnumVARIANT *This = impl_from_IEnumVARIANT(iface);
+
+    TRACE("(%p)->(%s %p)\n", This, debugstr_mshtml_guid(riid), ppv);
+
+    if(IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IEnumVARIANT)) {
+        *ppv = &This->IEnumVARIANT_iface;
+    }else if(IsEqualGUID(&IID_nsXPCOMCycleCollectionParticipant, riid)) {
+        *ppv = &enum_ccp;
+        return S_OK;
+    }else if(IsEqualGUID(&IID_nsCycleCollectionISupports, riid)) {
+        *ppv = &This->IEnumVARIANT_iface;
+        return S_OK;
+    }else {
+        FIXME("Unsupported iface %s\n", debugstr_mshtml_guid(riid));
+        *ppv = NULL;
+        return E_NOINTERFACE;
+    }
+
+    IUnknown_AddRef((IUnknown*)*ppv);
+    return S_OK;
+}
+
+static ULONG WINAPI EnumVARIANT_AddRef(IEnumVARIANT *iface)
+{
+    struct EnumVARIANT *This = impl_from_IEnumVARIANT(iface);
+    LONG ref = ccref_incr(&This->ccref, (nsISupports*)&This->IEnumVARIANT_iface);
+
+    TRACE("(%p) ref=%ld\n", This, ref);
+
+    return ref;
+}
+
+static ULONG WINAPI EnumVARIANT_Release(IEnumVARIANT *iface)
+{
+    struct EnumVARIANT *This = impl_from_IEnumVARIANT(iface);
+    LONG ref = ccref_decr(&This->ccref, (nsISupports*)&This->IEnumVARIANT_iface, &enum_ccp);
+
+    TRACE("(%p) ref=%ld\n", This, ref);
+
+    return ref;
+}
+
+static HRESULT WINAPI EnumVARIANT_Next(IEnumVARIANT *iface, ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched)
+{
+    struct EnumVARIANT *This = impl_from_IEnumVARIANT(iface);
+    ULONG iter = This->iter, len, fetched = 0;
+    DispatchEx *col = This->collection;
+    HRESULT hres;
+
+    TRACE("(%p)->(%ld %p %p)\n", This, celt, rgVar, pCeltFetched);
+
+    len = col->info->vtbl->collection_len(col);
+
+    while(iter + fetched < len && fetched < celt) {
+        hres = col->info->vtbl->collection_item(col, iter + fetched, &V_DISPATCH(rgVar + fetched));
+        if(FAILED(hres)) {
+            while(fetched--)
+                VariantClear(rgVar + fetched);
+            return hres;
+        }
+        V_VT(rgVar + fetched) = V_DISPATCH(rgVar + fetched) ? VT_DISPATCH : VT_NULL;
+        fetched++;
+    }
+
+    This->iter = iter + fetched;
+    if(pCeltFetched)
+        *pCeltFetched = fetched;
+    return fetched == celt ? S_OK : S_FALSE;
+}
+
+static HRESULT WINAPI EnumVARIANT_Skip(IEnumVARIANT *iface, ULONG celt)
+{
+    struct EnumVARIANT *This = impl_from_IEnumVARIANT(iface);
+    ULONG len;
+
+    TRACE("(%p)->(%ld)\n", This, celt);
+
+    len = This->collection->info->vtbl->collection_len(This->collection);
+
+    if(This->iter + celt > len) {
+        This->iter = len;
+        return S_FALSE;
+    }
+
+    This->iter += celt;
+    return S_OK;
+}
+
+static HRESULT WINAPI EnumVARIANT_Reset(IEnumVARIANT *iface)
+{
+    struct EnumVARIANT *This = impl_from_IEnumVARIANT(iface);
+
+    TRACE("(%p)->()\n", This);
+
+    This->iter = 0;
+    return S_OK;
+}
+
+static HRESULT WINAPI EnumVARIANT_Clone(IEnumVARIANT *iface, IEnumVARIANT **ppEnum)
+{
+    struct EnumVARIANT *This = impl_from_IEnumVARIANT(iface);
+
+    FIXME("(%p)->(%p)\n", This, ppEnum);
+
+    return E_NOTIMPL;
+}
+
+static const IEnumVARIANTVtbl EnumVARIANTVtbl = {
+    EnumVARIANT_QueryInterface,
+    EnumVARIANT_AddRef,
+    EnumVARIANT_Release,
+    EnumVARIANT_Next,
+    EnumVARIANT_Skip,
+    EnumVARIANT_Reset,
+    EnumVARIANT_Clone
+};
+
+static nsresult NSAPI EnumVARIANT_traverse(void *ccp, void *p, nsCycleCollectionTraversalCallback *cb)
+{
+    struct EnumVARIANT *This = impl_from_IEnumVARIANT(p);
+
+    describe_cc_node(&This->ccref, "EnumVARIANT", cb);
+
+    if(This->collection)
+        note_cc_edge((nsISupports*)&This->collection->IWineJSDispatchHost_iface, "collection", cb);
+    return NS_OK;
+}
+
+static nsresult NSAPI EnumVARIANT_unlink(void *p)
+{
+    struct EnumVARIANT *This = impl_from_IEnumVARIANT(p);
+
+    if(This->collection) {
+        DispatchEx *col = This->collection;
+        This->collection = NULL;
+        DispatchEx_Release(&col->IWineJSDispatchHost_iface);
+    }
+    return NS_OK;
+}
+
+static void NSAPI EnumVARIANT_delete_cycle_collectable(void *p)
+{
+    struct EnumVARIANT *This = impl_from_IEnumVARIANT(p);
+
+    EnumVARIANT_unlink(p);
+    free(This);
+}
+
+HRESULT create_enum_variant(DispatchEx *collection, IUnknown **ret)
+{
+    struct EnumVARIANT *enumvar = malloc(sizeof(*enumvar));
+
+    if(!enumvar)
+        return E_OUTOFMEMORY;
+
+    enumvar->IEnumVARIANT_iface.lpVtbl = &EnumVARIANTVtbl;
+    enumvar->iter = 0;
+    enumvar->collection = collection;
+    ccref_init(&enumvar->ccref, 1);
+    DispatchEx_AddRef(&collection->IWineJSDispatchHost_iface);
+
+    *ret = (IUnknown*)&enumvar->IEnumVARIANT_iface;
+    return S_OK;
+}
+
+HRESULT dispex_builtin_props_to_json(DispatchEx *dispex, HTMLInnerWindow *window, VARIANT *ret)
+{
+    func_info_t *func, *end;
+    IWineJSDispatch *json;
+    DISPPARAMS dp = { 0 };
+    HRESULT hres;
+    VARIANT var;
+
+    if(!window->jscript)
+        return E_UNEXPECTED;
+
+    if(!ret)
+        return S_OK;
+
+    hres = IWineJScript_CreateObject(window->jscript, &json);
+    if(FAILED(hres))
+        return hres;
+
+    for(func = dispex->info->funcs, end = func + dispex->info->func_cnt; func < end; func++) {
+        if(func->func_disp_idx != -1)
+            continue;
+        hres = builtin_propget(dispex, func, &dp, &var, NULL, NULL);
+        if(SUCCEEDED(hres)) {
+            hres = IWineJSDispatch_DefineProperty(json, func->name, PROPF_WRITABLE | PROPF_ENUMERABLE | PROPF_CONFIGURABLE, &var);
+            VariantClear(&var);
+        }
+        if(FAILED(hres)) {
+            IWineJSDispatch_Release(json);
+            return hres;
+        }
+    }
+
+    V_VT(ret) = VT_DISPATCH;
+    V_DISPATCH(ret) = (IDispatch*)json;
+    return hres;
+}
 
 static nsresult NSAPI dispex_traverse(void *ccp, void *p, nsCycleCollectionTraversalCallback *cb)
 {
@@ -2959,7 +3349,13 @@ void init_dispex_cc(void)
         dispex_unlink,
         dispex_delete_cycle_collectable
     };
+    static const CCObjCallback enum_ccp_callback = {
+        EnumVARIANT_traverse,
+        EnumVARIANT_unlink,
+        EnumVARIANT_delete_cycle_collectable
+    };
     ccp_init(&dispex_ccp, &dispex_ccp_callback);
+    ccp_init(&enum_ccp, &enum_ccp_callback);
 }
 
 const void *dispex_get_vtbl(DispatchEx *dispex)

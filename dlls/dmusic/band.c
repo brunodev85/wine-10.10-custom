@@ -106,7 +106,7 @@ static HRESULT WINAPI band_QueryInterface(IDirectMusicBand *iface, REFIID riid,
         return E_NOINTERFACE;
     }
 
-    IDirectMusicBand_AddRef((IUnknown*)*ret_iface);
+    IUnknown_AddRef((IUnknown*)*ret_iface);
     return S_OK;
 }
 
@@ -239,12 +239,9 @@ static HRESULT parse_lbin_list(struct band *This, IStream *stream, struct chunk_
         switch (MAKE_IDTYPE(chunk.id, chunk.type))
         {
         case DMUS_FOURCC_INSTRUMENT_CHUNK:
-        {
-            UINT size = sizeof(inst);
-            if (chunk.size == offsetof(DMUS_IO_INSTRUMENT, nPitchBendRange)) size = chunk.size;
-            if (FAILED(hr = stream_chunk_get_data(stream, &chunk, &inst, size))) break;
+            hr = stream_chunk_get_data_alt(stream, &chunk, &inst, sizeof(inst),
+                    offsetof(DMUS_IO_INSTRUMENT, nPitchBendRange));
             break;
-        }
 
         case MAKE_IDTYPE(FOURCC_LIST, DMUS_FOURCC_REF_LIST):
         {
@@ -326,10 +323,12 @@ static HRESULT parse_dmbd_chunk(struct band *This, IStream *stream, struct chunk
             break;
         }
 
-        if (FAILED(hr)) break;
+        if (FAILED(hr)) return hr;
     }
 
-    return hr;
+    if (list_empty(&This->instruments))
+        return DMUS_E_UNSUPPORTED_STREAM;
+    return S_OK;
 }
 
 static HRESULT WINAPI band_object_ParseDescriptor(IDirectMusicObject *iface,
@@ -508,9 +507,8 @@ HRESULT band_send_messages(IDirectMusicBand *iface, IDirectMusicPerformance *per
         msg->dwVirtualTrackID = track_id;
         msg->dwType = DMUS_PMSGT_PATCH;
         msg->dwGroupID = 1;
-        msg->byInstrument = entry->instrument.dwPatch;
 
-        msg->byInstrument = patch & 0x7F;
+        msg->byInstrument = patch & 0x7f;
         patch >>= 8;
         msg->byLSB = patch & 0x7f;
         patch >>= 8;

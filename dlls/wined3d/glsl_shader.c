@@ -1503,9 +1503,9 @@ static void get_projection_matrix(const struct wined3d_context *context,
      * If we have GL_ARB_clip_control we take care of all this through
      * viewport properties and don't have to translate geometry. */
 
-    /* Projection matrices are <= d3d9, which all have integer pixel centers. */
-    if (!(d3d_info->wined3d_creation_flags & WINED3D_PIXEL_CENTER_INTEGER))
-        ERR("Did not expect to enter this codepath without WINED3D_PIXEL_CENTER_INTEGER.\n");
+    /* Projection matrices are <= d3d9. */
+    if (!(d3d_info->wined3d_creation_flags & WINED3D_LEGACY))
+        ERR("Did not expect to enter this codepath without WINED3D_LEGACY.\n");
 
     clip_control = d3d_info->clip_control;
     flip = !clip_control;
@@ -1954,7 +1954,7 @@ static void shader_glsl_load_constants(struct shader_glsl_priv *priv,
             if (prog->ps.bumpenv_mat_location[i] == -1)
                 continue;
 
-            GL_EXTCALL(glUniformMatrix2fv(prog->ps.bumpenv_mat_location[i], 1, 0,
+            GL_EXTCALL(glUniformMatrix2fv(prog->ps.bumpenv_mat_location[i], 1, GL_FALSE,
                     &constants->bumpenv.matrices[i]._00));
 
             if (prog->ps.bumpenv_lum_scale_location[i] != -1)
@@ -3537,6 +3537,37 @@ static DWORD shader_glsl_append_dst(struct wined3d_string_buffer *buffer, const 
     return shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, ins->dst[0].reg.data_type);
 }
 
+static void shader_glsl_get_coord_size(enum wined3d_shader_resource_type resource_type,
+        unsigned int *coord_size, unsigned int *deriv_size)
+{
+    const BOOL is_array = resource_type == WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY
+            || resource_type == WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY;
+
+    *coord_size = resource_type_info[resource_type].coord_size;
+    *deriv_size = *coord_size;
+    if (is_array)
+        --(*deriv_size);
+}
+
+static void shader_glsl_add_offset_immdata_param(const struct wined3d_shader_context *ctx,
+        const struct wined3d_shader_texel_offset *offset, enum wined3d_shader_resource_type resource_type,
+        struct glsl_src_param *glsl_src)
+{
+    struct shader_glsl_ctx_priv *priv = ctx->backend_data;
+    struct wined3d_string_buffer *imm_str = string_buffer_get(priv->string_buffers);
+    int offset_immdata[4] = {offset->u, offset->v, offset->w};
+    unsigned int coord_size, deriv_size;
+
+    shader_glsl_get_coord_size(resource_type, &coord_size, &deriv_size);
+
+    glsl_src->param_str[0] = '\0';
+
+    shader_glsl_append_imm_ivec(imm_str, offset_immdata, coord_size);
+    sprintf(glsl_src->param_str, "%s", imm_str->buffer);
+
+    string_buffer_release(priv->string_buffers, imm_str);
+}
+
 /** Process GLSL instruction modifiers */
 static void shader_glsl_add_instruction_modifiers(const struct wined3d_shader_instruction *ins)
 {
@@ -3600,18 +3631,6 @@ static const char *shader_glsl_get_rel_op(enum wined3d_shader_rel_op op)
 static BOOL shader_glsl_has_core_grad(const struct wined3d_gl_info *gl_info)
 {
     return shader_glsl_get_version(gl_info) >= 130 || gl_info->supported[EXT_GPU_SHADER4];
-}
-
-static void shader_glsl_get_coord_size(enum wined3d_shader_resource_type resource_type,
-        unsigned int *coord_size, unsigned int *deriv_size)
-{
-    const BOOL is_array = resource_type == WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY
-            || resource_type == WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY;
-
-    *coord_size = resource_type_info[resource_type].coord_size;
-    *deriv_size = *coord_size;
-    if (is_array)
-        --(*deriv_size);
 }
 
 static void shader_glsl_get_sample_function(const struct wined3d_shader_context *ctx,
@@ -3848,12 +3867,15 @@ static void PRINTF_ATTR(9, 10) shader_glsl_gen_sample_code(const struct wined3d_
         shader_addline(ins->ctx->buffer, ", %s, %s", dx, dy);
     else if (bias)
         shader_addline(ins->ctx->buffer, ", %s", bias);
+
+    assert(!sample_function->offset_size || offset);
     if (sample_function->offset_size)
     {
         int offset_immdata[4] = {offset->u, offset->v, offset->w};
         shader_addline(ins->ctx->buffer, ", ");
         shader_glsl_append_imm_ivec(ins->ctx->buffer, offset_immdata, sample_function->offset_size);
     }
+
     shader_addline(ins->ctx->buffer, ")");
 
     if (sample_function->output_single_component)
@@ -5364,29 +5386,11 @@ static void shader_glsl_tex(const struct wined3d_shader_instruction *ins)
 
     if (shader_version < WINED3D_SHADER_VERSION(1,4))
     {
-        DWORD flags = (priv->cur_ps_args->tex_transform >> resource_idx * WINED3D_PSARGS_TEXTRANSFORM_SHIFT)
-                & WINED3D_PSARGS_TEXTRANSFORM_MASK;
-
         /* Projected cube textures don't make a lot of sense, the resulting coordinates stay the same. */
-        if (flags & WINED3D_PSARGS_PROJECTED && resource_type != WINED3D_SHADER_RESOURCE_TEXTURE_CUBE)
+        if ((priv->cur_ps_args->projected & (1u << resource_idx)) && resource_type != WINED3D_SHADER_RESOURCE_TEXTURE_CUBE)
         {
             sample_flags |= WINED3D_GLSL_SAMPLE_PROJECTED;
-            switch (flags & ~WINED3D_PSARGS_PROJECTED)
-            {
-                case WINED3D_TTFF_COUNT1:
-                    FIXME("WINED3D_TTFF_PROJECTED with WINED3D_TTFF_COUNT1?\n");
-                    break;
-                case WINED3D_TTFF_COUNT2:
-                    mask = WINED3DSP_WRITEMASK_1;
-                    break;
-                case WINED3D_TTFF_COUNT3:
-                    mask = WINED3DSP_WRITEMASK_2;
-                    break;
-                case WINED3D_TTFF_COUNT4:
-                case WINED3D_TTFF_DISABLE:
-                    mask = WINED3DSP_WRITEMASK_3;
-                    break;
-            }
+            mask = WINED3DSP_WRITEMASK_3;
         }
     }
     else if (shader_version < WINED3D_SHADER_VERSION(2,0))
@@ -6210,15 +6214,12 @@ static void shader_glsl_interpolate(const struct wined3d_shader_instruction *ins
 
 static void shader_glsl_ld(const struct wined3d_shader_instruction *ins)
 {
+    struct glsl_src_param coord_param, lod_param, sample_param, offset_param;
     const struct wined3d_shader_reg_maps *reg_maps = ins->ctx->reg_maps;
-    struct glsl_src_param coord_param, lod_param, sample_param;
     unsigned int resource_idx, sampler_idx, sampler_bind_idx;
     struct glsl_sample_function sample_function;
+    BOOL has_lod_param, just_add_offset = false;
     DWORD flags = WINED3D_GLSL_SAMPLE_LOAD;
-    BOOL has_lod_param;
-
-    if (wined3d_shader_instruction_has_texel_offset(ins))
-        flags |= WINED3D_GLSL_SAMPLE_OFFSET;
 
     resource_idx = ins->src[1].reg.idx[0].offset;
     sampler_idx = WINED3D_SAMPLER_DEFAULT;
@@ -6230,11 +6231,42 @@ static void shader_glsl_ld(const struct wined3d_shader_instruction *ins)
     }
     has_lod_param = is_mipmapped(reg_maps->resource_info[resource_idx].type);
 
+    /* texelFetchOffset() is not defined for BUFFER, TEXTURE_2DMS, and
+     * TEXTURE_2DMSARRAY, so for these we just add the texel offset to the
+     * coordinates. */
+    if (wined3d_shader_instruction_has_texel_offset(ins))
+    {
+        if (has_lod_param)
+            flags |= WINED3D_GLSL_SAMPLE_OFFSET;
+        else
+            just_add_offset = true;
+    }
+
     shader_glsl_get_sample_function(ins->ctx, resource_idx, sampler_idx, flags, &sample_function);
     shader_glsl_add_src_param(ins, &ins->src[0], sample_function.coord_mask, &coord_param);
     shader_glsl_add_src_param(ins, &ins->src[0], WINED3DSP_WRITEMASK_3, &lod_param);
     sampler_bind_idx = shader_glsl_find_sampler(&reg_maps->sampler_map, resource_idx, sampler_idx);
-    if (is_multisampled(reg_maps->resource_info[resource_idx].type))
+
+    if (just_add_offset)
+    {
+        shader_glsl_add_offset_immdata_param(ins->ctx, &ins->texel_offset,
+                reg_maps->resource_info[resource_idx].type, &offset_param);
+
+        if (is_multisampled(reg_maps->resource_info[resource_idx].type))
+        {
+            shader_glsl_add_src_param(ins, &ins->src[2], WINED3DSP_WRITEMASK_0, &sample_param);
+            shader_glsl_gen_sample_code(ins, sampler_bind_idx, &sample_function, ins->src[1].swizzle,
+                    NULL, NULL, NULL, NULL, "%s + %s, %s", coord_param.param_str,
+                    offset_param.param_str, sample_param.param_str);
+        }
+        else
+        {
+            shader_glsl_gen_sample_code(ins, sampler_bind_idx, &sample_function, ins->src[1].swizzle,
+                    NULL, NULL, has_lod_param ? lod_param.param_str : NULL, NULL,
+                    "%s + %s", coord_param.param_str, offset_param.param_str);
+        }
+    }
+    else if (is_multisampled(reg_maps->resource_info[resource_idx].type))
     {
         shader_glsl_add_src_param(ins, &ins->src[2], WINED3DSP_WRITEMASK_0, &sample_param);
         shader_glsl_gen_sample_code(ins, sampler_bind_idx, &sample_function, ins->src[1].swizzle,
@@ -6756,12 +6788,9 @@ static void shader_glsl_texbem(const struct wined3d_shader_instruction *ins)
     struct glsl_src_param coord_param;
     unsigned int sampler_idx;
     DWORD mask;
-    DWORD flags;
     char coord_mask[6];
 
     sampler_idx = ins->dst[0].reg.idx[0].offset;
-    flags = (priv->cur_ps_args->tex_transform >> sampler_idx * WINED3D_PSARGS_TEXTRANSFORM_SHIFT)
-            & WINED3D_PSARGS_TEXTRANSFORM_MASK;
 
     /* Dependent read, not valid with conditional NP2 */
     shader_glsl_get_sample_function(ins->ctx, sampler_idx, sampler_idx, 0, &sample_function);
@@ -6771,29 +6800,8 @@ static void shader_glsl_texbem(const struct wined3d_shader_instruction *ins)
 
     /* With projected textures, texbem only divides the static texture coord,
      * not the displacement, so we can't let GL handle this. */
-    if (flags & WINED3D_PSARGS_PROJECTED)
-    {
-        DWORD div_mask=0;
-        char coord_div_mask[3];
-        switch (flags & ~WINED3D_PSARGS_PROJECTED)
-        {
-            case WINED3D_TTFF_COUNT1:
-                FIXME("WINED3D_TTFF_PROJECTED with WINED3D_TTFF_COUNT1?\n");
-                break;
-            case WINED3D_TTFF_COUNT2:
-                div_mask = WINED3DSP_WRITEMASK_1;
-                break;
-            case WINED3D_TTFF_COUNT3:
-                div_mask = WINED3DSP_WRITEMASK_2;
-                break;
-            case WINED3D_TTFF_COUNT4:
-            case WINED3D_TTFF_DISABLE:
-                div_mask = WINED3DSP_WRITEMASK_3;
-                break;
-        }
-        shader_glsl_write_mask_to_str(div_mask, coord_div_mask);
-        shader_addline(ins->ctx->buffer, "T%u%s /= T%u%s;\n", sampler_idx, coord_mask, sampler_idx, coord_div_mask);
-    }
+    if (priv->cur_ps_args->projected & (1u << sampler_idx))
+        shader_addline(ins->ctx->buffer, "T%u%s /= T%u.w;\n", sampler_idx, coord_mask, sampler_idx);
 
     shader_glsl_add_src_param(ins, &ins->src[0], WINED3DSP_WRITEMASK_0 | WINED3DSP_WRITEMASK_1, &coord_param);
 
@@ -7962,7 +7970,7 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
     {
         if (gl_info->supported[ARB_FRAGMENT_COORD_CONVENTIONS])
         {
-            if (context_gl->c.d3d_info->wined3d_creation_flags & WINED3D_PIXEL_CENTER_INTEGER)
+            if (context_gl->c.d3d_info->wined3d_creation_flags & WINED3D_LEGACY)
                 shader_addline(buffer, "layout(pixel_center_integer) in vec4 gl_FragCoord;\n");
         }
         shader_addline(buffer, "vec4 vpos;\n");
@@ -8055,7 +8063,7 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
     if (reg_maps->vpos)
     {
         if (!gl_info->supported[ARB_FRAGMENT_COORD_CONVENTIONS]
-                && (context_gl->c.d3d_info->wined3d_creation_flags & WINED3D_PIXEL_CENTER_INTEGER))
+                && (context_gl->c.d3d_info->wined3d_creation_flags & WINED3D_LEGACY))
             shader_addline(buffer, "vpos = floor(gl_FragCoord);\n");
         else
             shader_addline(buffer, "vpos = gl_FragCoord;\n");
@@ -9379,7 +9387,7 @@ static GLuint shader_glsl_generate_ffp_vertex_shader(struct shader_glsl_priv *pr
 
             case WINED3DTSS_TCI_SPHEREMAP:
                 shader_addline(buffer, "r = reflect(ffp_normalize(ec_pos.xyz), normal);\n");
-                shader_addline(buffer, "m = 2.0 * length(vec3(r.x, r.y, r.z + 1.0));\n");
+                shader_addline(buffer, "m = 2.0 * length(vec3(r.x, r.y, r.z - 1.0));\n");
                 shader_addline(texcoord, "vec4(r.x / m + 0.5, r.y / m + 0.5, 0.0, 1.0)");
                 break;
 
@@ -9909,25 +9917,10 @@ static GLuint shader_glsl_generate_ffp_fragment_shader(struct shader_glsl_priv *
     for (stage = 0; stage < WINED3D_MAX_FFP_TEXTURES && settings->op[stage].cop != WINED3D_TOP_DISABLE; ++stage)
     {
         const char *texture_function, *coord_mask;
-        BOOL proj;
+        BOOL proj = settings->op[stage].projected;
 
         if (!(tex_map & (1u << stage)))
             continue;
-
-        if (settings->op[stage].projected == WINED3D_PROJECTION_NONE)
-        {
-            proj = FALSE;
-        }
-        else if (settings->op[stage].projected == WINED3D_PROJECTION_COUNT4
-                || settings->op[stage].projected == WINED3D_PROJECTION_COUNT3)
-        {
-            proj = TRUE;
-        }
-        else
-        {
-            FIXME("Unexpected projection mode %d\n", settings->op[stage].projected);
-            proj = TRUE;
-        }
 
         if (settings->op[stage].tex_type == WINED3D_GL_RES_TYPE_TEX_CUBE)
             proj = FALSE;
@@ -9970,20 +9963,11 @@ static GLuint shader_glsl_generate_ffp_fragment_shader(struct shader_glsl_priv *
              * texture coordinate, not the displacement, so multiply the
              * displacement with the dividing parameter before passing it to
              * TXP. */
-            if (settings->op[stage].projected != WINED3D_PROJECTION_NONE)
+            if (settings->op[stage].projected)
             {
-                if (settings->op[stage].projected == WINED3D_PROJECTION_COUNT4)
-                {
-                    shader_addline(buffer, "ret.xy = (ret.xy * ffp_texcoord[%u].w) + ffp_texcoord[%u].xy;\n",
-                            stage, stage);
-                    shader_addline(buffer, "ret.zw = ffp_texcoord[%u].ww;\n", stage);
-                }
-                else
-                {
-                    shader_addline(buffer, "ret.xy = (ret.xy * ffp_texcoord[%u].z) + ffp_texcoord[%u].xy;\n",
-                            stage, stage);
-                    shader_addline(buffer, "ret.zw = ffp_texcoord[%u].zz;\n", stage);
-                }
+                shader_addline(buffer, "ret.xy = (ret.xy * ffp_texcoord[%u].w) + ffp_texcoord[%u].xy;\n",
+                        stage, stage);
+                shader_addline(buffer, "ret.zw = ffp_texcoord[%u].ww;\n", stage);
             }
             else
             {
@@ -9996,11 +9980,6 @@ static GLuint shader_glsl_generate_ffp_fragment_shader(struct shader_glsl_priv *
             if (settings->op[stage - 1].cop == WINED3D_TOP_BUMPENVMAP_LUMINANCE)
                 shader_addline(buffer, "tex%u *= clamp(tex%u.z * bumpenv_lum_scale%u + bumpenv_lum_offset%u, 0.0, 1.0);\n",
                         stage, stage - 1, stage - 1, stage - 1);
-        }
-        else if (settings->op[stage].projected == WINED3D_PROJECTION_COUNT3)
-        {
-            shader_addline(buffer, "tex%u = %s%s(ps_sampler%u, ffp_texcoord[%u].xyz);\n",
-                    stage, texture_function, proj ? "Proj" : "", stage, stage);
         }
         else
         {
@@ -11183,9 +11162,9 @@ static int glsl_program_key_compare(const void *key, const struct wine_rb_entry 
 
     if ((ret = wined3d_uint32_compare(k->vs_id, prog->vs.id)))
         return ret;
-    if ((ret = wined3d_uint32_compare(k->gs_id, prog->gs.id)))
-        return ret;
     if ((ret = wined3d_uint32_compare(k->ps_id, prog->ps.id)))
+        return ret;
+    if ((ret = wined3d_uint32_compare(k->gs_id, prog->gs.id)))
         return ret;
     if ((ret = wined3d_uint32_compare(k->hs_id, prog->hs.id)))
         return ret;

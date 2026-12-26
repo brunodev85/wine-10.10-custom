@@ -1,7 +1,7 @@
 ## EINFÜHRUNG
 
 Wine ist ein Programm, das es ermöglicht, Programme, die für Microsoft
-Windows geschrieben wurden (inklusive DOS-, Windows 3.x-, Win32- und
+Windows geschrieben wurden (inklusive Windows 3.x-, Win32- und
 Win64-Binärdateien), unter Unix auszuführen. Es besteht aus einem Programm-
 Lader, der Microsoft-Windows-Binärdateien lädt und ausführt, sowie
 einer Programmbibliothek (Winelib genannt), die Aufrufe der Windows API unter
@@ -50,7 +50,7 @@ folgenden Betriebssysteme:
 - FreeBSD 12.4 oder neuer
 - Solaris x86 9 oder neuer
 - NetBSD-current
-- macOS 10.12 oder neuer
+- macOS 10.15 oder neuer
 
 Da Wine Thread-Unterstützung auf Kernelebene benötigt, werden nur die oben
 aufgeführten Betriebssysteme unterstützt.
@@ -73,10 +73,7 @@ Umständen in der Zukunft unterstützt.
   SYSVMSG in Ihrem Kernel aktiviert haben.
 
 **Mac OS X Info**:
-  Sie benötigen Xcode/Xcode-Kommandozeilentools oder Apple cctools. Die
-  Mindestanforderungen um Wine zu kompilieren sind clang 3.8 mit dem
-  MacOSX10.10.sdk und mingw-w64 v8. Das MacOSX10.14.sdk oder neuer kann
-  nur wine64 erzeugen.
+  Sie benötigen Xcode/Xcode-Kommandozeilentools oder Apple cctools.
 
 **Unterstützte Dateisysteme**:
   Wine sollte auf den meisten Dateisystemen laufen. Kompatibilitätsprobleme
