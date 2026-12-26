@@ -58,6 +58,7 @@ static RTL_CRITICAL_SECTION vcomp_section = { &critsect_debug, -1, 0, 0, 0, 0 };
 #define VCOMP_DYNAMIC_FLAGS_STATIC      0x01
 #define VCOMP_DYNAMIC_FLAGS_CHUNKED     0x02
 #define VCOMP_DYNAMIC_FLAGS_GUIDED      0x03
+#define VCOMP_DYNAMIC_FLAGS_DYNAMIC     0x20
 #define VCOMP_DYNAMIC_FLAGS_INCREMENT   0x40
 
 struct vcomp_thread_data
@@ -81,8 +82,8 @@ struct vcomp_thread_data
     /* dynamic */
     unsigned int            dynamic;
     unsigned int            dynamic_type;
-    unsigned int            dynamic_begin;
-    unsigned int            dynamic_end;
+    ULONG64                 dynamic_begin;
+    ULONG64                 dynamic_end;
 };
 
 struct vcomp_team_data
@@ -113,11 +114,11 @@ struct vcomp_task_data
 
     /* dynamic */
     unsigned int            dynamic;
-    unsigned int            dynamic_first;
-    unsigned int            dynamic_last;
-    unsigned int            dynamic_iterations;
-    int                     dynamic_step;
-    unsigned int            dynamic_chunksize;
+    ULONG64                 dynamic_first;
+    ULONG64                 dynamic_last;
+    ULONG64                 dynamic_iterations;
+    LONG64                  dynamic_step;
+    ULONG64                 dynamic_chunksize;
 };
 
 extern void CDECL _vcomp_fork_call_wrapper(void *wrapper, int nargs, void **args);
@@ -135,7 +136,7 @@ static void copy_va_list_data(void **args, va_list valist, int args_count)
         args[i] = va_arg(valist, void *);
 }
 
-#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+#if (defined(__i386__) || defined(__x86_64__)) && !defined(__arm64ec__)
 
 static inline char interlocked_cmpxchg8(char *dest, char xchg, char compare)
 {
@@ -169,7 +170,7 @@ static inline short interlocked_xchg_add16(short *dest, short incr)
     return ret;
 }
 
-#else  /* __GNUC__ */
+#else  /* __i386__ || __x86_64__ */
 
 #ifdef __GCC_HAVE_SYNC_COMPARE_AND_SWAP_1
 static inline char interlocked_cmpxchg8(char *dest, char xchg, char compare)
@@ -229,7 +230,7 @@ static short interlocked_xchg_add16(short *dest, short incr)
 }
 #endif
 
-#endif  /* __GNUC__ */
+#endif  /* __i386__ || __x86_64__ */
 
 static inline struct vcomp_thread_data *vcomp_get_thread_data(void)
 {
@@ -880,6 +881,15 @@ double CDECL omp_get_wtime(void)
     return GetTickCount() / 1000.0;
 }
 
+double CDECL omp_get_wtick(void)
+{
+    DWORD adjust, increment;
+    BOOL disable;
+    if (GetSystemTimeAdjustment(&adjust, &increment, &disable))
+        return (double)increment / 10000000.0;
+    return 1 / 1000.0;
+}
+
 void CDECL omp_set_dynamic(int val)
 {
     TRACE("(%d): stub\n", val);
@@ -1274,6 +1284,9 @@ void CDECL _vcomp_for_dynamic_init(unsigned int flags, unsigned int first, unsig
 
     TRACE("(%u, %u, %u, %d, %u)\n", flags, first, last, step, chunksize);
 
+    if (type == (VCOMP_DYNAMIC_FLAGS_DYNAMIC | VCOMP_DYNAMIC_FLAGS_CHUNKED))
+        type = VCOMP_DYNAMIC_FLAGS_CHUNKED;
+
     if (step <= 0)
     {
         thread_data->dynamic_type = 0;
@@ -1332,14 +1345,87 @@ void CDECL _vcomp_for_dynamic_init(unsigned int flags, unsigned int first, unsig
     }
 }
 
-int CDECL _vcomp_for_dynamic_next(unsigned int *begin, unsigned int *end)
+void CDECL _vcomp_for_dynamic_init_i8(unsigned int flags, ULONG64 first, ULONG64 last,
+                                      LONG64 step, ULONG64 chunksize)
+{
+    ULONG64 iterations, per_thread, remaining;
+    struct vcomp_thread_data *thread_data = vcomp_init_thread_data();
+    struct vcomp_team_data *team_data = thread_data->team;
+    struct vcomp_task_data *task_data = thread_data->task;
+    int num_threads = team_data ? team_data->num_threads : 1;
+    int thread_num = thread_data->thread_num;
+    unsigned int type = flags & ~VCOMP_DYNAMIC_FLAGS_INCREMENT;
+
+    TRACE("(%u, %s, %s, %s, %s)\n", flags, wine_dbgstr_longlong(first),
+          wine_dbgstr_longlong(last), wine_dbgstr_longlong(step), wine_dbgstr_longlong(chunksize));
+
+    if (type == (VCOMP_DYNAMIC_FLAGS_DYNAMIC | VCOMP_DYNAMIC_FLAGS_CHUNKED))
+        type = VCOMP_DYNAMIC_FLAGS_CHUNKED;
+
+    if (step <= 0)
+    {
+        thread_data->dynamic_type = 0;
+        return;
+    }
+
+    if (flags & VCOMP_DYNAMIC_FLAGS_INCREMENT)
+        iterations = 1 + (last - first) / step;
+    else
+    {
+        iterations = 1 + (first - last) / step;
+        step *= -1;
+    }
+
+    if (type == VCOMP_DYNAMIC_FLAGS_STATIC)
+    {
+        per_thread = iterations / num_threads;
+        remaining  = iterations - per_thread * num_threads;
+
+        if (thread_num < remaining)
+            per_thread++;
+        else if (per_thread)
+            first += remaining * step;
+        else
+        {
+            thread_data->dynamic_type = 0;
+            return;
+        }
+
+        thread_data->dynamic_type   = VCOMP_DYNAMIC_FLAGS_STATIC;
+        thread_data->dynamic_begin  = first + per_thread * thread_num * step;
+        thread_data->dynamic_end    = thread_data->dynamic_begin + (per_thread - 1) * step;
+    }
+    else
+    {
+        if (type != VCOMP_DYNAMIC_FLAGS_CHUNKED &&
+            type != VCOMP_DYNAMIC_FLAGS_GUIDED)
+        {
+            FIXME("unsupported flags %u\n", flags);
+            type = VCOMP_DYNAMIC_FLAGS_GUIDED;
+        }
+
+        EnterCriticalSection(&vcomp_section);
+        thread_data->dynamic++;
+        thread_data->dynamic_type = type;
+        if ((int)(thread_data->dynamic - task_data->dynamic) > 0)
+        {
+            task_data->dynamic              = thread_data->dynamic;
+            task_data->dynamic_first        = first;
+            task_data->dynamic_last         = last;
+            task_data->dynamic_iterations   = iterations;
+            task_data->dynamic_step         = step;
+            task_data->dynamic_chunksize    = chunksize;
+        }
+        LeaveCriticalSection(&vcomp_section);
+    }
+}
+
+static int vcomp_for_dynamic_next(ULONG64 *begin, ULONG64 *end)
 {
     struct vcomp_thread_data *thread_data = vcomp_init_thread_data();
     struct vcomp_task_data *task_data = thread_data->task;
     struct vcomp_team_data *team_data = thread_data->team;
     int num_threads = team_data ? team_data->num_threads : 1;
-
-    TRACE("(%p, %p)\n", begin, end);
 
     if (thread_data->dynamic_type == VCOMP_DYNAMIC_FLAGS_STATIC)
     {
@@ -1351,16 +1437,17 @@ int CDECL _vcomp_for_dynamic_next(unsigned int *begin, unsigned int *end)
     else if (thread_data->dynamic_type == VCOMP_DYNAMIC_FLAGS_CHUNKED ||
              thread_data->dynamic_type == VCOMP_DYNAMIC_FLAGS_GUIDED)
     {
-        unsigned int iterations = 0;
+        ULONG64 iterations = 0;
         EnterCriticalSection(&vcomp_section);
         if (thread_data->dynamic == task_data->dynamic &&
             task_data->dynamic_iterations != 0)
         {
             iterations = min(task_data->dynamic_iterations, task_data->dynamic_chunksize);
-            if (thread_data->dynamic_type == VCOMP_DYNAMIC_FLAGS_GUIDED &&
-                task_data->dynamic_iterations > num_threads * task_data->dynamic_chunksize)
+            if (thread_data->dynamic_type == VCOMP_DYNAMIC_FLAGS_GUIDED)
             {
-                iterations = (task_data->dynamic_iterations + num_threads - 1) / num_threads;
+                ULONG64 guided = task_data->dynamic_iterations / num_threads;
+                if (task_data->dynamic_iterations % num_threads) guided++;
+                if (guided > task_data->dynamic_chunksize) iterations = guided;
             }
             *begin = task_data->dynamic_first;
             *end   = task_data->dynamic_first + (iterations - 1) * task_data->dynamic_step;
@@ -1374,6 +1461,28 @@ int CDECL _vcomp_for_dynamic_next(unsigned int *begin, unsigned int *end)
     }
 
     return 0;
+}
+
+int CDECL _vcomp_for_dynamic_next(unsigned int *begin, unsigned int *end)
+{
+    ULONG64 b, e;
+    int ret;
+
+    TRACE("(%p, %p)\n", begin, end);
+
+    ret = vcomp_for_dynamic_next(&b, &e);
+    if (ret)
+    {
+        *begin = b;
+        *end   = e;
+    }
+    return ret;
+}
+
+int CDECL _vcomp_for_dynamic_next_i8(ULONG64 *begin, ULONG64 *end)
+{
+    TRACE("(%p, %p)\n", begin, end);
+    return vcomp_for_dynamic_next(begin, end);
 }
 
 int CDECL omp_in_parallel(void)

@@ -29,7 +29,6 @@
 #include <setjmp.h>
 
 #include "ntstatus.h"
-#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winternl.h"
 #include "ddk/wdm.h"
@@ -54,6 +53,73 @@ ALL_SYSCALLS
  * Supposed to touch all the stack pages, but we shouldn't need that.
  */
 __ASM_GLOBAL_FUNC( __chkstk, "ret" );
+
+
+__ASM_GLOBAL_FUNC( relay_call,
+                   "pushq %rbp\n\t"
+                   __ASM_SEH(".seh_pushreg %rbp\n\t")
+                   __ASM_CFI(".cfi_adjust_cfa_offset 8\n\t")
+                   __ASM_CFI(".cfi_rel_offset %rbp,0\n\t")
+                   "movq %rsp,%rbp\n\t"
+                   __ASM_SEH(".seh_setframe %rbp,0\n\t")
+                   __ASM_SEH(".seh_endprologue\n\t")
+                   __ASM_CFI(".cfi_def_cfa_register %rbp\n\t")
+                   "leaq -0x48(%rbp),%rsp\n\t"
+                   "andq $~15,%rsp\n\t"
+                   "movq %rcx,-32(%rbp)\n\t"
+                   __ASM_CFI(".cfi_rel_offset %rcx,-32\n\t")
+                   "movq %rdx,-24(%rbp)\n\t"
+                   __ASM_CFI(".cfi_rel_offset %rdx,-24\n\t")
+                   "movq %rsi,-16(%rbp)\n\t"
+                   __ASM_CFI(".cfi_rel_offset %rsi,-16\n\t")
+                   "movq %rdi,-8(%rbp)\n\t"
+                   __ASM_CFI(".cfi_rel_offset %rdi,-8\n\t")
+                   /* trace the parameters */
+                   "leaq 24(%rbp),%r8\n\t"   /* stack */
+                   "leaq -40(%rbp),%r9\n\t"
+                   "call " __ASM_NAME("relay_trace_entry") "\n\t"
+                   /* copy the arguments */
+                   "movl -40(%rbp),%edx\n\t"  /* number of args */
+                   "movq $4,%rcx\n\t"
+                   "cmp %rcx,%rdx\n\t"
+                   "cmovgq %rdx,%rcx\n\t"
+                   "leaq -16(,%rcx,8),%rdx\n\t"
+                   "andq $~15,%rdx\n\t"
+                   "subq %rdx,%rsp\n\t"
+                   "leaq 24(%rbp),%rsi\n\t"  /* original stack */
+                   "movq %rsp,%rdi\n\t"
+                   "rep; movsq\n\t"
+                   /* call the entry point */
+                   "movq 0(%rsp),%rcx\n\t"
+                   "movq 8(%rsp),%rdx\n\t"
+                   "movq 16(%rsp),%r8\n\t"
+                   "movq 24(%rsp),%r9\n\t"
+                   "movq 0(%rsp),%xmm0\n\t"
+                   "movq 8(%rsp),%xmm1\n\t"
+                   "movq 16(%rsp),%xmm2\n\t"
+                   "movq 24(%rsp),%xmm3\n\t"
+                   "callq *%rax\n\t"
+                   /* trace the return value */
+                   "movq -32(%rbp),%rcx\n\t"
+                   "movq -24(%rbp),%rdx\n\t"
+                   "movq 16(%rbp),%r8\n\t"   /* retaddr */
+                   "movq %rax,%rsi\n\t"
+                   "movaps %xmm0,32(%rsp)\n\t"
+                   "movq %rax,%r9\n\t"
+                   "call " __ASM_NAME("relay_trace_exit") "\n\t"
+                   /* restore return value and return */
+                   "movq %rsi,%rax\n\t"
+                   "movaps 32(%rsp),%xmm0\n\t"
+                   "movq -16(%rbp),%rsi\n\t"
+                   __ASM_CFI(".cfi_same_value %rsi\n\t")
+                   "movq -8(%rbp),%rdi\n\t"
+                   __ASM_CFI(".cfi_same_value %rdi\n\t")
+                   "leaq 0(%rbp),%rsp\n\t"
+                   __ASM_CFI(".cfi_def_cfa_register %rsp\n\t")
+                   "popq %rbp\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
+                   __ASM_CFI(".cfi_same_value %rbp\n\t")
+                   "ret")
 
 
 #ifdef __arm64ec_x64__
@@ -169,6 +235,31 @@ __ASM_GLOBAL_FUNC( RtlCaptureContext,
                    "ret" );
 
 
+struct unwind_exception_frame
+{
+    EXCEPTION_REGISTRATION_RECORD frame;
+    char dummy[0x10]; /* Layout 'dispatch' accessed from unwind_exception_handler() so it is above register
+                       * save space when .seh handler is used. */
+    DISPATCHER_CONTEXT *dispatch;
+};
+C_ASSERT( sizeof(struct unwind_exception_frame) == 0x28 );
+C_ASSERT( offsetof(struct unwind_exception_frame, dispatch) == 0x20 );
+
+
+/*******************************************************************
+ *         nested_exception_handler
+ */
+EXCEPTION_DISPOSITION WINAPI nested_exception_handler( EXCEPTION_RECORD *rec, void *frame,
+                                                       CONTEXT *context, DISPATCHER_CONTEXT *dispatch )
+{
+    struct unwind_exception_frame *unwind_frame = (struct unwind_exception_frame *)frame;
+
+    if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return ExceptionContinueSearch;
+    dispatch->EstablisherFrame = unwind_frame->dispatch->EstablisherFrame;
+    return ExceptionNestedException;
+}
+
+
 /***********************************************************************
  *		call_seh_handler
  */
@@ -180,6 +271,7 @@ __ASM_GLOBAL_FUNC( call_seh_handler,
                    ".seh_stackalloc 0x28\n\t"
                    ".seh_endprologue\n\t"
                    ".seh_handler nested_exception_handler, @except\n\t"
+                   "movq %r9,0x20(%rsp)\n\t"    /* unwind_exception_frame->dispatch */
                    "callq *0x50(%rsp)\n\t"      /* handler */
                    "nop\n\t"                    /* avoid epilogue so handler is called */
                    "addq $0x28, %rsp\n\t"
@@ -188,13 +280,14 @@ __ASM_GLOBAL_FUNC( call_seh_handler,
 static DWORD call_seh_handler( EXCEPTION_RECORD *rec, ULONG_PTR frame,
                                CONTEXT *context, void *dispatch, PEXCEPTION_ROUTINE handler )
 {
-    EXCEPTION_REGISTRATION_RECORD wrapper_frame;
+    struct unwind_exception_frame wrapper_frame;
     DWORD res;
 
-    wrapper_frame.Handler = (PEXCEPTION_HANDLER)nested_exception_handler;
-    __wine_push_frame( &wrapper_frame );
+    wrapper_frame.frame.Handler = (PEXCEPTION_HANDLER)nested_exception_handler;
+    wrapper_frame.dispatch = dispatch;
+    __wine_push_frame( &wrapper_frame.frame );
     res = handler( rec, (void *)frame, context, dispatch );
-    __wine_pop_frame( &wrapper_frame );
+    __wine_pop_frame( &wrapper_frame.frame );
     return res;
 }
 #endif
@@ -212,7 +305,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
     DISPATCHER_CONTEXT dispatch;
     CONTEXT context;
     NTSTATUS status;
-    ULONG_PTR frame;
+    ULONG_PTR frame, nested_frame;
     DWORD res;
 
     context = *orig_context;
@@ -221,6 +314,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
     dispatch.TargetIp      = 0;
     dispatch.ContextRecord = &context;
     dispatch.HistoryTable  = &table;
+    nested_frame = 0;
     for (;;)
     {
         status = virtual_unwind( UNW_FLAG_EHANDLER, &dispatch, &context );
@@ -243,7 +337,8 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
                    dispatch.LanguageHandler, rec, dispatch.EstablisherFrame, orig_context, &dispatch );
             res = call_seh_handler( rec, dispatch.EstablisherFrame, orig_context,
                                     &dispatch, dispatch.LanguageHandler );
-            rec->ExceptionFlags &= EXCEPTION_NONCONTINUABLE;
+            if (dispatch.EstablisherFrame == nested_frame)
+                rec->ExceptionFlags &= EXCEPTION_NONCONTINUABLE;
             TRACE( "handler at %p returned %lu\n", dispatch.LanguageHandler, res );
 
             switch (res)
@@ -255,6 +350,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
                 break;
             case ExceptionNestedException:
                 rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
+                nested_frame = dispatch.EstablisherFrame;
                 TRACE( "nested exception\n" );
                 break;
             case ExceptionCollidedUnwind:
@@ -272,6 +368,8 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
                    teb_frame->Handler, rec, teb_frame, orig_context, &dispatch, context.Rsp );
             res = call_seh_handler( rec, (ULONG_PTR)teb_frame, orig_context,
                                     &dispatch, (PEXCEPTION_ROUTINE)teb_frame->Handler );
+            if (dispatch.EstablisherFrame == nested_frame)
+                rec->ExceptionFlags &= EXCEPTION_NONCONTINUABLE;
             TRACE( "TEB handler at %p returned %lu\n", teb_frame->Handler, res );
 
             switch (res)
@@ -283,6 +381,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
                 break;
             case ExceptionNestedException:
                 rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
+                nested_frame = dispatch.EstablisherFrame;
                 TRACE( "nested exception\n" );
                 break;
             case ExceptionCollidedUnwind:
@@ -348,7 +447,7 @@ __ASM_GLOBAL_FUNC( KiUserExceptionDispatcher,
  */
 __ASM_GLOBAL_FUNC( KiUserApcDispatcher,
                    __ASM_SEH(".seh_pushframe\n\t")
-                   __ASM_SEH(".seh_stackalloc 0x4d0\n\t")  /* sizeof(CONTEXT) */
+                   __ASM_SEH(".seh_stackalloc 0x530\n\t")  /* machine_frame offset */
                    __ASM_SEH(".seh_savereg %rbx,0x90\n\t")
                    __ASM_SEH(".seh_savereg %rbp,0xa0\n\t")
                    __ASM_SEH(".seh_savereg %rsi,0xa8\n\t")
@@ -368,8 +467,8 @@ __ASM_GLOBAL_FUNC( KiUserApcDispatcher,
                    __ASM_CFI(".cfi_offset %r13,0xe0\n\t")
                    __ASM_CFI(".cfi_offset %r14,0xe8\n\t")
                    __ASM_CFI(".cfi_offset %r15,0xf0\n\t")
-                   __ASM_CFI(".cfi_offset %rip,0x4d0\n\t")
-                   __ASM_CFI(".cfi_offset %rsp,0x4e8\n\t")
+                   __ASM_CFI(".cfi_offset %rip,0x530\n\t")
+                   __ASM_CFI(".cfi_offset %rsp,0x548\n\t")
                    "movq 0x00(%rsp),%rcx\n\t"  /* context->P1Home = arg1 */
                    "movq 0x08(%rsp),%rdx\n\t"  /* context->P2Home = arg2 */
                    "movq 0x10(%rsp),%r8\n\t"   /* context->P3Home = arg3 */
@@ -377,8 +476,8 @@ __ASM_GLOBAL_FUNC( KiUserApcDispatcher,
                    "movq %rsp,%r9\n\t"         /* context */
                    "callq *%rax\n\t"
                    "movq %rsp,%rcx\n\t"        /* context */
-                   "movl $1,%edx\n\t"          /* alertable */
-                   "call " __ASM_NAME("NtContinue") "\n\t"
+                   "leaq 0x4f0(%rsp),%rdx\n\t" /* continue_arg */
+                   "call " __ASM_NAME("NtContinueEx") "\n\t"
                    "int3" )
 
 
@@ -422,17 +521,6 @@ BOOLEAN WINAPI RtlIsEcCode( ULONG_PTR ptr )
 {
     return FALSE;
 }
-
-
-struct unwind_exception_frame
-{
-    EXCEPTION_REGISTRATION_RECORD frame;
-    char dummy[0x10]; /* Layout 'dispatch' accessed from unwind_exception_handler() so it is above register
-                       * save space when .seh handler is used. */
-    DISPATCHER_CONTEXT *dispatch;
-};
-C_ASSERT( sizeof(struct unwind_exception_frame) == 0x28 );
-C_ASSERT( offsetof(struct unwind_exception_frame, dispatch) == 0x20 );
 
 
 /**********************************************************************
@@ -754,9 +842,10 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
         }
         else  /* hack: call builtin handlers registered in the tib list */
         {
-            while (is_valid_frame( (ULONG_PTR)teb_frame ) &&
-                   (ULONG64)teb_frame < new_context.Rsp &&
-                   (ULONG64)teb_frame < (ULONG64)end_frame)
+            ULONG_PTR last_frame = new_context.Rsp;
+            if (end_frame && (ULONG_PTR)end_frame < last_frame) last_frame = (ULONG_PTR)end_frame;
+
+            while (is_valid_frame( (ULONG_PTR)teb_frame ) && (ULONG_PTR)teb_frame < last_frame)
             {
                 TRACE( "calling TEB handler %p (rec=%p, frame=%p context=%p, dispatch=%p)\n",
                        teb_frame->Handler, rec, teb_frame, dispatch.ContextRecord, &dispatch );
@@ -784,7 +873,7 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
                     break;
                 }
             }
-            if ((ULONG64)teb_frame == (ULONG64)end_frame && (ULONG64)end_frame < new_context.Rsp) break;
+            if ((ULONG_PTR)teb_frame == last_frame && last_frame < new_context.Rsp) break;
         }
 
         if (dispatch.EstablisherFrame == (ULONG64)end_frame) break;
@@ -863,6 +952,7 @@ ULONG WINAPI RtlWalkFrameChain( void **buffer, ULONG count, ULONG flags )
     for (i = 0; i < count; i++)
     {
         func = RtlLookupFunctionEntry( context.Rip, &base, &table );
+        if (!func) break;
         if (RtlVirtualUnwind2( UNW_FLAG_NHANDLER, base, context.Rip, func, &context, NULL,
                                &data, &frame, NULL, NULL, NULL, &handler, 0 ))
             break;

@@ -1,7 +1,7 @@
 ## INTRODUÇÃO
 
 Wine é um programa que permite executar programas Microsoft Windows
-(incluindo executáveis DOS, Windows 3.x, Win32 e Win64) no Unix.
+(incluindo executáveis Windows 3.x, Win32 e Win64) no Unix.
 Constituído de um programa carregador (loader) que carrega e executa
 um binário Microsoft Windows, e uma biblioteca (chamada Winelib) que
 implementa chamadas da API do Windows usando os equivalentes do Unix
@@ -37,7 +37,7 @@ Para compilar e executar o Wine, você deve ter o seguinte:
 - FreeBSD 12.4 ou posterior
 - Solaris x86 9 ou posterior
 - NetBSD-atual
-- macOS 10.12 ou posterior
+- macOS 10.15 ou posterior
 
 Como o Wine requer suporte a tarefas no nível de kernel para executar,
 somente os sistemas operacionais acima mencionados são suportados.

@@ -56,10 +56,13 @@ WINE_DEFAULT_DEBUG_CHANNEL(appwizcpl);
 #define GECKO_SHA "???"
 #endif
 
-#define MONO_VERSION "10.1.0"
+#define MONO_VERSION "11.3.0"
 #if defined(__i386__) || defined(__x86_64__)
 #define MONO_ARCH "x86"
-#define MONO_SHA "c88c2431890bc32cacec8d7ea70e53a5ae4b95c8c55ca6e75ef8db0e4ccf1070"
+#define MONO_SHA "df2dfc1665c2511882e7cabd56eafd0c0a3d94e5a7e86f969277f6c189d418d3"
+#elif defined(__aarch64__)
+#define MONO_ARCH "arm64"
+#define MONO_SHA "b0c47d374efaf22cbff76cb10488ac2d1627b067e085aef7acec573884120e0f"
 #else
 #define MONO_ARCH ""
 #define MONO_SHA "???"
@@ -71,9 +74,10 @@ typedef struct {
     const WCHAR *subdir_name;
     const char *sha;
     const char *url_default;
-    const char *config_key;
-    const char *url_config_key;
-    const char *dir_config_key;
+    const char *arch;
+    const WCHAR *config_key;
+    const WCHAR *url_config_key;
+    const WCHAR *dir_config_key;
     LPCWSTR dialog_template;
 } addon_info_t;
 
@@ -87,7 +91,8 @@ static const addon_info_t addons_info[] = {
         L"gecko",
         GECKO_SHA,
         "http://source.winehq.org/winegecko.php",
-        "MSHTML", "GeckoUrl", "GeckoCabDir",
+        GECKO_ARCH,
+        L"MSHTML", L"GeckoUrl", L"GeckoCabDir",
         MAKEINTRESOURCEW(ID_DWL_GECKO_DIALOG)
     },
     {
@@ -96,7 +101,8 @@ static const addon_info_t addons_info[] = {
         L"mono",
         MONO_SHA,
         "http://source.winehq.org/winemono.php",
-        "Dotnet", "MonoUrl", "MonoCabDir",
+        MONO_ARCH,
+        L"Dotnet", L"MonoUrl", L"MonoCabDir",
         MAKEINTRESOURCEW(ID_DWL_MONO_DIALOG)
     }
 };
@@ -109,7 +115,6 @@ static IBinding *dwl_binding;
 static WCHAR *msi_file;
 
 static const char * (CDECL *p_wine_get_version)(void);
-static WCHAR * (CDECL *p_wine_get_dos_file_name)(const char*);
 
 static BOOL sha_check(const WCHAR *file_name)
 {
@@ -181,12 +186,13 @@ static enum install_res install_file(const WCHAR *file_name)
     return INSTALL_OK;
 }
 
-static enum install_res install_from_dos_file(const WCHAR *dir, const WCHAR *subdir, const WCHAR *file_name)
+static enum install_res install_from_file(const WCHAR *dir, const WCHAR *subdir, const WCHAR *file_name)
 {
     WCHAR *path, *canonical_path;
-    enum install_res ret;
-    int len = lstrlenW( dir );
-    int size = len + 1;
+    enum install_res ret = INSTALL_NEXT;
+    DWORD len = lstrlenW( dir );
+    DWORD size = len + 1;
+    HANDLE file;
     HRESULT hr;
 
     size += lstrlenW( subdir ) + lstrlenW( file_name ) + 2;
@@ -207,31 +213,28 @@ static enum install_res install_from_dos_file(const WCHAR *dir, const WCHAR *sub
         free( path );
         return INSTALL_NEXT;
     }
-    free( path );
 
-    if (GetFileAttributesW( canonical_path ) == INVALID_FILE_ATTRIBUTES)
+    file = CreateFileW( canonical_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        NULL, OPEN_EXISTING, 0, 0 );
+    LocalFree( canonical_path );
+    if (file == INVALID_HANDLE_VALUE)
     {
-        TRACE( "%s not found\n", debugstr_w(canonical_path) );
-        LocalFree( canonical_path );
+        free( path );
         return INSTALL_NEXT;
     }
 
-    ret = install_file( canonical_path );
-
-    LocalFree( canonical_path );
-    return ret;
-}
-
-static enum install_res install_from_unix_file(const char *dir, const WCHAR *subdir, const WCHAR *file_name)
-{
-    WCHAR *dos_dir;
-    enum install_res ret = INSTALL_NEXT;
-
-    if (p_wine_get_dos_file_name && (dos_dir = p_wine_get_dos_file_name( dir )))
+    for (;;)
     {
-        ret = install_from_dos_file( dos_dir, subdir, file_name );
-        HeapFree( GetProcessHeap(), 0, dos_dir );
+        len = GetFinalPathNameByHandleW( file, path, size, VOLUME_NAME_DOS );
+        if (len <= size) break;
+        free( path );
+        size = len;
+        if (!(path = malloc( size * sizeof(WCHAR) ))) break;
     }
+    CloseHandle( file );
+    if (!path) return INSTALL_FAILED;
+    if (len > 6) ret = install_file( (path[5] == ':') ? path + 4 : path );  /* remove '\\?\' */
+    free( path );
     return ret;
 }
 
@@ -245,7 +248,7 @@ static HKEY open_config_key(void)
     if(res != ERROR_SUCCESS)
         return NULL;
 
-    res = RegOpenKeyA(hkey, addon->config_key, &ret);
+    res = RegOpenKeyW(hkey, addon->config_key, &ret);
     RegCloseKey(hkey);
     return res == ERROR_SUCCESS ? ret : NULL;
 }
@@ -267,22 +270,25 @@ static BOOL get_default_url(WCHAR* url, DWORD size)
 
 static enum install_res install_from_registered_dir(void)
 {
-    char *package_dir, *new_package_dir;
+    static const WCHAR unix_prefix[8] = L"\\\\?\\unix";
+    WCHAR *package_dir, *new_package_dir;
     HKEY hkey;
-    DWORD res, type, size = MAX_PATH;
+    DWORD res, type, size = MAX_PATH * sizeof(WCHAR);
     enum install_res ret;
 
     hkey = open_config_key();
     if(!hkey)
         return INSTALL_NEXT;
 
-    package_dir = malloc(size);
-    res = RegGetValueA(hkey, NULL, addon->dir_config_key, RRF_RT_ANY, &type, (PBYTE)package_dir, &size);
+    package_dir = malloc(size + sizeof(unix_prefix));
+    res = RegGetValueW(hkey, NULL, addon->dir_config_key, RRF_RT_ANY, &type,
+                        (PBYTE)package_dir + sizeof(unix_prefix), &size);
     if(res == ERROR_MORE_DATA) {
-        new_package_dir = realloc(package_dir, size);
+        new_package_dir = realloc(package_dir, size + sizeof(unix_prefix));
         if(new_package_dir) {
             package_dir = new_package_dir;
-            res = RegGetValueA(hkey, NULL, addon->dir_config_key, RRF_RT_ANY, &type, (PBYTE)package_dir, &size);
+            res = RegGetValueW(hkey, NULL, addon->dir_config_key, RRF_RT_ANY, &type,
+                                (PBYTE)package_dir + sizeof(unix_prefix), &size);
         }
     }
     RegCloseKey(hkey);
@@ -294,7 +300,8 @@ static enum install_res install_from_registered_dir(void)
         return INSTALL_FAILED;
     }
 
-    ret = install_from_unix_file(package_dir, L"", addon->file_name);
+    memcpy( package_dir, unix_prefix, sizeof(unix_prefix) );
+    ret = install_from_file(package_dir, L"", addon->file_name);
 
     free(package_dir);
     return ret;
@@ -317,16 +324,16 @@ static enum install_res install_from_default_dir(void)
 
     if (package_dir)
     {
-        ret = install_from_dos_file(package_dir, addon->subdir_name, addon->file_name);
+        ret = install_from_file(package_dir, addon->subdir_name, addon->file_name);
         free(dir_buf);
     }
 
     if (ret == INSTALL_NEXT)
-        ret = install_from_unix_file(INSTALL_DATADIR "/wine/", addon->subdir_name, addon->file_name);
-    if (ret == INSTALL_NEXT && strcmp(INSTALL_DATADIR, "/usr/share") != 0)
-        ret = install_from_unix_file("/usr/share/wine/", addon->subdir_name, addon->file_name);
+        ret = install_from_file(L"\\\\?\\unix" INSTALL_DATADIR "/wine/", addon->subdir_name, addon->file_name);
+    if (ret == INSTALL_NEXT && strcmp("" INSTALL_DATADIR, "/usr/share") != 0)
+        ret = install_from_file(L"\\\\?\\unix/usr/share/wine/", addon->subdir_name, addon->file_name);
     if (ret == INSTALL_NEXT)
-        ret = install_from_unix_file("/opt/wine/", addon->subdir_name, addon->file_name);
+        ret = install_from_file(L"\\\\?\\unix/opt/wine/", addon->subdir_name, addon->file_name);
     return ret;
 }
 
@@ -337,7 +344,7 @@ static WCHAR *get_cache_file_name(BOOL ensure_exists)
     WCHAR *cache_dir=NULL, *ret;
     size_t len, size;
 
-    xdg_dir = _wgetenv( L"XDG_CACHE_HOME" );
+    xdg_dir = _wgetenv( L"WINE_HOST_XDG_CACHE_HOME" );
     if (xdg_dir && *xdg_dir)
     {
         if (!(cache_dir = HeapAlloc( GetProcessHeap(), 0, wcslen(xdg_dir) * sizeof(WCHAR) + sizeof(L"\\\\?\\unix") ))) return NULL;
@@ -471,32 +478,36 @@ static HRESULT WINAPI InstallCallback_OnProgress(IBindStatusCallback *iface, ULO
     return S_OK;
 }
 
-static HRESULT WINAPI InstallCallback_OnStopBinding(IBindStatusCallback *iface,
-        HRESULT hresult, LPCWSTR szError)
+static void report_download_failure(void)
 {
     WCHAR message[256];
 
+    if(LoadStringW(hInst, IDS_DOWNLOAD_FAILED, message, ARRAY_SIZE(message)))
+        MessageBoxW(install_dialog, message, NULL, MB_ICONERROR);
+    EndDialog(install_dialog, IDCANCEL);
+}
+
+static HRESULT WINAPI InstallCallback_OnStopBinding(IBindStatusCallback *iface,
+        HRESULT hresult, LPCWSTR szError)
+{
     if(dwl_binding) {
         IBinding_Release(dwl_binding);
         dwl_binding = NULL;
     }
 
     if(FAILED(hresult)) {
-        if(hresult == E_ABORT)
+        if(hresult == E_ABORT) {
             TRACE("Binding aborted\n");
-        else if (hresult == INET_E_DOWNLOAD_FAILURE)
-        {
-            if(LoadStringW(hInst, IDS_DOWNLOAD_FAILED, message, ARRAY_SIZE(message)))
-                MessageBoxW(install_dialog, message, NULL, MB_ICONERROR);
-            EndDialog(install_dialog, IDCANCEL);
+            return S_OK;
         }
-        else
-            ERR("Binding failed %08lx\n", hresult);
+        ERR("Binding failed %08lx\n", hresult);
+        report_download_failure();
         return S_OK;
     }
 
     if(!msi_file) {
         ERR("No MSI file\n");
+        report_download_failure();
         return E_FAIL;
     }
 
@@ -514,13 +525,11 @@ static HRESULT WINAPI InstallCallback_OnStopBinding(IBindStatusCallback *iface,
             free(cache_file_name);
         }
     }else {
+        WCHAR message[256];
+
         if(LoadStringW(hInst, IDS_INVALID_SHA, message, ARRAY_SIZE(message)))
             MessageBoxW(NULL, message, NULL, MB_ICONERROR);
     }
-
-    DeleteFileW(msi_file);
-    free(msi_file);
-    msi_file = NULL;
 
     EndDialog(install_dialog, 0);
     return S_OK;
@@ -623,13 +632,13 @@ static void append_url_params( WCHAR *url )
 {
     DWORD len = lstrlenW(url);
 
-    if (wcsncmp(&url[len-1], L"/", 1) != 0)
+    if (url[len-1] != '/')
     {
         DWORD size = INTERNET_MAX_URL_LENGTH * sizeof(WCHAR);
 
         lstrcpyW(url+len, L"?arch=");
         len += lstrlenW(L"?arch=");
-        len += MultiByteToWideChar(CP_ACP, 0, GECKO_ARCH, sizeof(GECKO_ARCH),
+        len += MultiByteToWideChar(CP_ACP, 0, addon->arch, strlen(addon->arch) + 1,
                                    url+len, size/sizeof(WCHAR)-len)-1;
         lstrcpyW(url+len, L"&v=");
         len += lstrlenW(L"&v=");
@@ -645,7 +654,7 @@ static void append_url_params( WCHAR *url )
 static LPWSTR get_url(void)
 {
     DWORD size = INTERNET_MAX_URL_LENGTH*sizeof(WCHAR);
-    WCHAR *url, *config_key;
+    WCHAR *url;
     HKEY hkey;
     DWORD res, type;
     DWORD returned_size;
@@ -659,9 +668,7 @@ static LPWSTR get_url(void)
     hkey = open_config_key();
     if (hkey)
     {
-        config_key = strdupAtoW(addon->url_config_key);
-        res = RegQueryValueExW(hkey, config_key, NULL, &type, (LPBYTE)url, &returned_size);
-        free(config_key);
+        res = RegQueryValueExW(hkey, addon->url_config_key, NULL, &type, (LPBYTE)url, &returned_size);
         RegCloseKey(hkey);
         if(res == ERROR_SUCCESS && type == REG_SZ) goto found;
     }
@@ -776,12 +783,11 @@ static INT_PTR CALLBACK installer_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
 BOOL install_addon(addon_t addon_type)
 {
-    if(!*GECKO_ARCH)
-        return FALSE;
-
     addon = addons_info+addon_type;
 
-    p_wine_get_dos_file_name = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "wine_get_dos_file_name");
+    if(!*addon->arch)
+        return FALSE;
+
     p_wine_get_version = (void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version");
 
     /*
@@ -797,7 +803,16 @@ BOOL install_addon(addon_t addon_type)
         && install_from_default_dir() == INSTALL_NEXT
         && install_from_cache() == INSTALL_NEXT
         && (url = get_url()))
+    {
         DialogBoxW(hInst, addon->dialog_template, 0, installer_proc);
+
+        if (msi_file)
+        {
+            DeleteFileW(msi_file);
+            free(msi_file);
+            msi_file = NULL;
+        }
+    }
 
     free(url);
     url = NULL;

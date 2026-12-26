@@ -83,8 +83,6 @@ typedef enum
     StringValue_Last
 } XmlReaderStringValue;
 
-BOOL is_namestartchar(WCHAR ch);
-
 static const char *debugstr_nodetype(XmlNodeType nodetype)
 {
     static const char * const type_names[] =
@@ -933,12 +931,29 @@ static int readerinput_get_utf8_convlen(xmlreaderinput *readerinput)
 
     assert(len);
 
-    /* complete single byte char */
-    if (!(buffer->data[len-1] & 0x80)) return len;
-
-    /* find start byte of multibyte char */
-    while (--len && !(buffer->data[len] & 0xc0))
-        ;
+    /* Not a single-byte case. */
+    if (buffer->data[len-1] & 0x80)
+    {
+        /* Leading byte 11xxxxxx, skip one. */
+        if ((buffer->data[len-1] & 0xc0) == 0xc0)
+        {
+            --len;
+        }
+        /* One of continuation bytes 10xxxxxx. */
+        else if ((buffer->data[len-1] & 0xc0) == 0x80)
+        {
+            /* Second byte of 3 or 4 byte sequence, skip two. */
+            if (len >= 2 && ((buffer->data[len-2] & 0xe0) == 0xe0))
+            {
+                len -= 2;
+            }
+            /* Third byte of 4 byte sequence, skip three. */
+            else if (len >= 3 && ((buffer->data[len-3] & 0xf0) == 0xf0))
+            {
+                len -= 3;
+            }
+        }
+    }
 
     return len;
 }
@@ -971,7 +986,7 @@ static void readerinput_shrinkraw(xmlreaderinput *readerinput, int len)
         len = readerinput_get_convlen(readerinput);
 
     assert(len >= 0);
-    memmove(buffer->data, buffer->data + buffer->cur + (buffer->written - len), len);
+    memmove(buffer->data, buffer->data + buffer->cur + len, buffer->written - buffer->cur - len);
     /* everything below cur is lost too */
     buffer->written -= len + buffer->cur;
     /* after this point we don't need cur offset really,
@@ -1094,9 +1109,9 @@ static HRESULT reader_more(xmlreader *reader)
         MultiByteToWideChar(cp, 0, src->data + src->cur, len, ptr, dest_len);
         ptr[dest_len] = 0;
         dest->written += dest_len*sizeof(WCHAR);
-        /* get rid of processed data */
-        readerinput_shrinkraw(readerinput, len);
     }
+    /* get rid of processed data */
+    readerinput_shrinkraw(readerinput, len);
 
     fixup_buffer_cr(dest, prev_len);
     return hr;
@@ -1480,9 +1495,9 @@ BOOL is_pubchar(WCHAR ch)
            (ch == '_') || (ch == '\r') || (ch == '\n');
 }
 
-BOOL is_namestartchar(WCHAR ch)
+BOOL is_ncnamestartchar(WCHAR ch)
 {
-    return (ch == ':') || (ch >= 'A' && ch <= 'Z') ||
+    return (ch >= 'A' && ch <= 'Z') ||
            (ch == '_') || (ch >= 'a' && ch <= 'z') ||
            (ch >= 0xc0   && ch <= 0xd6)   ||
            (ch >= 0xd8   && ch <= 0xf6)   ||
@@ -1497,6 +1512,11 @@ BOOL is_namestartchar(WCHAR ch)
            (ch >= 0xdc00 && ch <= 0xdfff) || /* low surrogate */
            (ch >= 0xf900 && ch <= 0xfdcf) ||
            (ch >= 0xfdf0 && ch <= 0xfffd);
+}
+
+BOOL is_namestartchar(WCHAR ch)
+{
+    return is_ncnamestartchar(ch) || ch == ':';
 }
 
 /* [4 NS] NCName ::= Name - (Char* ':' Char*) */
@@ -3677,7 +3697,8 @@ static HRESULT create_reader_input(IUnknown *stream, IMalloc *imalloc, xml_encod
         if (imalloc) IMalloc_Release(imalloc);
         return hr;
     }
-    IUnknown_QueryInterface(stream, &IID_IUnknown, (void**)&readerinput->input);
+    readerinput->input = stream;
+    IUnknown_AddRef(readerinput->input);
 
     *ppInput = &readerinput->IXmlReaderInput_iface;
 

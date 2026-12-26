@@ -27,16 +27,15 @@ WINE_DEFAULT_DEBUG_CHANNEL(cmd);
 static RETURN_CODE WCMD_batch_main_loop(void)
 {
     RETURN_CODE return_code = NO_ERROR;
-    /* Work through the file line by line until an exit is called. */
-    while (!context->skip_rest)
-    {
-        CMD_NODE *node;
+    enum read_parse_line rpl;
+    CMD_NODE *node;
 
-        switch (WCMD_ReadAndParseLine(NULL, &node))
+    /* Work through the file line by line until an exit is called. */
+    while ((rpl = WCMD_ReadAndParseLine(&node)) != RPL_EOF)
+    {
+        switch (rpl)
         {
-        case RPL_EOF:
-            context->skip_rest = TRUE;
-            break;
+        case RPL_EOF: break; /* never reached; get rid of warning */
         case RPL_SUCCESS:
             if (node)
             {
@@ -51,51 +50,257 @@ static RETURN_CODE WCMD_batch_main_loop(void)
     }
 
     /* If there are outstanding setlocal's to the current context, unwind them. */
-    while (WCMD_endlocal() == NO_ERROR) {}
+    if (WCMD_is_in_context(NULL))
+        while (WCMD_endlocal() == NO_ERROR) {}
 
     return return_code;
 }
 
+static struct batch_file *find_or_alloc_batch_file(const WCHAR *file)
+{
+    struct batch_file *batchfile;
+    struct batch_context *ctx;
+    HANDLE h;
+    unsigned int i;
+
+    if (!file) return NULL;
+    for (ctx = context; ctx; ctx = ctx->prev_context)
+    {
+        if (ctx->batch_file && !wcscmp(ctx->batch_file->path_name, file))
+            return ctx->batch_file;
+    }
+    batchfile = xalloc(sizeof(*batchfile));
+    batchfile->ref_count = 0;
+    batchfile->path_name = xstrdupW(file);
+
+    h = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE || !GetFileTime(h, NULL, NULL, &batchfile->last_modified))
+        memset(&batchfile->last_modified, 0, sizeof(batchfile->last_modified));
+    CloseHandle(h);
+
+    for (i = 0; i < ARRAY_SIZE(batchfile->cache); i++)
+    {
+        batchfile->cache[i].label = NULL;
+        batchfile->cache[i].age = 0;
+    }
+    return batchfile;
+}
+
+static struct batch_context *push_batch_context(WCHAR *command, struct batch_file *batch_file, ULONGLONG pos)
+{
+    struct batch_context *prev = context;
+
+    context = xalloc(sizeof(struct batch_context));
+    context->file_position.QuadPart = pos;
+    WCMD_split_command_build(command, &context->split_command);
+    memset(context->shift_count, 0x00, sizeof(context->shift_count));
+    context->prev_context = prev;
+    context->batch_file = batch_file;
+    if (batch_file) batch_file->ref_count++;
+
+    return context;
+}
+
+static struct batch_context *pop_batch_context(struct batch_context *ctx)
+{
+    struct batch_context *prev = ctx->prev_context;
+    struct batch_file *batchfile = ctx->batch_file;
+    if (batchfile && --batchfile->ref_count == 0)
+    {
+        unsigned int i;
+
+        for (i = 0; i < ARRAY_SIZE(batchfile->cache); i++)
+            free((void *)batchfile->cache[i].label);
+        free(batchfile->path_name);
+        free(batchfile);
+        ctx->batch_file = NULL;
+    }
+    WCMD_split_command_dispose(&ctx->split_command);
+    free(ctx);
+    return prev;
+}
+
 /****************************************************************************
- * WCMD_batch
+ * WCMD_call_batch
  *
  * Open and execute a batch file.
  * On entry *command includes the complete command line beginning with the name
  * of the batch file (if a CALL command was entered the CALL has been removed).
  * *file is the name of the file, which might not exist and may not have the
- * .BAT suffix on. Called is 1 for a CALL, 0 otherwise.
+ * .BAT suffix on.
  *
  * We need to handle recursion correctly, since one batch program might call another.
  * So parameters for this batch file are held in a BATCH_CONTEXT structure.
- *
- * To support call within the same batch program, another input parameter is
- * a label to goto once opened.
  */
-
 RETURN_CODE WCMD_call_batch(const WCHAR *file, WCHAR *command)
 {
-    BATCH_CONTEXT *prev_context;
-    RETURN_CODE return_code = NO_ERROR;
+    RETURN_CODE return_code;
 
-    /* Create a context structure for this batch file. */
-    prev_context = context;
-    context = malloc(sizeof (BATCH_CONTEXT));
-    context->file_position.QuadPart = 0;
-    context->batchfileW = xstrdupW(file);
-    context->command = command;
-    memset(context->shift_count, 0x00, sizeof(context->shift_count));
-    context->prev_context = prev_context;
-    context->skip_rest = FALSE;
-
+    context = push_batch_context(command, find_or_alloc_batch_file(file), 0);
     return_code = WCMD_batch_main_loop();
+    context = pop_batch_context(context);
 
-    free(context->batchfileW);
-    free(context);
-    context = prev_context;
+    return return_code;
+}
 
-    if (return_code != NO_ERROR && return_code != RETURN_CODE_ABORTED)
-        errorlevel = return_code;
-    return errorlevel;
+BOOL WCMD_next_word(const WCHAR *s, const WCHAR *delims, WCHAR **start, size_t *length, BOOL empty_last)
+{
+    const WCHAR *ptr;
+    if (!s || !*s) return FALSE;
+    for (ptr = s; *ptr && wcschr(delims, *ptr); ptr++) {}
+    if (!*ptr && !empty_last) return FALSE;
+    *start = (WCHAR*)ptr;
+    while (*ptr && !wcschr(delims, *ptr))
+    {
+        /* If we find a quote, advance until we get the end quote */
+        if (*ptr++ == '"') while (*ptr && *ptr++ != '"') {}
+    }
+    *length = ptr - *start;
+    return TRUE;
+}
+
+WCHAR *WCMD_dup(const WCHAR *s, size_t length)
+{
+    WCHAR *ret;
+
+    if (!s) length = 0;
+    ret = xalloc((length + 1) * sizeof(WCHAR));
+    memcpy(ret, s, length * sizeof(WCHAR));
+    ret[length] = L'\0';
+    return ret;
+}
+
+WCHAR *WCMD_dup_unquoted(const WCHAR *s, size_t length)
+{
+    size_t i, j;
+    WCHAR *ret;
+
+    if (!s) length = 0;
+    ret = xalloc((length + 1) * sizeof(WCHAR));
+    for (i = j = 0; j < length; j++)
+        if (s[j] != L'"') ret[i++] = s[j];
+    ret[i] = L'\0';
+    return ret;
+}
+
+struct word_iterator *WCMD_word_iterator_init(struct word_iterator *iterator, const WCHAR *string, const WCHAR *delims, unsigned int flags)
+{
+    iterator->from = string;
+    iterator->position = 0;
+    iterator->length = 0;
+    iterator->delimiters = delims;
+    iterator->flags = flags;
+    iterator->raw_argument = NULL;
+    iterator->unquoted_argument = NULL;
+    iterator->is_an_option = FALSE;
+
+    return iterator;
+}
+
+/* we need to handle two levels:
+ * - first level: the words separated by 'delims'
+ * - second level: options can be packed as '/Q/S' in a single word.
+ */
+BOOL WCMD_word_iterator_advance(struct word_iterator *iterator)
+{
+    WCHAR *start;
+    size_t length;
+    size_t delta_in_option = 0;
+
+    iterator->position += iterator->length;
+    if (!WCMD_next_word(&iterator->from[iterator->position], iterator->delimiters,
+                        &start, &length, (iterator->flags & WORD_WITH_EMPTY_LAST_ARG) != 0)) return FALSE;
+    /* we need a bit of tweaking for / delimiter as start of option
+     * + it can introduce an option as first character
+     * + it can introduce an option when in quotes (for certain commands only, eg CHOICE)
+     * + if in an option, / becomes a delimiter (eg /P/Q is handled as two options)
+     * + if not an option, / is not a delimiter and is part of arg
+     */
+    if (iterator->flags & WORD_WITH_QUOTED_OPT)
+    {
+        const WCHAR *p;
+        for (p = start; *p == L'"' && p < start + length; p++) {}
+        if (p < start + length && *p == L'/') delta_in_option = p - start + 1;
+    }
+    else if (iterator->flags & WORD_WITH_OPT)
+    {
+        if (start[0] == L'/') delta_in_option = 1;
+    }
+    if (delta_in_option)
+    {
+        WCHAR *p = wmemchr(start + delta_in_option, L'/', length - delta_in_option);
+        if (p)
+            length = p - start;
+    }
+
+    iterator->position = start - iterator->from;
+    iterator->length = length;
+    free(iterator->raw_argument);
+    free(iterator->unquoted_argument);
+    iterator->raw_argument = WCMD_dup(start, length);
+    iterator->unquoted_argument = WCMD_dup_unquoted(start, length);
+    iterator->is_an_option = delta_in_option != 0;
+    return iterator->length != 0;
+}
+
+BOOL WCMD_word_iterator_can_advance(struct word_iterator *iterator)
+{
+    WCHAR *start;
+    size_t length;
+
+    return WCMD_next_word(&iterator->from[iterator->position + iterator->length], iterator->delimiters,
+                          &start, &length, (iterator->flags & WORD_WITH_EMPTY_LAST_ARG) != 0);
+}
+
+void WCMD_word_iterator_extend_rest_of_line(struct word_iterator *iterator)
+{
+    size_t length = wcslen(&iterator->from[iterator->position]);
+    if (!length) return;
+    /* Remove trailing white-spaces (if any)
+     * strangely enough, separators are not used here
+     */
+    while (length && iswspace(iterator->from[iterator->position + length - 1]))
+        length--;
+    free(iterator->raw_argument);
+    free(iterator->unquoted_argument);
+    iterator->raw_argument = WCMD_dup(&iterator->from[iterator->position], length);
+    iterator->unquoted_argument = WCMD_dup_unquoted(&iterator->from[iterator->position], length);
+}
+
+BOOL WCMD_word_iterator_advance_if_option_arg(struct word_iterator *iterator, const WCHAR *option, BOOL optsep, WCHAR **arg)
+{
+    size_t option_len;
+    BOOL ret;
+
+    if (!iterator->is_an_option) return FALSE;
+    option_len = wcslen(option);
+    /* case /OPT ARG */
+    if (!wcsicmp(iterator->unquoted_argument, option))
+    {
+        if (!optsep)
+        {
+            ret = WCMD_word_iterator_advance(iterator);
+            if (ret) *arg = iterator->unquoted_argument;
+        }
+        else
+        {
+            /* case /OPT with no ARG */
+            *arg = &iterator->unquoted_argument[option_len];
+            ret = TRUE;
+        }
+    }
+    /* case /OPT:ARG */
+    else if (!wcsnicmp(iterator->unquoted_argument, option, option_len) &&
+             (optsep || iterator->unquoted_argument[option_len] == L':'))
+    {
+        *arg = &iterator->unquoted_argument[option_len];
+        if (**arg == L':') (*arg)++;
+        ret = TRUE;
+    }
+    else
+        ret = FALSE;
+    return ret;
 }
 
 /*******************************************************************
@@ -127,8 +332,7 @@ RETURN_CODE WCMD_call_batch(const WCHAR *file, WCHAR *command)
  *  other API calls, e.g. c:\"a b"\c is returned as c:\a b\c. However, some commands
  *  need to preserve the exact syntax (echo, for, etc) hence the raw option.
  */
-WCHAR *WCMD_parameter_with_delims (WCHAR *s, int n, WCHAR **start,
-                                   BOOL raw, BOOL wholecmdline, const WCHAR *delims)
+WCHAR *WCMD_parameter_with_delims(WCHAR *s, int n, WCHAR **start, BOOL raw, const WCHAR *delims)
 {
     int curParamNb = 0;
     static WCHAR param[MAXSTRING];
@@ -155,12 +359,6 @@ WCHAR *WCMD_parameter_with_delims (WCHAR *s, int n, WCHAR **start,
         while (*p) {
             /* Once we have found a delimiter, break */
             if (wcschr(delims, *p) != NULL) break;
-
-            /* Very odd special case - Seems as if a ( acts as a delimiter which is
-               not swallowed but is effective only when it comes between the program
-               name and the parameters. Need to avoid this triggering when used
-               to walk parameters generally.                                         */
-            if (wholecmdline && curParamNb == 0 && *p=='(') break;
 
             /* If we find a quote, copy until we get the end quote */
             if (*p == '"') {
@@ -199,10 +397,9 @@ WCHAR *WCMD_parameter_with_delims (WCHAR *s, int n, WCHAR **start,
  * default set of delimiter characters. For parameters, see the main
  * function above.
  */
-WCHAR *WCMD_parameter (WCHAR *s, int n, WCHAR **start, BOOL raw,
-                       BOOL wholecmdline)
+WCHAR *WCMD_parameter (WCHAR *s, int n, WCHAR **start, BOOL raw)
 {
-  return WCMD_parameter_with_delims (s, n, start, raw, wholecmdline, L" \t,=;");
+    return WCMD_parameter_with_delims(s, n, start, raw, STANDARD_DELIMS);
 }
 
 /****************************************************************************
@@ -220,58 +417,59 @@ WCHAR *WCMD_parameter (WCHAR *s, int n, WCHAR **start, BOOL raw,
 
 static WCHAR *WCMD_fgets_helper(WCHAR *buf, DWORD noChars, HANDLE h, UINT code_page)
 {
-  DWORD charsRead;
-  BOOL status;
-  DWORD i;
+    DWORD charsRead;
 
-  /* We can't use the native f* functions because of the filename syntax differences
-     between DOS and Unix. Also need to lose the LF (or CRLF) from the line. */
+    if (!WCMD_read_console(h, buf, noChars, &charsRead))
+    {
+        LARGE_INTEGER filepos;
+        char *bufA, *p;
 
-  if (WCMD_read_console(h, buf, noChars, &charsRead) && charsRead) {
-      /* Find first EOL */
-      for (i = 0; i < charsRead; i++) {
-          if (buf[i] == '\n' || buf[i] == '\r')
-              break;
-      }
-  }
-  else {
-      LARGE_INTEGER filepos;
-      char *bufA;
-      const char *p;
+        bufA = xalloc(noChars);
 
-      bufA = xalloc(noChars);
+        /* Save current file position */
+        filepos.QuadPart = 0;
+        if (GetFileType(h) == FILE_TYPE_DISK && SetFilePointerEx(h, filepos, &filepos, FILE_CURRENT))
+        {
+            if (!ReadFile(h, bufA, noChars, &charsRead, NULL) || charsRead == 0)
+            {
+                free(bufA);
+                return NULL;
+            }
 
-      /* Save current file position */
-      filepos.QuadPart = 0;
-      SetFilePointerEx(h, filepos, &filepos, FILE_CURRENT);
+            /* Find first EOL */
+            for (p = bufA; p < bufA + charsRead; p = CharNextExA(code_page, p, 0))
+            {
+                if (p[0] == L'\n') break;
+            }
+            if (p < bufA + charsRead)
+            {
+                /* Sets file pointer to the start of the next line, if any */
+                filepos.QuadPart += p - bufA + 1;
+                SetFilePointerEx(h, filepos, NULL, FILE_BEGIN);
+            }
+        }
+        else
+        {
+            for (p = bufA; p < bufA + noChars; p++)
+            {
+                if (!ReadFile(h, p, 1, &charsRead, NULL) || (!charsRead && p == bufA))
+                {
+                    free(bufA);
+                    return NULL;
+                }
+                /* FIXME: not multibyte charset compliant */
+                if (!charsRead || p[0] == '\n') break;
+            }
+        }
 
-      status = ReadFile(h, bufA, noChars, &charsRead, NULL);
-      if (!status || charsRead == 0) {
-          free(bufA);
-          return NULL;
-      }
+        charsRead = MultiByteToWideChar(code_page, 0, bufA, p - bufA, buf, noChars - 1);
+        free(bufA);
+    }
 
-      /* Find first EOL */
-      for (p = bufA; p < (bufA + charsRead); p = CharNextExA(code_page, p, 0)) {
-          if (*p == '\n' || *p == '\r')
-              break;
-      }
+    while (charsRead && (buf[charsRead - 1] == L'\n' || buf[charsRead - 1] == L'\r')) charsRead--;
+    buf[charsRead] = L'\0';
 
-      /* Sets file pointer to the start of the next line, if any */
-      filepos.QuadPart += p - bufA + 1 + (*p == '\r' ? 1 : 0);
-      SetFilePointerEx(h, filepos, NULL, FILE_BEGIN);
-
-      i = MultiByteToWideChar(code_page, 0, bufA, p - bufA, buf, noChars);
-      free(bufA);
-  }
-
-  /* Truncate at EOL (or end of buffer) */
-  if (i == noChars)
-    i--;
-
-  buf[i] = '\0';
-
-  return buf;
+    return buf;
 }
 
 static UINT get_current_code_page(void)
@@ -336,7 +534,7 @@ void WCMD_HandleTildeModifiers(WCHAR **start, BOOL atExecute)
   BOOL  doneModifier    = FALSE;
 
   /* Search forwards until find invalid character modifier */
-  for (; wcschr(validmodifiers, towlower(*lastModifier)); lastModifier = pos++) {
+  for (; *lastModifier && wcschr(validmodifiers, towlower(*lastModifier)); lastModifier = pos++) {
     /* Special case '$' to skip until : found */
     if (*lastModifier == L'$') {
       if (!(pos = wcschr(pos, L':'))) return; /* Invalid syntax */
@@ -375,13 +573,16 @@ void WCMD_HandleTildeModifiers(WCHAR **start, BOOL atExecute)
      Special case param 0 - With %~0 you get the batch label which was called
      whereas if you start applying other modifiers to it, you get the filename
      the batch label is in                                                     */
-  if (*lastModifier == '0' && modifierLen > 1) {
-    lstrcpyW(outputparam, context->batchfileW);
-  } else if ((*lastModifier >= '0' && *lastModifier <= '9')) {
-    lstrcpyW(outputparam,
-            WCMD_parameter (context -> command,
-                            *lastModifier-'0' + context -> shift_count[*lastModifier-'0'],
-                            NULL, FALSE, TRUE));
+  if (*lastModifier == '0' && modifierLen > 1 && context->batch_file) {
+    lstrcpyW(outputparam, context->batch_file->path_name);
+  } else if (*lastModifier >= '0' && *lastModifier <= '9') {
+      const WCHAR *start;
+      if (WCMD_split_command_get_positional_argument(&context->split_command, *lastModifier, &start))
+      {
+          wcscpy(outputparam, start);
+      }
+      else
+          *outputparam = L'\0';
   } else {
     if (for_var_is_valid(*lastModifier))
         lstrcpyW(outputparam, forloopcontext->variable[*lastModifier]);
@@ -490,14 +691,11 @@ void WCMD_HandleTildeModifiers(WCHAR **start, BOOL atExecute)
 
     /* 4. Handle 'z' : File length (File doesn't have to exist) */
     if (wmemchr(firstModifier, 'z', modifierLen) != NULL) {
-      /* FIXME: Output full 64 bit size (sprintf does not support I64 here) */
-      ULONG/*64*/ fullsize = /*(fileInfo.nFileSizeHigh << 32) +*/
-                                  fileInfo.nFileSizeLow;
-
       doneModifier = TRUE;
       if (exists) {
+        ULONG64 fullsize = ((ULONG64)fileInfo.nFileSizeHigh << 32) | fileInfo.nFileSizeLow;
         if (finaloutput[0] != 0x00) lstrcatW(finaloutput, L" ");
-        wsprintfW(thisoutput, L"%u", fullsize);
+        wsprintfW(thisoutput, L"%I64u", fullsize);
         lstrcatW(finaloutput, thisoutput);
       }
     }
@@ -612,65 +810,49 @@ RETURN_CODE WCMD_call(WCHAR *command)
 {
     RETURN_CODE return_code;
     WCHAR buffer[MAXSTRING];
+    WCHAR *start;
+
     WCMD_expand(command, buffer);
 
+    /* (call) shall return 1, while (call ) returns 0 */
+    start = WCMD_skip_leading_spaces(buffer);
+    if (*start == L'\0')
+        return_code = errorlevel = start == buffer ? ERROR_INVALID_FUNCTION : NO_ERROR;
     /* Run other program if no leading ':' */
-    if (*command != ':')
+    else if (*start != ':')
     {
-        if (*WCMD_skip_leading_spaces(buffer) == L'\0')
-            /* FIXME it's incomplete as (call) should return 1, and (call ) should return 0...
-             * but we need to get the untouched string in command
-             */
-            return_code = errorlevel = NO_ERROR;
-        else
-        {
-            WCMD_call_command(buffer);
-            /* If the thing we try to run does not exist, call returns 1 */
-            if (errorlevel == RETURN_CODE_CANT_LAUNCH)
-                errorlevel = ERROR_INVALID_FUNCTION;
-            return_code = errorlevel;
-        }
+        WCMD_call_command(start);
+        /* If the thing we try to run does not exist, call returns 1 */
+        if (errorlevel == RETURN_CODE_CANT_LAUNCH)
+            errorlevel = ERROR_INVALID_FUNCTION;
+        return_code = errorlevel;
     }
-    else if (context)
+    else if (WCMD_is_in_context(NULL))
     {
-        WCHAR gotoLabel[MAX_PATH];
-        BATCH_CONTEXT *prev_context;
-
-        lstrcpyW(gotoLabel, param1);
-
         /* Save the for variable context, then start with an empty context
            as for loop variables do not survive a call                    */
         WCMD_save_for_loop_context(TRUE);
 
-        prev_context = context;
-        context = malloc(sizeof (BATCH_CONTEXT));
-        context->file_position = prev_context->file_position; /* will be overwritten by WCMD_GOTO below */
-        context->batchfileW = prev_context->batchfileW;
-        context->command = buffer;
-        memset(context->shift_count, 0x00, sizeof(context->shift_count));
-        context->prev_context = prev_context;
-        context->skip_rest = FALSE;
+        context = push_batch_context(buffer, context->batch_file, context->file_position.QuadPart);
 
-        /* FIXME as commands here can temper with param1 global variable (ugly) */
-        lstrcpyW(param1, gotoLabel);
-        WCMD_goto();
+        if (WCMD_jump_to_label(param1) == RETURN_CODE_GOTO)
+            WCMD_batch_main_loop();
 
-        WCMD_batch_main_loop();
-
-        free(context);
-        context = prev_context;
+        context = pop_batch_context(context);
         return_code = errorlevel;
 
         /* Restore the for loop context */
         WCMD_restore_for_loop_context();
-  } else {
-      WCMD_output_asis_stderr(WCMD_LoadMessage(WCMD_CALLINSCRIPT));
-      return_code = ERROR_INVALID_FUNCTION;
-  }
-  return return_code;
+    }
+    else
+    {
+        WCMD_output_asis_stderr(WCMD_LoadMessage(WCMD_CALLINSCRIPT));
+        return_code = ERROR_INVALID_FUNCTION;
+    }
+    return return_code;
 }
 
-void WCMD_set_label_end(WCHAR *string)
+static void WCMD_set_label_end(WCHAR *string)
 {
     static const WCHAR labelEndsW[] = L"><|& :\t";
     WCHAR *p;
@@ -708,7 +890,90 @@ static BOOL find_next_label(HANDLE h, ULONGLONG end, WCHAR candidate[MAXSTRING],
     return FALSE;
 }
 
-BOOL WCMD_find_label(HANDLE h, const WCHAR *label, LARGE_INTEGER *pos)
+static LARGE_INTEGER li_not_found = {.QuadPart = 0x7fffffffffffffffll};
+
+static void insert_label_cache_entry(const WCHAR *label, LARGE_INTEGER from, LARGE_INTEGER at)
+{
+    struct batch_file *batchfile = context->batch_file;
+    unsigned int i, worst_index = ~0u, worst_age = 0;
+
+    for (i = 0; i < ARRAY_SIZE(batchfile->cache); i++)
+        if (batchfile->cache[i].label)
+            batchfile->cache[i].age++;
+        else
+            worst_index = i;
+    for (i = 0; i < ARRAY_SIZE(batchfile->cache); i++)
+    {
+        if (batchfile->cache[i].label && !lstrcmpiW(batchfile->cache[i].label, label) &&
+            batchfile->cache[i].position.QuadPart == at.QuadPart)
+        {
+            batchfile->cache[i].age = 0;
+            /* decrease 'from' position if we have a larger match */
+            if (batchfile->cache[i].from.QuadPart > from.QuadPart)
+                batchfile->cache[i].from.QuadPart = from.QuadPart;
+            return;
+        }
+    }
+    if (worst_index == ~0u) /* all cache lines are used, find lru */
+    {
+        for (i = 0; i < ARRAY_SIZE(batchfile->cache); i++)
+        {
+            if (batchfile->cache[i].age > worst_age)
+            {
+                worst_index = i;
+                worst_age = batchfile->cache[i].age;
+            }
+        }
+    }
+    free((void*)batchfile->cache[worst_index].label);
+    batchfile->cache[worst_index].label = xstrdupW(label);
+    batchfile->cache[worst_index].from = from;
+    batchfile->cache[worst_index].position = at;
+    batchfile->cache[worst_index].age = 0;
+}
+
+static BOOL find_label_cache_entry(const WCHAR *label, LARGE_INTEGER from, LARGE_INTEGER *at)
+{
+    struct batch_file *batchfile = context->batch_file;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(batchfile->cache); i++)
+        batchfile->cache[i].age++;
+    for (i = 0; i < ARRAY_SIZE(batchfile->cache); i++)
+    {
+        if (batchfile->cache[i].label && !lstrcmpiW(batchfile->cache[i].label, label) &&
+            batchfile->cache[i].from.QuadPart <= from.QuadPart &&
+            from.QuadPart <= batchfile->cache[i].position.QuadPart)
+        {
+            *at = batchfile->cache[i].position;
+            batchfile->cache[i].age = 0;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void check_if_valid_label_cache(HANDLE h)
+{
+    struct batch_file *batchfile = context->batch_file;
+    FILETIME last;
+    unsigned int i;
+
+    if (!GetFileTime(h, NULL, NULL, &last) ||
+        batchfile->last_modified.dwHighDateTime != last.dwHighDateTime ||
+        batchfile->last_modified.dwLowDateTime  != last.dwLowDateTime)
+    {
+        TRACE("Invalidating cache\n");
+        batchfile->last_modified = last;
+        for (i = 0; i < ARRAY_SIZE(batchfile->cache); i++)
+        {
+            free((void *)batchfile->cache[i].label);
+            batchfile->cache[i].label = NULL;
+        }
+    }
+}
+
+static BOOL WCMD_find_label(HANDLE h, const WCHAR *label, LARGE_INTEGER *pos)
 {
     LARGE_INTEGER where = *pos, zeroli = {.QuadPart = 0};
     WCHAR candidate[MAXSTRING];
@@ -716,21 +981,83 @@ BOOL WCMD_find_label(HANDLE h, const WCHAR *label, LARGE_INTEGER *pos)
 
     if (!*label) return FALSE;
 
+    check_if_valid_label_cache(h);
+
     if (!SetFilePointerEx(h, *pos, NULL, FILE_BEGIN)) return FALSE;
-    while (find_next_label(h, ~(ULONGLONG)0, candidate, code_page))
+    if (find_label_cache_entry(label, *pos, pos))
     {
-        TRACE("comparing found label %s\n", wine_dbgstr_w(candidate));
-        if (!lstrcmpiW(candidate, label))
-            return SetFilePointerEx(h, zeroli, pos, FILE_CURRENT);
+        if (pos->QuadPart != li_not_found.QuadPart) return TRUE;
+    }
+    else
+    {
+        while (find_next_label(h, ~(ULONGLONG)0, candidate, code_page))
+        {
+            TRACE("comparing found label %s\n", wine_dbgstr_w(candidate));
+            if (!lstrcmpiW(candidate, label))
+            {
+                BOOL ret = SetFilePointerEx(h, zeroli, pos, FILE_CURRENT);
+                if (ret)
+                    insert_label_cache_entry(label, where, *pos);
+                return ret;
+            }
+        }
+        insert_label_cache_entry(label, where, li_not_found);
     }
     TRACE("Label not found, trying from beginning of file\n");
     if (!SetFilePointerEx(h, zeroli, NULL, FILE_BEGIN)) return FALSE;
-    while (find_next_label(h, where.QuadPart, candidate, code_page))
+    if (find_label_cache_entry(label, zeroli, pos))
     {
-        TRACE("comparing found label %s\n", wine_dbgstr_w(candidate));
-        if (!lstrcmpiW(candidate, label))
-            return SetFilePointerEx(h, zeroli, pos, FILE_CURRENT);
+        if (pos->QuadPart != li_not_found.QuadPart) return TRUE;
+    }
+    else
+    {
+        while (find_next_label(h, where.QuadPart, candidate, code_page))
+        {
+            TRACE("comparing found label %s\n", wine_dbgstr_w(candidate));
+            if (!lstrcmpiW(candidate, label))
+            {
+                BOOL ret = SetFilePointerEx(h, zeroli, pos, FILE_CURRENT);
+                if (ret)
+                    insert_label_cache_entry(label, zeroli, *pos);
+                return ret;
+            }
+        }
+        insert_label_cache_entry(label, where, li_not_found);
     }
     TRACE("Reached wrap point, label not found\n");
     return FALSE;
+}
+
+RETURN_CODE WCMD_jump_to_label(WCHAR *label)
+{
+    HANDLE h;
+    BOOL ret;
+
+    if (!context->batch_file) return ERROR_INVALID_FUNCTION;
+    /* Handle special :EOF label */
+    if (wcsicmp(L":eof", label) == 0)
+    {
+        context->file_position.QuadPart = WCMD_FILE_POSITION_EOF;
+        return RETURN_CODE_GOTO;
+    }
+    h = CreateFileW(context->batch_file->path_name, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+    {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        WCMD_print_error();
+        return ERROR_INVALID_FUNCTION;
+    }
+
+    /* Support goto :label as well as goto label plus remove trailing chars */
+    if (*label == L':') label++;
+    WCMD_set_label_end(label);
+    TRACE("goto label: '%s'\n", wine_dbgstr_w(label));
+
+    ret = WCMD_find_label(h, label, &context->file_position);
+    CloseHandle(h);
+    if (ret) return RETURN_CODE_GOTO;
+    WCMD_output_stderr(WCMD_LoadMessage(WCMD_NOTARGET));
+    context->file_position.QuadPart = WCMD_FILE_POSITION_EOF;
+    return ERROR_INVALID_FUNCTION;
 }

@@ -62,7 +62,6 @@
 #include <unistd.h>
 
 #include <ntstatus.h>
-#define WIN32_NO_STATUS
 #include <windows.h>
 #include <ws2tcpip.h>
 #include <winternl.h>
@@ -78,6 +77,7 @@
 #include <shlwapi.h>
 #include <shellapi.h>
 #include <setupapi.h>
+#include <wininet.h>
 #include <newdev.h>
 #include "resource.h"
 
@@ -157,6 +157,28 @@ done:
     if (fd != -1) close( fd );
     free( file );
     return ret;
+}
+
+/* check if we have to force a prefix update, by detecting invalid/wrong arch ntdll */
+static BOOL prefix_needs_update(void)
+{
+    HANDLE file;
+    ULONG buffer[256];
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)buffer;
+    IMAGE_NT_HEADERS *nt;
+    DWORD size;
+
+    file = CreateFileW( L"c:\\windows\\system32\\ntdll.dll", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
+    if (file == INVALID_HANDLE_VALUE) return TRUE;
+    ReadFile( file, buffer, sizeof(buffer), &size, NULL );
+    if (size < sizeof(*dos)) return TRUE;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return TRUE;
+    if (size < dos->e_lfanew) return TRUE;
+    if (size - dos->e_lfanew < offsetof( IMAGE_NT_HEADERS, OptionalHeader )) return TRUE;
+    nt = (IMAGE_NT_HEADERS *)((char *)buffer + dos->e_lfanew);
+    if (nt->FileHeader.Machine == machines[0].Machine) return FALSE;
+    TRACE( "forcing update for machine %x / %x\n", nt->FileHeader.Machine, machines[0].Machine );
+    return TRUE;
 }
 
 /* print the config directory in a more Unix-ish way */
@@ -295,6 +317,15 @@ static UINT64 read_tsc_frequency(void)
     }
 
     return freq;
+}
+
+#elif defined(__aarch64__)
+
+static UINT64 read_tsc_frequency(void)
+{
+    UINT64 tsc_frequency;
+    __asm__ volatile( "mrs %[Res], CNTFRQ_EL0" : [Res] "=r" (tsc_frequency) );
+    return tsc_frequency;
 }
 
 #else
@@ -823,16 +854,17 @@ static void create_computer_name_keys(void)
     HKEY key, subkey;
 
     if (gethostname( buffer, sizeof(buffer) )) return;
-    hints.ai_flags = AI_CANONNAME;
-    if (!getaddrinfo( buffer, NULL, &hints, &res ) &&
-        res->ai_canonname && strcasecmp(res->ai_canonname, "localhost") != 0)
+    hints.ai_flags = AI_CANONNAME | AI_DNS_ONLY;
+    if (getaddrinfo( buffer, NULL, &hints, &res ) != 0)
+        res = NULL;
+    else if (res->ai_canonname && stricmp( res->ai_canonname, "localhost" ) != 0)
         name = res->ai_canonname;
     dot = strchr( name, '.' );
     if (dot) *dot++ = 0;
     else dot = name + strlen(name);
     SetComputerNameExA( ComputerNamePhysicalDnsDomain, dot );
     SetComputerNameExA( ComputerNamePhysicalDnsHostname, name );
-    if (name != buffer) freeaddrinfo( res );
+    if (res) freeaddrinfo( res );
 
     if (RegOpenKeyW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\ComputerName", &key ))
         return;
@@ -899,6 +931,26 @@ static void create_volatile_environment_registry_key(void)
     }
 
     set_reg_value( hkey, L"SESSIONNAME", L"Console" );
+    RegCloseKey( hkey );
+}
+
+static void create_sqmclient_registry_key(void)
+{
+    HKEY hkey;
+    LONG r;
+    UUID uuid;
+    RPC_WSTR uuid_str;
+
+    r = RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\SQMClient", 0, NULL, 0,
+                         KEY_ALL_ACCESS, NULL, &hkey, NULL );
+    if (r) return;
+
+    r = RegQueryValueExW( hkey, L"MachineId", NULL, NULL, NULL, NULL );
+    if (r == ERROR_FILE_NOT_FOUND && UuidCreate( &uuid ) == S_OK && UuidToStringW( &uuid, &uuid_str ) == RPC_S_OK)
+    {
+        set_reg_value( hkey, L"MachineId", uuid_str );
+        RpcStringFreeW( &uuid_str );
+    }
     RegCloseKey( hkey );
 }
 
@@ -1041,6 +1093,17 @@ static void create_known_dlls(void)
     RegCloseKey( key );
 }
 
+/* Some broken applications expect the ProxyEnable registry value to exist.
+ * This value is automatically created by wininet when initializing.
+ * This value is not initialized for new users on Windows, but it is created
+ * for the admin user. */
+static void initialize_internet(void)
+{
+    HINTERNET inet;
+
+    if ((inet = InternetOpenW( L"Wine", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0 )))
+        InternetCloseHandle( inet );
+}
 
 /* Performs the rename operations dictated in %SystemRoot%\Wininit.ini.
  * Returns FALSE if there was an error, or otherwise if all is ok.
@@ -1346,8 +1409,8 @@ static int ProcessWindowsFileProtection(void)
             RegQueryValueExW( hkey, L"SFCDllCacheDir", 0, NULL, (LPBYTE)dllcache, &sz);
             lstrcatW( dllcache, L"\\*" );
         }
+        RegCloseKey(hkey);
     }
-    RegCloseKey(hkey);
 
     if (!dllcache)
     {
@@ -1402,15 +1465,33 @@ static int ProcessWindowsFileProtection(void)
     return 1;
 }
 
+static BOOL create_native_process( const WCHAR *app, WCHAR *cmdline, BOOL inherit, DWORD flags,
+                                   const WCHAR *curdir, PROCESS_INFORMATION *info )
+{
+    struct _PROC_THREAD_ATTRIBUTE_LIST *list;
+    STARTUPINFOEXW si = { .StartupInfo.cb = sizeof(si) };
+    SIZE_T size = 1024;
+    BOOL ret;
+    USHORT machine = machines[0].Machine;
+
+    si.lpAttributeList = list = malloc( size );
+    InitializeProcThreadAttributeList( list, 1, 0, &size );
+    UpdateProcThreadAttribute( list, 0, PROC_THREAD_ATTRIBUTE_MACHINE_TYPE,
+                               &machine, sizeof(machine), NULL, NULL );
+    ret = CreateProcessW( app, cmdline, NULL, NULL, inherit,
+                          EXTENDED_STARTUPINFO_PRESENT | flags, NULL, curdir, &si.StartupInfo, info );
+    free( list );
+    return ret;
+}
+
 static BOOL start_services_process(void)
 {
     static const WCHAR svcctl_started_event[] = SVCCTL_STARTED_EVENT;
     PROCESS_INFORMATION pi;
-    STARTUPINFOW si = { sizeof(si) };
     HANDLE wait_handles[2];
 
-    if (!CreateProcessW(L"C:\\windows\\system32\\services.exe", NULL,
-                        NULL, NULL, TRUE, DETACHED_PROCESS, NULL, NULL, &si, &pi))
+    if (!create_native_process( L"C:\\windows\\system32\\services.exe", NULL,
+                                TRUE, DETACHED_PROCESS, L"C:\\windows\\system32", &pi))
     {
         WINE_ERR("Couldn't start services.exe: error %lu\n", GetLastError());
         return FALSE;
@@ -1497,13 +1578,11 @@ static HWND show_wait_window(void)
 static HANDLE start_rundll32( const WCHAR *inf_path, const WCHAR *install, WORD machine )
 {
     WCHAR app[MAX_PATH + ARRAY_SIZE(L"\\rundll32.exe" )];
-    STARTUPINFOW si;
+    STARTUPINFOW si = { .cb = sizeof(si) };
     PROCESS_INFORMATION pi;
     WCHAR *buffer;
     DWORD len;
-
-    memset( &si, 0, sizeof(si) );
-    si.cb = sizeof(si);
+    BOOL ret;
 
     if (!GetSystemWow64Directory2W( app, MAX_PATH, machine )) return 0;
     lstrcatW( app, L"\\rundll32.exe" );
@@ -1514,12 +1593,15 @@ static HANDLE start_rundll32( const WCHAR *inf_path, const WCHAR *install, WORD 
     if (!(buffer = malloc( len * sizeof(WCHAR) ))) return 0;
     swprintf( buffer, len, L"%s setupapi,InstallHinfSection %s 128 %s", app, install, inf_path );
 
-    if (CreateProcessW( app, buffer, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
-        CloseHandle( pi.hThread );
+    if (machine == IMAGE_FILE_MACHINE_TARGET_HOST)
+        ret = create_native_process( app, buffer, FALSE, 0, NULL, &pi );
     else
-        pi.hProcess = 0;
+        ret = CreateProcessW( app, buffer, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
 
     free( buffer );
+    if (!ret) return 0;
+
+    CloseHandle( pi.hThread );
     return pi.hProcess;
 }
 
@@ -1634,7 +1716,7 @@ static void update_wineprefix( BOOL force )
     fstat( fd, &st );
     close( fd );
 
-    if (update_timestamp( config_dir, st.st_mtime ) || force)
+    if (update_timestamp( config_dir, st.st_mtime ) || force || prefix_needs_update())
     {
         HANDLE process;
         DWORD count = 0;
@@ -1783,21 +1865,21 @@ int __cdecl main( int argc, char *argv[] )
     if( !SetCurrentDirectoryW( windowsdir ) )
         WINE_ERR("Cannot set the dir to %s (%ld)\n", wine_dbgstr_w(windowsdir), GetLastError() );
 
+    if (NtQuerySystemInformationEx( SystemSupportedProcessorArchitectures, &process, sizeof(process),
+                                    machines, sizeof(machines), NULL )) machines[0].Machine = 0;
+
     if (IsWow64Process( GetCurrentProcess(), &is_wow64 ) && is_wow64)
     {
-        STARTUPINFOW si;
         PROCESS_INFORMATION pi;
         WCHAR filename[MAX_PATH];
         void *redir;
         DWORD exit_code;
 
-        memset( &si, 0, sizeof(si) );
-        si.cb = sizeof(si);
         GetSystemDirectoryW( filename, MAX_PATH );
         wcscat( filename, L"\\wineboot.exe" );
 
         Wow64DisableWow64FsRedirection( &redir );
-        if (CreateProcessW( filename, GetCommandLineW(), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
+        if (create_native_process( filename, GetCommandLineW(), FALSE, 0, NULL, &pi ))
         {
             WINE_TRACE( "restarting %s\n", wine_dbgstr_w(filename) );
             WaitForSingleObject( pi.hProcess, INFINITE );
@@ -1854,9 +1936,6 @@ int __cdecl main( int argc, char *argv[] )
 
     if (shutdown) return 0;
 
-    if (NtQuerySystemInformationEx( SystemSupportedProcessorArchitectures, &process, sizeof(process),
-                                    machines, sizeof(machines), NULL )) machines[0].Machine = 0;
-
     /* create event to be inherited by services.exe */
     InitializeObjectAttributes( &attr, &nameW, OBJ_OPENIF | OBJ_INHERIT, 0, NULL );
     NtCreateEvent( &event, EVENT_ALL_ACCESS, &attr, NotificationEvent, 0 );
@@ -1882,6 +1961,8 @@ int __cdecl main( int argc, char *argv[] )
 
     create_volatile_environment_registry_key();
     create_known_dlls();
+    initialize_internet();
+    create_sqmclient_registry_key();
 
     ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunOnce", TRUE, TRUE );
 

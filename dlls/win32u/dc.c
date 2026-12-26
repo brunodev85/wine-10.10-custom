@@ -37,6 +37,7 @@
 #include "winerror.h"
 #include "ntgdi_private.h"
 
+#include "wine/opengl_driver.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dc);
@@ -152,6 +153,8 @@ static void free_dc_attr( DC_ATTR *dc_attr )
  */
 static void set_initial_dc_state( DC *dc )
 {
+    if (dc->dce && dc->dpi && dc->scale.num) dc->dirty = 1;
+
     dc->attr->wnd_org.x     = 0;
     dc->attr->wnd_org.y     = 0;
     dc->attr->wnd_ext.cx    = 1;
@@ -193,6 +196,9 @@ static void set_initial_dc_state( DC *dc )
     dc->xformWorld2Vport    = dc->xformWorld2Wnd;
     dc->xformVport2World    = dc->xformWorld2Wnd;
     dc->vport2WorldValid    = TRUE;
+    dc->dpi                 = 0;
+    dc->scale.num           = 0;
+    dc->scale.den           = 0;
 
     reset_bounds( &dc->bounds );
 }
@@ -247,10 +253,12 @@ DC *alloc_dc_ptr( DWORD magic )
  */
 static void free_dc_state( DC *dc )
 {
+    if (dc->opengl_drawable) opengl_drawable_release( dc->opengl_drawable );
     if (dc->hClipRgn) NtGdiDeleteObjectApp( dc->hClipRgn );
     if (dc->hMetaRgn) NtGdiDeleteObjectApp( dc->hMetaRgn );
     if (dc->hVisRgn) NtGdiDeleteObjectApp( dc->hVisRgn );
     if (dc->region) NtGdiDeleteObjectApp( dc->region );
+    if (dc->monitor_region) NtGdiDeleteObjectApp( dc->monitor_region );
     if (dc->path) free_gdi_path( dc->path );
     free_dc_attr( dc->attr );
     free( dc );
@@ -324,6 +332,29 @@ void release_dc_ptr( DC *dc )
     if (ref) dc->thread = GetCurrentThreadId();  /* we still own it */
 }
 
+BOOL is_dc_display( HDC hdc )
+{
+    int ret;
+    DC *dc;
+
+    if (!(dc = get_dc_ptr( hdc ))) return FALSE;
+    ret = dc->is_display;
+    release_dc_ptr( dc );
+
+    return ret;
+}
+
+int get_dc_pixel_format( HDC hdc )
+{
+    int ret;
+    DC *dc;
+
+    if (!(dc = get_dc_ptr( hdc ))) return -1;
+    ret = dc->pixel_format;
+    release_dc_ptr( dc );
+
+    return ret;
+}
 
 static void set_bk_color( DC *dc, COLORREF color )
 {
@@ -486,6 +517,7 @@ static BOOL reset_dc_state( HDC hdc )
     dc->saved_dc = NULL;
     dc->attr->save_level = 0;
     release_dc_ptr( dc );
+
     return TRUE;
 }
 
@@ -900,7 +932,7 @@ BOOL WINAPI NtGdiGetAndSetDCDword( HDC hdc, UINT method, DWORD value, DWORD *pre
 {
     PHYSDEV physdev;
     BOOL ret = TRUE;
-    DWORD prev;
+    DWORD prev = 0;
     DC *dc;
 
     if (!(dc = get_dc_ptr( hdc ))) return 0;
@@ -1025,6 +1057,10 @@ BOOL WINAPI NtGdiGetDCDword( HDC hdc, UINT method, DWORD *result )
         *result = get_gdi_object_type( hdc ) == NTGDI_OBJ_MEMDC;
         break;
 
+    case NtGdiHasOpenGL:
+        *result = get_gdi_object_type( hdc ) == NTGDI_OBJ_MEMDC || dc->is_display;
+        break;
+
     default:
         WARN( "unknown method %u\n", method );
         ret = FALSE;
@@ -1085,6 +1121,48 @@ BOOL WINAPI NtGdiSetBrushOrg( HDC hdc, INT x, INT y, POINT *oldorg )
     dc->attr->brush_org.y = y;
     release_dc_ptr( dc );
     return TRUE;
+}
+
+
+/***********************************************************************
+ *           NtGdiGetMiterLimit  (win32u.@)
+ */
+BOOL WINAPI NtGdiGetMiterLimit( HDC hdc, FLOAT *limit )
+{
+    DC *dc;
+
+    if (!(dc = get_dc_ptr( hdc ))) return FALSE;
+    if (limit) *limit = dc->attr->miter_limit;
+    release_dc_ptr( dc );
+    return TRUE;
+}
+
+
+/*******************************************************************
+ *           NtGdiSetMiterLimit  (win32u.@)
+ */
+BOOL WINAPI NtGdiSetMiterLimit( HDC hdc, DWORD limit, FLOAT *old_limit )
+{
+    DC *dc;
+
+    if (!(dc = get_dc_ptr( hdc ))) return FALSE;
+    if (old_limit) *old_limit = dc->attr->miter_limit;
+    dc->attr->miter_limit = *(FLOAT *)&limit;
+    release_dc_ptr( dc );
+    return TRUE;
+}
+
+
+BOOL offset_viewport_org( HDC hdc, INT x, INT y, POINT *point )
+{
+    DC *dc;
+
+    if (!(dc = get_dc_ptr( hdc ))) return FALSE;
+    if (point) *point = dc->attr->vport_org;
+    dc->attr->vport_org.x += x;
+    dc->attr->vport_org.y += y;
+    release_dc_ptr( dc );
+    return NtGdiComputeXformCoefficients( hdc );
 }
 
 
@@ -1228,9 +1306,10 @@ BOOL WINAPI NtGdiGetDeviceGammaRamp( HDC hdc, void *ptr )
         if (get_gdi_object_type( hdc ) != NTGDI_OBJ_MEMDC)
         {
             PHYSDEV physdev = GET_DC_PHYSDEV( dc, pGetDeviceGammaRamp );
-            ret = physdev->funcs->pGetDeviceGammaRamp( physdev, ptr );
+            ret = emulate_modeset ? -1 : physdev->funcs->pGetDeviceGammaRamp( physdev, ptr );
+            if (ret == -1) ret = get_global_gamma_ramp( ptr );
         }
-        else RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        if (!ret) RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
 	release_dc_ptr( dc );
     }
     return ret;
@@ -1328,11 +1407,10 @@ BOOL WINAPI NtGdiSetDeviceGammaRamp( HDC hdc, void *ptr )
         if (get_gdi_object_type( hdc ) != NTGDI_OBJ_MEMDC)
         {
             PHYSDEV physdev = GET_DC_PHYSDEV( dc, pSetDeviceGammaRamp );
-
-            if (check_gamma_ramps(ptr))
-                ret = physdev->funcs->pSetDeviceGammaRamp( physdev, ptr );
+            if (check_gamma_ramps(ptr)) ret = emulate_modeset ? -1 : physdev->funcs->pSetDeviceGammaRamp( physdev, ptr );
+            if (ret == -1) ret = set_global_gamma_ramp( ptr );
         }
-        else RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        if (!ret) RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
 	release_dc_ptr( dc );
     }
     return ret;
@@ -1453,21 +1531,4 @@ DWORD WINAPI NtGdiSetLayout( HDC hdc, LONG wox, DWORD layout )
     TRACE("hdc : %p, old layout : %08x, new layout : %08x\n", hdc, old_layout, layout);
 
     return old_layout;
-}
-
-/**********************************************************************
- *           __wine_get_icm_profile     (win32u.@)
- */
-BOOL WINAPI __wine_get_icm_profile( HDC hdc, BOOL allow_default, DWORD *size, WCHAR *filename )
-{
-    PHYSDEV physdev;
-    DC *dc;
-    BOOL ret;
-
-    if (!(dc = get_dc_ptr(hdc))) return FALSE;
-
-    physdev = GET_DC_PHYSDEV( dc, pGetICMProfile );
-    ret = physdev->funcs->pGetICMProfile( physdev, allow_default, size, filename );
-    release_dc_ptr(dc);
-    return ret;
 }

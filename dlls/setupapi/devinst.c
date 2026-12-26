@@ -46,6 +46,8 @@
 
 #include "setupapi_private.h"
 
+#include "initguid.h"
+#include "devpkey.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(setupapi);
 
@@ -168,6 +170,20 @@ static WCHAR *concat_path(const WCHAR *root, const WCHAR *path)
     return sprintf_path(L"%s\\%s", root, path);
 }
 
+static BOOL guid_from_string_w(WCHAR *str, GUID *guid)
+{
+    RPC_STATUS ret;
+
+    if (wcslen(str) != 38 || (str[0] != '{') || (str[37] != '}'))
+        return FALSE;
+
+    str[37] = 0;
+    ret = UuidFromStringW(&str[1], guid);
+    str[37] = '}';
+
+    return ret == RPC_S_OK;
+}
+
 static struct DeviceInfoSet *get_device_set(HDEVINFO devinfo)
 {
     struct DeviceInfoSet *set = devinfo;
@@ -239,47 +255,6 @@ static inline void copy_device_iface_data(SP_DEVICE_INTERFACE_DATA *data,
     data->InterfaceClassGuid = iface->class;
     data->Flags = iface->flags;
     data->Reserved = (ULONG_PTR)iface;
-}
-
-static WCHAR **devinst_table;
-static unsigned int devinst_table_size;
-
-static DEVINST get_devinst_for_device_id(const WCHAR *id)
-{
-    unsigned int i;
-
-    for (i = 0; i < devinst_table_size; ++i)
-    {
-        if (!devinst_table[i])
-            break;
-        if (!wcsicmp(devinst_table[i], id))
-            return i;
-    }
-    return i;
-}
-
-static DEVINST alloc_devinst_for_device_id(const WCHAR *id)
-{
-    DEVINST ret;
-
-    ret = get_devinst_for_device_id(id);
-    if (ret == devinst_table_size)
-    {
-        if (devinst_table)
-        {
-            devinst_table = realloc(devinst_table, devinst_table_size * 2 * sizeof(*devinst_table));
-            memset(devinst_table + devinst_table_size, 0, devinst_table_size * sizeof(*devinst_table));
-            devinst_table_size *= 2;
-        }
-        else
-        {
-            devinst_table_size = 256;
-            devinst_table = calloc(devinst_table_size, sizeof(*devinst_table));
-        }
-    }
-    if (!devinst_table[ret])
-        devinst_table[ret] = wcsdup(id);
-    return ret;
 }
 
 static void SETUPDI_GuidToString(const GUID *guid, LPWSTR guidStr)
@@ -372,6 +347,20 @@ static BOOL is_valid_property_type(DEVPROPTYPE prop_type)
     return TRUE;
 }
 
+static BOOL is_valid_device_instance_id(const WCHAR *device_instance_id)
+{
+    int separators = 0;
+    const WCHAR *tmp;
+
+    if (!*device_instance_id) return FALSE;
+    if (wcslen(device_instance_id) >= MAX_DEVICE_ID_LEN) return FALSE;
+
+    for (tmp = wcschr(device_instance_id, '\\'); tmp; tmp = wcschr(tmp + 1, '\\')) separators++;
+    if (separators != 2) return FALSE;
+    tmp = wcsrchr(device_instance_id, '\\') + 1;
+    return *tmp;
+}
+
 static LPWSTR SETUPDI_CreateSymbolicLinkPath(LPCWSTR instanceId,
         const GUID *InterfaceClassGuid, LPCWSTR ReferenceString)
 {
@@ -404,8 +393,6 @@ static LPWSTR SETUPDI_CreateSymbolicLinkPath(LPCWSTR instanceId,
             lstrcpyW(ret + printed + 1, ReferenceString);
         }
     }
-
-    CharLowerW(ret);
 
     return ret;
 }
@@ -515,15 +502,6 @@ err:
     return NULL;
 }
 
-static BOOL SETUPDI_SetInterfaceSymbolicLink(struct device_iface *iface,
-    const WCHAR *symlink)
-{
-    free(iface->symlink);
-    if ((iface->symlink = wcsdup(symlink)))
-        return TRUE;
-    return FALSE;
-}
-
 static HKEY SETUPDI_CreateDevKey(struct device *device)
 {
     HKEY enumKey, key = INVALID_HANDLE_VALUE;
@@ -627,30 +605,31 @@ struct PropertyMapEntry
     DWORD   regType;
     LPCSTR  nameA;
     LPCWSTR nameW;
+    DEVPROPTYPE devPropType;
 };
 
-#define PROPERTY_MAP_ENTRY(type, name) { type, name, L##name }
+#define PROPERTY_MAP_ENTRY(type, name, devproptype) { type, name, L##name, devproptype }
 static const struct PropertyMapEntry PropertyMap[] = {
-    PROPERTY_MAP_ENTRY(REG_SZ, "DeviceDesc"),
-    PROPERTY_MAP_ENTRY(REG_MULTI_SZ, "HardwareId"),
-    PROPERTY_MAP_ENTRY(REG_MULTI_SZ, "CompatibleIDs"),
+    PROPERTY_MAP_ENTRY(REG_SZ, "DeviceDesc", DEVPROP_TYPE_STRING),
+    PROPERTY_MAP_ENTRY(REG_MULTI_SZ, "HardwareId", DEVPROP_TYPE_STRING_LIST),
+    PROPERTY_MAP_ENTRY(REG_MULTI_SZ, "CompatibleIDs", DEVPROP_TYPE_STRING_LIST),
     { 0, NULL, NULL }, /* SPDRP_UNUSED0 */
-    PROPERTY_MAP_ENTRY(REG_SZ, "Service"),
+    PROPERTY_MAP_ENTRY(REG_SZ, "Service", DEVPROP_TYPE_STRING),
     { 0, NULL, NULL }, /* SPDRP_UNUSED1 */
     { 0, NULL, NULL }, /* SPDRP_UNUSED2 */
-    PROPERTY_MAP_ENTRY(REG_SZ, "Class"),
-    PROPERTY_MAP_ENTRY(REG_SZ, "ClassGUID"),
-    PROPERTY_MAP_ENTRY(REG_SZ, "Driver"),
-    PROPERTY_MAP_ENTRY(REG_DWORD, "ConfigFlags"),
-    PROPERTY_MAP_ENTRY(REG_SZ, "Mfg"),
-    PROPERTY_MAP_ENTRY(REG_SZ, "FriendlyName"),
-    PROPERTY_MAP_ENTRY(REG_SZ, "LocationInformation"),
-    { 0, NULL, NULL }, /* SPDRP_PHYSICAL_DEVICE_OBJECT_NAME */
-    PROPERTY_MAP_ENTRY(REG_DWORD, "Capabilities"),
-    PROPERTY_MAP_ENTRY(REG_DWORD, "UINumber"),
-    PROPERTY_MAP_ENTRY(REG_MULTI_SZ, "UpperFilters"),
-    PROPERTY_MAP_ENTRY(REG_MULTI_SZ, "LowerFilters"),
-    [SPDRP_BASE_CONTAINERID] = PROPERTY_MAP_ENTRY(REG_SZ, "ContainerId"),
+    PROPERTY_MAP_ENTRY(REG_SZ, "Class", DEVPROP_TYPE_STRING),
+    PROPERTY_MAP_ENTRY(REG_SZ, "ClassGUID", DEVPROP_TYPE_GUID),
+    PROPERTY_MAP_ENTRY(REG_SZ, "Driver", DEVPROP_TYPE_STRING),
+    PROPERTY_MAP_ENTRY(REG_DWORD, "ConfigFlags", DEVPROP_TYPE_UINT32),
+    PROPERTY_MAP_ENTRY(REG_SZ, "Mfg", DEVPROP_TYPE_STRING),
+    PROPERTY_MAP_ENTRY(REG_SZ, "FriendlyName", 0),
+    PROPERTY_MAP_ENTRY(REG_SZ, "LocationInformation", DEVPROP_TYPE_STRING),
+    { 0, NULL, NULL, DEVPROP_TYPE_STRING }, /* SPDRP_PHYSICAL_DEVICE_OBJECT_NAME */
+    PROPERTY_MAP_ENTRY(REG_DWORD, "Capabilities", DEVPROP_TYPE_INT32),
+    PROPERTY_MAP_ENTRY(REG_DWORD, "UINumber", DEVPROP_TYPE_INT32),
+    PROPERTY_MAP_ENTRY(REG_MULTI_SZ, "UpperFilters", DEVPROP_TYPE_STRING_LIST),
+    PROPERTY_MAP_ENTRY(REG_MULTI_SZ, "LowerFilters", DEVPROP_TYPE_STRING_LIST),
+    [SPDRP_BASE_CONTAINERID] = PROPERTY_MAP_ENTRY(REG_SZ, "ContainerId", DEVPROP_TYPE_GUID),
 };
 #undef PROPERTY_MAP_ENTRY
 
@@ -696,8 +675,10 @@ static void delete_device_iface(struct device_iface *iface)
  * enumerated in the set */
 static void remove_all_device_ifaces(struct device *device)
 {
+    DEVINSTID_W instance = (DEVINSTID_W)device->instanceId;
+    WCHAR *tmp, iface_instance[MAX_PATH];
     HKEY classes_key;
-    DWORD i, len;
+    GUID class_guid;
     LONG ret;
 
     if ((ret = RegOpenKeyExW(HKEY_LOCAL_MACHINE, DeviceClasses, 0, KEY_READ, &classes_key)))
@@ -706,62 +687,23 @@ static void remove_all_device_ifaces(struct device *device)
         return;
     }
 
-    for (i = 0; ; ++i)
+    swprintf(iface_instance, ARRAY_SIZE(iface_instance), L"##?#%s#", device->instanceId);
+    for (tmp = wcschr(iface_instance, '\\'); tmp; tmp = wcschr(tmp + 1, '\\')) *tmp = '#';
+    for (UINT i = 0; !CM_Enumerate_Classes(i, &class_guid, CM_ENUMERATE_CLASSES_INTERFACE); i++)
     {
-        WCHAR class_name[40];
-        HKEY class_key;
-        DWORD j;
+        UINT flags = CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES;
+        WCHAR buf[MAX_PATH], guid_str[MAX_GUID_STRING_LEN];
+        ULONG size;
 
-        len = ARRAY_SIZE(class_name);
-        if ((ret = RegEnumKeyExW(classes_key, i, class_name, &len, NULL, NULL, NULL, NULL)))
-        {
-            if (ret != ERROR_NO_MORE_ITEMS) ERR("Failed to enumerate classes, error %lu.\n", ret);
-            break;
-        }
+        /* No interfaces for this device instance, continue. */
+        if (CM_Get_Device_Interface_List_SizeW(&size, &class_guid, instance, flags) || size <= 1) continue;
 
-        if ((ret = RegOpenKeyExW(classes_key, class_name, 0, KEY_READ, &class_key)))
-        {
-            ERR("Failed to open class %s, error %lu.\n", debugstr_w(class_name), ret);
-            continue;
-        }
-
-        for (j = 0; ; ++j)
-        {
-            WCHAR iface_name[MAX_DEVICE_ID_LEN + 39], device_name[MAX_DEVICE_ID_LEN];
-            HKEY iface_key;
-
-            len = ARRAY_SIZE(iface_name);
-            if ((ret = RegEnumKeyExW(class_key, j, iface_name, &len, NULL, NULL, NULL, NULL)))
-            {
-                if (ret != ERROR_NO_MORE_ITEMS) ERR("Failed to enumerate interfaces, error %lu.\n", ret);
-                break;
-            }
-
-            if ((ret = RegOpenKeyExW(class_key, iface_name, 0, KEY_ALL_ACCESS, &iface_key)))
-            {
-                ERR("Failed to open interface %s, error %lu.\n", debugstr_w(iface_name), ret);
-                continue;
-            }
-
-            len = sizeof(device_name);
-            if ((ret = RegQueryValueExW(iface_key, L"DeviceInstance", NULL, NULL, (BYTE *)device_name, &len)))
-            {
-                ERR("Failed to query device instance, error %lu.\n", ret);
-                RegCloseKey(iface_key);
-                continue;
-            }
-
-            if (!wcsicmp(device_name, device->instanceId))
-            {
-                if ((ret = RegDeleteTreeW(iface_key, NULL)))
-                    ERR("Failed to delete interface %s subkeys, error %lu.\n", debugstr_w(iface_name), ret);
-                if ((ret = RegDeleteKeyW(iface_key, L"")))
-                    ERR("Failed to delete interface %s, error %lu.\n", debugstr_w(iface_name), ret);
-            }
-
-            RegCloseKey(iface_key);
-        }
-        RegCloseKey(class_key);
+        SETUPDI_GuidToString(&class_guid, guid_str);
+        swprintf(buf, ARRAY_SIZE(buf), L"%s\\%s%s", guid_str, iface_instance, guid_str);
+        if ((ret = RegDeleteTreeW(classes_key, buf)))
+            ERR("Failed to delete interface %s subkeys, error %lu.\n", debugstr_w(buf), ret);
+        if ((ret = RegDeleteKeyW(classes_key, buf)))
+            ERR("Failed to delete interface %s, error %lu.\n", debugstr_w(buf), ret);
     }
 
     RegCloseKey(classes_key);
@@ -838,6 +780,7 @@ static struct device *create_device(struct DeviceInfoSet *set,
     struct device *device;
     WCHAR guidstr[MAX_GUID_STRING_LEN];
     WCHAR class_name[MAX_CLASS_NAME_LEN];
+    WCHAR *tmp;
     DWORD size;
 
     TRACE("%p, %s, %s, %d\n", set, debugstr_guid(class),
@@ -865,13 +808,17 @@ static struct device *create_device(struct DeviceInfoSet *set,
         return NULL;
     }
 
+    tmp = wcsrchr(device->instanceId, '\\');
+    *tmp = 0;
     wcsupr(device->instanceId);
+    wcslwr(tmp + 1);
+    *tmp = '\\';
     device->set = set;
     device->key = SETUPDI_CreateDevKey(device);
     device->phantom = phantom;
     list_init(&device->interfaces);
     device->class = *class;
-    device->devnode = alloc_devinst_for_device_id(device->instanceId);
+    CM_Locate_DevNodeW(&device->devnode, device->instanceId, 0);
     device->removed = FALSE;
     list_add_tail(&set->devices, &device->entry);
     device->params.cbSize = sizeof(SP_DEVINSTALL_PARAMS_W);
@@ -880,6 +827,7 @@ static struct device *create_device(struct DeviceInfoSet *set,
         RegSetValueExW(device->key, L"Phantom", 0, REG_DWORD, (const BYTE *)&one, sizeof(one));
 
     SETUPDI_GuidToString(class, guidstr);
+    wcslwr(guidstr);
     SETUPDI_SetDeviceRegistryPropertyW(device, SPDRP_CLASSGUID,
         (const BYTE *)guidstr, sizeof(guidstr));
 
@@ -893,246 +841,77 @@ static struct device *create_device(struct DeviceInfoSet *set,
     return device;
 }
 
-static struct device *get_devnode_device(DEVINST devnode, HDEVINFO *set)
-{
-    SP_DEVINFO_DATA data = { sizeof(data) };
-
-    *set = NULL;
-    if (devnode >= devinst_table_size || !devinst_table[devnode])
-    {
-        WARN("device node %lu not found\n", devnode);
-        return NULL;
-    }
-
-    *set = SetupDiCreateDeviceInfoListExW(NULL, NULL, NULL, NULL);
-    if (*set == INVALID_HANDLE_VALUE) return NULL;
-    if (!SetupDiOpenDeviceInfoW(*set, devinst_table[devnode], NULL, 0, &data))
-    {
-        SetupDiDestroyDeviceInfoList(*set);
-        *set = NULL;
-        return NULL;
-    }
-    return get_device(*set, &data);
-}
-
 /***********************************************************************
  *              SetupDiBuildClassInfoList  (SETUPAPI.@)
- *
- * Returns a list of setup class GUIDs that identify the classes
- * that are installed on a local machine.
- *
- * PARAMS
- *   Flags [I] control exclusion of classes from the list.
- *   ClassGuidList [O] pointer to a GUID-typed array that receives a list of setup class GUIDs.
- *   ClassGuidListSize [I] The number of GUIDs in the array (ClassGuidList).
- *   RequiredSize [O] pointer, which receives the number of GUIDs that are returned.
- *
- * RETURNS
- *   Success: TRUE.
- *   Failure: FALSE.
  */
-BOOL WINAPI SetupDiBuildClassInfoList(
-        DWORD Flags,
-        LPGUID ClassGuidList,
-        DWORD ClassGuidListSize,
-        PDWORD RequiredSize)
+BOOL WINAPI SetupDiBuildClassInfoList(DWORD flags, GUID *guids, DWORD guids_size, DWORD *guid_count)
 {
-    TRACE("\n");
-    return SetupDiBuildClassInfoListExW(Flags, ClassGuidList,
-                                        ClassGuidListSize, RequiredSize,
-                                        NULL, NULL);
+    return SetupDiBuildClassInfoListExW(flags, guids, guids_size, guid_count, NULL, NULL);
 }
 
 /***********************************************************************
  *              SetupDiBuildClassInfoListExA  (SETUPAPI.@)
- *
- * Returns a list of setup class GUIDs that identify the classes
- * that are installed on a local or remote machine.
- *
- * PARAMS
- *   Flags [I] control exclusion of classes from the list.
- *   ClassGuidList [O] pointer to a GUID-typed array that receives a list of setup class GUIDs.
- *   ClassGuidListSize [I] The number of GUIDs in the array (ClassGuidList).
- *   RequiredSize [O] pointer, which receives the number of GUIDs that are returned.
- *   MachineName [I] name of a remote machine.
- *   Reserved [I] must be NULL.
- *
- * RETURNS
- *   Success: TRUE.
- *   Failure: FALSE.
  */
-BOOL WINAPI SetupDiBuildClassInfoListExA(
-        DWORD Flags,
-        LPGUID ClassGuidList,
-        DWORD ClassGuidListSize,
-        PDWORD RequiredSize,
-        LPCSTR MachineName,
-        PVOID Reserved)
+BOOL WINAPI SetupDiBuildClassInfoListExA(DWORD flags, GUID *guids, DWORD guids_size,
+        DWORD *guid_count, const char *machine_nameA, void *reserved)
 {
-    LPWSTR MachineNameW = NULL;
-    BOOL bResult;
+    WCHAR *machine_nameW = strdupAtoW(machine_nameA);
+    BOOL ret;
 
-    TRACE("\n");
+    TRACE("flags %#lx, guids %p, guids_size %#lx, guid_count %p, machine_nameA %s, reserved %p.\n",
+            flags, guids, guids_size, guid_count, debugstr_a(machine_nameA), reserved);
 
-    if (MachineName)
-    {
-        MachineNameW = MultiByteToUnicode(MachineName, CP_ACP);
-        if (MachineNameW == NULL) return FALSE;
-    }
-
-    bResult = SetupDiBuildClassInfoListExW(Flags, ClassGuidList,
-                                           ClassGuidListSize, RequiredSize,
-                                           MachineNameW, Reserved);
-
-    MyFree(MachineNameW);
-
-    return bResult;
+    ret = SetupDiBuildClassInfoListExW(flags, guids, guids_size, guid_count, machine_nameW, reserved);
+    free(machine_nameW);
+    return ret;
 }
 
 /***********************************************************************
  *              SetupDiBuildClassInfoListExW  (SETUPAPI.@)
- *
- * Returns a list of setup class GUIDs that identify the classes
- * that are installed on a local or remote machine.
- *
- * PARAMS
- *   Flags [I] control exclusion of classes from the list.
- *   ClassGuidList [O] pointer to a GUID-typed array that receives a list of setup class GUIDs.
- *   ClassGuidListSize [I] The number of GUIDs in the array (ClassGuidList).
- *   RequiredSize [O] pointer, which receives the number of GUIDs that are returned.
- *   MachineName [I] name of a remote machine.
- *   Reserved [I] must be NULL.
- *
- * RETURNS
- *   Success: TRUE.
- *   Failure: FALSE.
  */
-BOOL WINAPI SetupDiBuildClassInfoListExW(
-        DWORD Flags,
-        LPGUID ClassGuidList,
-        DWORD ClassGuidListSize,
-        PDWORD RequiredSize,
-        LPCWSTR MachineName,
-        PVOID Reserved)
+BOOL WINAPI SetupDiBuildClassInfoListExW(DWORD flags, GUID *guids, DWORD guids_size,
+        DWORD *guid_count, const WCHAR *machine_name, void *reserved)
 {
-    WCHAR szKeyName[40];
-    HKEY hClassesKey;
-    HKEY hClassKey;
-    DWORD dwLength;
-    DWORD dwIndex;
-    LONG lError;
-    DWORD dwGuidListIndex = 0;
+    DWORD guid_index = 0;
+    CONFIGRET ret;
+    GUID guid;
 
-    TRACE("\n");
+    TRACE("flags %#lx, guids %p, guids_size %#lx, guid_count %p, machine_name %s, reserved %p.\n",
+            flags, guids, guids_size, guid_count, debugstr_w(machine_name), reserved);
 
-    if (RequiredSize != NULL)
-	*RequiredSize = 0;
+    if (guid_count)
+        *guid_count = 0;
 
-    hClassesKey = SetupDiOpenClassRegKeyExW(NULL,
-                                            KEY_ALL_ACCESS,
-                                            DIOCR_INSTALLER,
-                                            MachineName,
-                                            Reserved);
-    if (hClassesKey == INVALID_HANDLE_VALUE)
+    for (UINT i = 0; !(ret = CM_Enumerate_Classes(i, &guid, CM_ENUMERATE_CLASSES_INSTALLER)); i++)
     {
-	return FALSE;
+        DEVPROPTYPE type;
+        ULONG size;
+        BYTE value;
+
+        size = sizeof(value);
+        if (!CM_Get_Class_PropertyW(&guid, &DEVPKEY_DeviceClass_NoUseClass, &type, &value, &size, 0) && value)
+            continue;
+
+        size = sizeof(value);
+        if ((flags & DIBCI_NOINSTALLCLASS) && !CM_Get_Class_PropertyW(&guid, &DEVPKEY_DeviceClass_NoInstallClass, &type, &value, &size, 0) && value)
+            continue;
+
+        size = sizeof(value);
+        if ((flags & DIBCI_NOINSTALLCLASS) && !CM_Get_Class_PropertyW(&guid, &DEVPKEY_DeviceClass_NoDisplayClass, &type, &value, &size, 0) && value)
+            continue;
+
+        if (guid_index < guids_size)
+            guids[guid_index] = guid;
+        guid_index++;
     }
 
-    for (dwIndex = 0; ; dwIndex++)
+    if (guid_count)
+        *guid_count = guid_index;
+
+    if (guids_size < guid_index)
     {
-	dwLength = 40;
-	lError = RegEnumKeyExW(hClassesKey,
-			       dwIndex,
-			       szKeyName,
-			       &dwLength,
-			       NULL,
-			       NULL,
-			       NULL,
-			       NULL);
-	TRACE("RegEnumKeyExW() returns %ld\n", lError);
-	if (lError == ERROR_SUCCESS || lError == ERROR_MORE_DATA)
-	{
-	    TRACE("Key name: %p\n", szKeyName);
-
-	    if (RegOpenKeyExW(hClassesKey,
-			      szKeyName,
-			      0,
-			      KEY_ALL_ACCESS,
-			      &hClassKey))
-	    {
-		RegCloseKey(hClassesKey);
-		return FALSE;
-	    }
-
-	    if (!RegQueryValueExW(hClassKey,
-				  L"NoUseClass",
-				  NULL,
-				  NULL,
-				  NULL,
-				  NULL))
-	    {
-		TRACE("'NoUseClass' value found!\n");
-		RegCloseKey(hClassKey);
-		continue;
-	    }
-
-	    if ((Flags & DIBCI_NOINSTALLCLASS) &&
-		(!RegQueryValueExW(hClassKey,
-				   L"NoInstallClass",
-				   NULL,
-				   NULL,
-				   NULL,
-				   NULL)))
-	    {
-		TRACE("'NoInstallClass' value found!\n");
-		RegCloseKey(hClassKey);
-		continue;
-	    }
-
-	    if ((Flags & DIBCI_NODISPLAYCLASS) &&
-		(!RegQueryValueExW(hClassKey,
-				   L"NoDisplayClass",
-				   NULL,
-				   NULL,
-				   NULL,
-				   NULL)))
-	    {
-		TRACE("'NoDisplayClass' value found!\n");
-		RegCloseKey(hClassKey);
-		continue;
-	    }
-
-	    RegCloseKey(hClassKey);
-
-	    TRACE("Guid: %p\n", szKeyName);
-	    if (dwGuidListIndex < ClassGuidListSize)
-	    {
-		if (szKeyName[0] == '{' && szKeyName[37] == '}')
-		{
-		    szKeyName[37] = 0;
-		}
-		TRACE("Guid: %p\n", &szKeyName[1]);
-
-		UuidFromStringW(&szKeyName[1],
-				&ClassGuidList[dwGuidListIndex]);
-	    }
-
-	    dwGuidListIndex++;
-	}
-
-	if (lError != ERROR_SUCCESS)
-	    break;
-    }
-
-    RegCloseKey(hClassesKey);
-
-    if (RequiredSize != NULL)
-	*RequiredSize = dwGuidListIndex;
-
-    if (ClassGuidListSize < dwGuidListIndex)
-    {
-	SetLastError(ERROR_INSUFFICIENT_BUFFER);
-	return FALSE;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
     }
 
     return TRUE;
@@ -1141,176 +920,89 @@ BOOL WINAPI SetupDiBuildClassInfoListExW(
 /***********************************************************************
  *		SetupDiClassGuidsFromNameA  (SETUPAPI.@)
  */
-BOOL WINAPI SetupDiClassGuidsFromNameA(
-        LPCSTR ClassName,
-        LPGUID ClassGuidList,
-        DWORD ClassGuidListSize,
-        PDWORD RequiredSize)
+BOOL WINAPI SetupDiClassGuidsFromNameA(const char *class_name, GUID *guids, DWORD guids_size, DWORD *guid_count)
 {
-  return SetupDiClassGuidsFromNameExA(ClassName, ClassGuidList,
-                                      ClassGuidListSize, RequiredSize,
-                                      NULL, NULL);
+    return SetupDiClassGuidsFromNameExA(class_name, guids, guids_size, guid_count, NULL, NULL);
 }
 
 /***********************************************************************
  *		SetupDiClassGuidsFromNameW  (SETUPAPI.@)
  */
-BOOL WINAPI SetupDiClassGuidsFromNameW(
-        LPCWSTR ClassName,
-        LPGUID ClassGuidList,
-        DWORD ClassGuidListSize,
-        PDWORD RequiredSize)
+BOOL WINAPI SetupDiClassGuidsFromNameW(const WCHAR *class_name, GUID *guids, DWORD guids_size, DWORD *guid_count)
 {
-  return SetupDiClassGuidsFromNameExW(ClassName, ClassGuidList,
-                                      ClassGuidListSize, RequiredSize,
-                                      NULL, NULL);
+    return SetupDiClassGuidsFromNameExW(class_name, guids, guids_size, guid_count, NULL, NULL);
 }
 
 /***********************************************************************
  *		SetupDiClassGuidsFromNameExA  (SETUPAPI.@)
  */
-BOOL WINAPI SetupDiClassGuidsFromNameExA(
-        LPCSTR ClassName,
-        LPGUID ClassGuidList,
-        DWORD ClassGuidListSize,
-        PDWORD RequiredSize,
-        LPCSTR MachineName,
-        PVOID Reserved)
+BOOL WINAPI SetupDiClassGuidsFromNameExA(const char *class_nameA, GUID *guids, DWORD guids_size,
+        DWORD *guid_count, const char *machine_nameA, void *reserved)
 {
-    LPWSTR ClassNameW = NULL;
-    LPWSTR MachineNameW = NULL;
-    BOOL bResult;
+    WCHAR *class_nameW = strdupAtoW(class_nameA), *machine_nameW = strdupAtoW(machine_nameA);
+    BOOL ret;
 
-    ClassNameW = MultiByteToUnicode(ClassName, CP_ACP);
-    if (ClassNameW == NULL)
-        return FALSE;
+    TRACE("class_nameA %s, guids %p, guids_size %#lx, guid_count %p, machine_nameA %s, reserved %p.\n",
+            debugstr_a(class_nameA), guids, guids_size, guid_count, debugstr_a(machine_nameA), reserved);
 
-    if (MachineName)
-    {
-        MachineNameW = MultiByteToUnicode(MachineName, CP_ACP);
-        if (MachineNameW == NULL)
-        {
-            MyFree(ClassNameW);
-            return FALSE;
-        }
-    }
-
-    bResult = SetupDiClassGuidsFromNameExW(ClassNameW, ClassGuidList,
-                                           ClassGuidListSize, RequiredSize,
-                                           MachineNameW, Reserved);
-
-    MyFree(MachineNameW);
-    MyFree(ClassNameW);
-
-    return bResult;
+    ret = SetupDiClassGuidsFromNameExW(class_nameW, guids, guids_size, guid_count, machine_nameW, reserved);
+    free(class_nameW);
+    free(machine_nameW);
+    return ret;
 }
 
 /***********************************************************************
  *		SetupDiClassGuidsFromNameExW  (SETUPAPI.@)
  */
-BOOL WINAPI SetupDiClassGuidsFromNameExW(
-        LPCWSTR ClassName,
-        LPGUID ClassGuidList,
-        DWORD ClassGuidListSize,
-        PDWORD RequiredSize,
-        LPCWSTR MachineName,
-        PVOID Reserved)
+BOOL WINAPI SetupDiClassGuidsFromNameExW(const WCHAR *class_name, GUID *guids, DWORD guids_size,
+        DWORD *guid_count, const WCHAR *machine_name, void *reserved)
 {
-    WCHAR szKeyName[40];
-    WCHAR szClassName[256];
-    HKEY hClassesKey;
-    HKEY hClassKey;
-    DWORD dwLength;
-    DWORD dwIndex;
-    LONG lError;
-    DWORD dwGuidListIndex = 0;
+    DWORD guid_index = 0;
+    CONFIGRET ret;
+    GUID guid;
 
-    if (RequiredSize != NULL)
-	*RequiredSize = 0;
+    TRACE("class_name %s, guids %p, guids_size %#lx, guid_count %p, machine_name %s, reserved "
+          "%p.\n",
+            debugstr_w(class_name), guids, guids_size, guid_count, debugstr_w(machine_name), reserved);
 
-    hClassesKey = SetupDiOpenClassRegKeyExW(NULL,
-                                            KEY_ALL_ACCESS,
-                                            DIOCR_INSTALLER,
-                                            MachineName,
-                                            Reserved);
-    if (hClassesKey == INVALID_HANDLE_VALUE)
+    if (guid_count)
+        *guid_count = 0;
+
+    if (machine_name && *machine_name)
     {
-	return FALSE;
+        FIXME("Remote access not supported yet!\n");
+        SetLastError(ERROR_INVALID_MACHINENAME);
+        return FALSE;
     }
 
-    for (dwIndex = 0; ; dwIndex++)
+    for (UINT i = 0; !(ret = CM_Enumerate_Classes(i, &guid, CM_ENUMERATE_CLASSES_INSTALLER)); i++)
     {
-        dwLength = ARRAY_SIZE(szKeyName);
-	lError = RegEnumKeyExW(hClassesKey,
-			       dwIndex,
-			       szKeyName,
-			       &dwLength,
-			       NULL,
-			       NULL,
-			       NULL,
-			       NULL);
-	TRACE("RegEnumKeyExW() returns %ld\n", lError);
-	if (lError == ERROR_SUCCESS || lError == ERROR_MORE_DATA)
-	{
-	    TRACE("Key name: %p\n", szKeyName);
+        WCHAR buffer[MAX_CLASS_NAME_LEN];
+        ULONG size = sizeof(buffer);
+        DEVPROPTYPE type;
 
-	    if (RegOpenKeyExW(hClassesKey,
-			      szKeyName,
-			      0,
-			      KEY_ALL_ACCESS,
-			      &hClassKey))
-	    {
-		RegCloseKey(hClassesKey);
-		return FALSE;
-	    }
-
-	    dwLength = sizeof(szClassName);
-	    if (!RegQueryValueExW(hClassKey,
-				  L"Class",
-				  NULL,
-				  NULL,
-				  (LPBYTE)szClassName,
-				  &dwLength))
-	    {
-		TRACE("Class name: %p\n", szClassName);
-
-		if (wcsicmp(szClassName, ClassName) == 0)
-		{
-		    TRACE("Found matching class name\n");
-
-		    TRACE("Guid: %p\n", szKeyName);
-		    if (dwGuidListIndex < ClassGuidListSize)
-		    {
-			if (szKeyName[0] == '{' && szKeyName[37] == '}')
-			{
-			    szKeyName[37] = 0;
-			}
-			TRACE("Guid: %p\n", &szKeyName[1]);
-
-			UuidFromStringW(&szKeyName[1],
-					&ClassGuidList[dwGuidListIndex]);
-		    }
-
-		    dwGuidListIndex++;
-		}
-	    }
-
-	    RegCloseKey(hClassKey);
-	}
-
-	if (lError != ERROR_SUCCESS)
-	    break;
+        if ((ret = CM_Get_Class_PropertyW(&guid, &DEVPKEY_NAME, &type, (BYTE *)buffer, &size, 0)))
+            break;
+        if (!wcsicmp(buffer, class_name))
+        {
+            if (guid_index < guids_size)
+                guids[guid_index] = guid;
+            guid_index++;
+        }
+    }
+    if (ret && ret != CR_NO_SUCH_VALUE)
+    {
+        SetLastError(CM_MapCrToWin32Err(ret, ERROR_GEN_FAILURE));
+        return FALSE;
     }
 
-    RegCloseKey(hClassesKey);
+    if (guid_count)
+        *guid_count = guid_index;
 
-    if (RequiredSize != NULL)
-	*RequiredSize = dwGuidListIndex;
-
-    if (ClassGuidListSize < dwGuidListIndex)
+    if (guids_size < guid_index)
     {
-	SetLastError(ERROR_INSUFFICIENT_BUFFER);
-	return FALSE;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
     }
 
     return TRUE;
@@ -1678,6 +1370,13 @@ BOOL WINAPI SetupDiCreateDeviceInfoW(HDEVINFO devinfo, const WCHAR *name, const 
         return FALSE;
     }
 
+    if ((!(flags & DICD_GENERATE_ID) && !is_valid_device_instance_id(name))
+            || ((flags & DICD_GENERATE_ID) && wcschr(name, '\\')))
+    {
+        SetLastError(ERROR_INVALID_DEVINST_NAME);
+        return FALSE;
+    }
+
     if (!(set = get_device_set(devinfo)))
         return FALSE;
 
@@ -1695,12 +1394,6 @@ BOOL WINAPI SetupDiCreateDeviceInfoW(HDEVINFO devinfo, const WCHAR *name, const 
     if ((flags & DICD_GENERATE_ID))
     {
         unsigned int instance_id;
-
-        if (wcschr(name, '\\'))
-        {
-            SetLastError(ERROR_INVALID_DEVINST_NAME);
-            return FALSE;
-        }
 
         for (instance_id = 0; ; ++instance_id)
         {
@@ -2098,97 +1791,63 @@ BOOL WINAPI SetupDiGetActualSectionToInstallW(HINF hinf, const WCHAR *section, W
 /***********************************************************************
  *		SetupDiGetClassDescriptionA  (SETUPAPI.@)
  */
-BOOL WINAPI SetupDiGetClassDescriptionA(
-        const GUID* ClassGuid,
-        PSTR ClassDescription,
-        DWORD ClassDescriptionSize,
-        PDWORD RequiredSize)
+BOOL WINAPI SetupDiGetClassDescriptionA(const GUID *class, char *buffer, DWORD buffer_len, DWORD *required_len)
 {
-  return SetupDiGetClassDescriptionExA(ClassGuid, ClassDescription,
-                                       ClassDescriptionSize,
-                                       RequiredSize, NULL, NULL);
+    return SetupDiGetClassDescriptionExA(class, buffer, buffer_len, required_len, NULL, NULL);
 }
 
 /***********************************************************************
  *		SetupDiGetClassDescriptionW  (SETUPAPI.@)
  */
-BOOL WINAPI SetupDiGetClassDescriptionW(
-        const GUID* ClassGuid,
-        PWSTR ClassDescription,
-        DWORD ClassDescriptionSize,
-        PDWORD RequiredSize)
+BOOL WINAPI SetupDiGetClassDescriptionW(const GUID *class, PWSTR buffer, DWORD buffer_len, DWORD *required_len)
 {
-  return SetupDiGetClassDescriptionExW(ClassGuid, ClassDescription,
-                                       ClassDescriptionSize,
-                                       RequiredSize, NULL, NULL);
+    return SetupDiGetClassDescriptionExW(class, buffer, buffer_len, required_len, NULL, NULL);
 }
 
 /***********************************************************************
  *		SetupDiGetClassDescriptionExA  (SETUPAPI.@)
  */
-BOOL WINAPI SetupDiGetClassDescriptionExA(
-        const GUID* ClassGuid,
-        PSTR ClassDescription,
-        DWORD ClassDescriptionSize,
-        PDWORD RequiredSize,
-        PCSTR MachineName,
-        PVOID Reserved)
+BOOL WINAPI SetupDiGetClassDescriptionExA(const GUID *class, char *buffer, DWORD buffer_len,
+        DWORD *required_len, const char *machine_nameA, void *reserved)
 {
-    HKEY hKey;
-    DWORD dwLength;
-    LSTATUS ls;
+    WCHAR *bufferW, *machine_nameW = strdupAtoW(machine_nameA);
+    ULONG lenW = 0, lenA = *required_len;
+    BOOL ret;
 
-    hKey = SetupDiOpenClassRegKeyExA(ClassGuid,
-                                     KEY_ALL_ACCESS,
-                                     DIOCR_INSTALLER,
-                                     MachineName,
-                                     Reserved);
-    if (hKey == INVALID_HANDLE_VALUE)
-    {
-	WARN("SetupDiOpenClassRegKeyExA() failed (Error %lu)\n", GetLastError());
-	return FALSE;
-    }
+    TRACE("class %s, buffer %p, buffer_len %#lx, required_len %p, machine_nameA %s, reserved %p.\n",
+            debugstr_guid(class), buffer, buffer_len, required_len, debugstr_a(machine_nameA), reserved);
 
-    dwLength = ClassDescriptionSize;
-    ls = RegQueryValueExA(hKey, NULL, NULL, NULL, (BYTE *)ClassDescription, &dwLength);
-    RegCloseKey(hKey);
-    if ((!ls || ls == ERROR_MORE_DATA) && RequiredSize)
-        *RequiredSize = dwLength;
-    return !ls;
+    ret = SetupDiGetClassDescriptionExW(class, NULL, 0, &lenW, machine_nameW, reserved);
+    bufferW = lenW ? malloc(lenW * sizeof(WCHAR)) : NULL;
+    if (bufferW && (ret = SetupDiGetClassDescriptionExW(class, bufferW, lenW, &lenW, machine_nameW, reserved)) && lenW)
+        lenA = WideCharToMultiByte(CP_ACP, 0, bufferW, lenW, buffer, buffer_len, NULL, NULL);
+    free(bufferW);
+    free(machine_nameW);
+
+    if (required_len)
+        *required_len = lenA;
+    return ret && buffer_len >= lenA;
 }
 
 /***********************************************************************
  *		SetupDiGetClassDescriptionExW  (SETUPAPI.@)
  */
-BOOL WINAPI SetupDiGetClassDescriptionExW(
-        const GUID* ClassGuid,
-        PWSTR ClassDescription,
-        DWORD ClassDescriptionSize,
-        PDWORD RequiredSize,
-        PCWSTR MachineName,
-        PVOID Reserved)
+BOOL WINAPI SetupDiGetClassDescriptionExW(const GUID *class, WCHAR *buffer, DWORD buffer_len,
+        DWORD *required_len, const WCHAR *machine_name, void *reserved)
 {
-    HKEY hKey;
-    DWORD dwLength;
-    LSTATUS ls;
+    DEVPROPTYPE type;
+    CONFIGRET ret;
+    ULONG size;
 
-    hKey = SetupDiOpenClassRegKeyExW(ClassGuid,
-                                     KEY_ALL_ACCESS,
-                                     DIOCR_INSTALLER,
-                                     MachineName,
-                                     Reserved);
-    if (hKey == INVALID_HANDLE_VALUE)
-    {
-	WARN("SetupDiOpenClassRegKeyExW() failed (Error %lu)\n", GetLastError());
-	return FALSE;
-    }
+    TRACE("class %s, buffer %p, buffer_len %#lx, required_len %p, machine_name %s, reserved %p.\n",
+            debugstr_guid(class), buffer, buffer_len, required_len, debugstr_w(machine_name), reserved);
 
-    dwLength = ClassDescriptionSize * sizeof(WCHAR);
-    ls = RegQueryValueExW(hKey, NULL, NULL, NULL, (BYTE *)ClassDescription, &dwLength);
-    RegCloseKey(hKey);
-    if ((!ls || ls == ERROR_MORE_DATA) && RequiredSize)
-        *RequiredSize = dwLength / sizeof(WCHAR);
-    return !ls;
+    size = buffer_len * sizeof(WCHAR);
+    ret = CM_Get_Class_PropertyW(class, &DEVPKEY_DeviceClass_Name, &type, (BYTE *)buffer, &size, 0);
+    if ((!ret || ret == CR_BUFFER_SMALL) && required_len)
+        *required_len = size / sizeof(WCHAR);
+
+    return !ret;
 }
 
 /***********************************************************************
@@ -2265,342 +1924,169 @@ end:
     return ret;
 }
 
-static void SETUPDI_AddDeviceInterfaces(struct device *device, HKEY key,
-    const GUID *guid, DWORD flags)
+static void SETUPDI_EnumerateMatchingInterfaces(struct DeviceInfoSet *set, const GUID *class, const WCHAR *enum_str,
+        DWORD flags)
 {
-    DWORD i, len;
-    WCHAR subKeyName[MAX_PATH];
-    LONG l = ERROR_SUCCESS;
+    WCHAR dev_class_guid[MAX_GUID_STRING_LEN];
+    GUID dev_iface_class_guid = *class;
+    ULONG size, cm_flags;
+    WCHAR *paths = NULL;
+    HKEY enum_key;
+    CONFIGRET cr;
 
-    for (i = 0; !l; i++)
+    TRACE("%p, %s, %s, %08lx.\n", set, debugstr_guid(class), debugstr_w(enum_str), flags);
+
+    cm_flags = (flags & DIGCF_PRESENT) ? 0 : CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES;
+    for (;;)
     {
-        len = ARRAY_SIZE(subKeyName);
-        l = RegEnumKeyExW(key, i, subKeyName, &len, NULL, NULL, NULL, NULL);
-        if (!l)
+        if (CM_Get_Device_Interface_List_SizeW(&size, &dev_iface_class_guid, (DEVINSTID_W)enum_str, cm_flags)) break;
+        if (!(paths = malloc(size * sizeof(*paths))))
         {
-            HKEY subKey;
-            struct device_iface *iface;
-
-            if (*subKeyName == '#')
-            {
-                /* The subkey name is the reference string, with a '#' prepended */
-                l = RegOpenKeyExW(key, subKeyName, 0, KEY_READ, &subKey);
-                if (!l)
-                {
-                    WCHAR symbolicLink[MAX_PATH];
-                    DWORD dataType;
-
-                    if (!(flags & DIGCF_PRESENT) || is_linked(subKey))
-                    {
-                        iface = SETUPDI_CreateDeviceInterface(device, guid, subKeyName + 1);
-
-                        len = sizeof(symbolicLink);
-                        l = RegQueryValueExW(subKey, L"SymbolicLink", NULL, &dataType,
-                                (BYTE *)symbolicLink, &len);
-                        if (!l && dataType == REG_SZ)
-                            SETUPDI_SetInterfaceSymbolicLink(iface, symbolicLink);
-                    }
-                    RegCloseKey(subKey);
-                }
-            }
-            /* Allow enumeration to continue */
-            l = ERROR_SUCCESS;
+           ERR("Failed to allocate memory for device ID list.\n");
+           break;
         }
+        if (!(cr = CM_Get_Device_Interface_ListW(&dev_iface_class_guid, (DEVINSTID_W)enum_str, paths, size, cm_flags))) break;
+        free(paths);
+        paths = NULL;
+        if (cr != CR_BUFFER_SMALL) break;
     }
-    /* FIXME: find and add all the device's interfaces to the device */
-}
+    if (!paths) return;
 
-static void SETUPDI_EnumerateMatchingInterfaces(HDEVINFO DeviceInfoSet,
-        HKEY key, const GUID *guid, const WCHAR *enumstr, DWORD flags)
-{
-    struct DeviceInfoSet *set = DeviceInfoSet;
-    DWORD i, len;
-    WCHAR subKeyName[MAX_PATH];
-    LONG l;
-    HKEY enumKey = INVALID_HANDLE_VALUE;
-
-    TRACE("%s\n", debugstr_w(enumstr));
-
-    l = RegCreateKeyExW(HKEY_LOCAL_MACHINE, Enum, 0, NULL, 0, KEY_READ, NULL,
-            &enumKey, NULL);
-    for (i = 0; !l; i++)
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, Enum, 0, KEY_ENUMERATE_SUB_KEYS, &enum_key))
     {
-        len = ARRAY_SIZE(subKeyName);
-        l = RegEnumKeyExW(key, i, subKeyName, &len, NULL, NULL, NULL, NULL);
-        if (!l)
-        {
-            HKEY subKey;
-
-            l = RegOpenKeyExW(key, subKeyName, 0, KEY_READ, &subKey);
-            if (!l)
-            {
-                WCHAR deviceInst[MAX_PATH * 3];
-                DWORD dataType;
-
-                len = sizeof(deviceInst);
-                l = RegQueryValueExW(subKey, L"DeviceInstance", NULL, &dataType,
-                        (BYTE *)deviceInst, &len);
-                if (!l && dataType == REG_SZ)
-                {
-                    TRACE("found instance ID %s\n", debugstr_w(deviceInst));
-                    if (!enumstr || !lstrcmpiW(enumstr, deviceInst))
-                    {
-                        HKEY deviceKey;
-
-                        l = RegOpenKeyExW(enumKey, deviceInst, 0, KEY_READ,
-                                &deviceKey);
-                        if (!l)
-                        {
-                            WCHAR deviceClassStr[40];
-
-                            len = sizeof(deviceClassStr);
-                            l = RegQueryValueExW(deviceKey, L"ClassGUID", NULL,
-                                    &dataType, (BYTE *)deviceClassStr, &len);
-                            if (!l && dataType == REG_SZ &&
-                                    deviceClassStr[0] == '{' &&
-                                    deviceClassStr[37] == '}')
-                            {
-                                GUID deviceClass;
-                                struct device *device;
-
-                                deviceClassStr[37] = 0;
-                                UuidFromStringW(&deviceClassStr[1],
-                                        &deviceClass);
-                                if ((device = create_device(set, &deviceClass, deviceInst, FALSE)))
-                                    SETUPDI_AddDeviceInterfaces(device, subKey, guid, flags);
-                            }
-                            RegCloseKey(deviceKey);
-                        }
-                    }
-                }
-                RegCloseKey(subKey);
-            }
-            /* Allow enumeration to continue */
-            l = ERROR_SUCCESS;
-        }
+        free(paths);
+        return;
     }
-    if (enumKey != INVALID_HANDLE_VALUE)
-        RegCloseKey(enumKey);
-}
 
-static void SETUPDI_EnumerateInterfaces(HDEVINFO DeviceInfoSet,
-        const GUID *guid, LPCWSTR enumstr, DWORD flags)
-{
-    HKEY interfacesKey = SetupDiOpenClassRegKeyExW(guid, KEY_READ,
-            DIOCR_INTERFACE, NULL, NULL);
-
-    TRACE("%p, %s, %s, %08lx\n", DeviceInfoSet, debugstr_guid(guid),
-            debugstr_w(enumstr), flags);
-
-    if (interfacesKey != INVALID_HANDLE_VALUE)
+    for (WCHAR *path = paths; *path; path = path + wcslen(path) + 1)
     {
-        if (flags & DIGCF_ALLCLASSES)
-        {
-            DWORD i, len;
-            WCHAR interfaceGuidStr[40];
-            LONG l = ERROR_SUCCESS;
+        WCHAR buf[MAX_PATH] = { 0 };
+        struct device_iface *iface;
+        struct device *device;
+        WCHAR *tmp, *refstr;
+        GUID dev_class;
+        DWORD phantom;
 
-            for (i = 0; !l; i++)
-            {
-                len = ARRAY_SIZE(interfaceGuidStr);
-                l = RegEnumKeyExW(interfacesKey, i, interfaceGuidStr, &len,
-                        NULL, NULL, NULL, NULL);
-                if (!l)
-                {
-                    if (interfaceGuidStr[0] == '{' &&
-                            interfaceGuidStr[37] == '}')
-                    {
-                        HKEY interfaceKey;
-                        GUID interfaceGuid;
+        /* Copy path, starting after the "\\?\". */
+        wcscpy(buf, &path[4]);
 
-                        interfaceGuidStr[37] = 0;
-                        UuidFromStringW(&interfaceGuidStr[1], &interfaceGuid);
-                        interfaceGuidStr[37] = '}';
-                        interfaceGuidStr[38] = 0;
-                        l = RegOpenKeyExW(interfacesKey, interfaceGuidStr, 0,
-                                KEY_READ, &interfaceKey);
-                        if (!l)
-                        {
-                            SETUPDI_EnumerateMatchingInterfaces(DeviceInfoSet,
-                                    interfaceKey, &interfaceGuid, enumstr, flags);
-                            RegCloseKey(interfaceKey);
-                        }
-                    }
-                }
-            }
-        }
-        else
-        {
-            /* In this case, SetupDiOpenClassRegKeyExW opened the specific
-             * interface's key, so just pass that long
-             */
-            SETUPDI_EnumerateMatchingInterfaces(DeviceInfoSet,
-                    interfacesKey, guid, enumstr, flags);
-        }
-        RegCloseKey(interfacesKey);
+        /*
+         * If the interface has a refstr, it is appended after the class GUID
+         * with a '\' prefix, e.g "{class-guid}\<refstr>". If there is no refstr,
+         * the path will have no '\' after the class GUID.
+         */
+        refstr = wcsrchr(buf, '}') + 2;
+
+        /* Replace the last '#' with a NULL terminator. */
+        tmp = wcsrchr(buf, '#');
+        *tmp = 0;
+
+        /* Now replace '#' with '\' to reconstruct the instance ID. */
+        for (tmp = wcschr(buf, '#'); tmp; tmp = wcschr(tmp + 1, '#'))
+            *tmp = '\\';
+
+        if (enum_str && wcsicmp(enum_str, buf))
+            continue;
+
+        /* Query for "Phantom" value first. */
+        size = sizeof(phantom);
+        if (!RegGetValueW(enum_key, buf, L"Phantom", RRF_RT_REG_DWORD, NULL, &phantom, &size) && phantom)
+            continue;
+
+        dev_class_guid[0] = 0;
+        size = sizeof(dev_class_guid);
+        if (RegGetValueW(enum_key, buf, L"ClassGUID", RRF_RT_REG_SZ, NULL, dev_class_guid, &size)
+                || !guid_from_string_w(dev_class_guid, &dev_class))
+            continue;
+
+        if (!(device = create_device(set, &dev_class, buf, FALSE)))
+            continue;
+
+        if (!(iface = SETUPDI_CreateDeviceInterface(device, class, refstr)))
+            ERR("Failed to create device interface for %s.\n", debugstr_w(path));
     }
-}
-
-static void SETUPDI_EnumerateMatchingDeviceInstances(struct DeviceInfoSet *set,
-        LPCWSTR enumerator, LPCWSTR deviceName, HKEY deviceKey,
-        const GUID *class, DWORD flags)
-{
-    WCHAR id[MAX_DEVICE_ID_LEN];
-    DWORD i, len;
-    WCHAR deviceInstance[MAX_PATH];
-    LONG l = ERROR_SUCCESS;
-
-    TRACE("%s %s\n", debugstr_w(enumerator), debugstr_w(deviceName));
-
-    for (i = 0; !l; i++)
-    {
-        len = ARRAY_SIZE(deviceInstance);
-        l = RegEnumKeyExW(deviceKey, i, deviceInstance, &len, NULL, NULL, NULL,
-                NULL);
-        if (!l)
-        {
-            HKEY subKey;
-
-            l = RegOpenKeyExW(deviceKey, deviceInstance, 0, KEY_READ, &subKey);
-            if (!l)
-            {
-                WCHAR classGuid[40];
-                DWORD dataType;
-
-                len = sizeof(classGuid);
-                l = RegQueryValueExW(subKey, L"ClassGUID", NULL, &dataType,
-                        (BYTE *)classGuid, &len);
-                if (!l && dataType == REG_SZ)
-                {
-                    if (classGuid[0] == '{' && classGuid[37] == '}')
-                    {
-                        GUID deviceClass;
-
-                        classGuid[37] = 0;
-                        UuidFromStringW(&classGuid[1], &deviceClass);
-                        if ((flags & DIGCF_ALLCLASSES) ||
-                                IsEqualGUID(class, &deviceClass))
-                        {
-                            static const WCHAR fmt[] =
-                             {'%','s','\\','%','s','\\','%','s',0};
-
-                            if (swprintf(id, ARRAY_SIZE(id), fmt, enumerator,
-                                    deviceName, deviceInstance) != -1)
-                            {
-                                create_device(set, &deviceClass, id, FALSE);
-                            }
-                        }
-                    }
-                }
-                RegCloseKey(subKey);
-            }
-            /* Allow enumeration to continue */
-            l = ERROR_SUCCESS;
-        }
-    }
-}
-
-static void SETUPDI_EnumerateMatchingDevices(HDEVINFO DeviceInfoSet,
-        LPCWSTR parent, HKEY key, const GUID *class, DWORD flags)
-{
-    struct DeviceInfoSet *set = DeviceInfoSet;
-    DWORD i, len;
-    WCHAR subKeyName[MAX_PATH];
-    LONG l = ERROR_SUCCESS;
-
-    TRACE("%s\n", debugstr_w(parent));
-
-    for (i = 0; !l; i++)
-    {
-        len = ARRAY_SIZE(subKeyName);
-        l = RegEnumKeyExW(key, i, subKeyName, &len, NULL, NULL, NULL, NULL);
-        if (!l)
-        {
-            HKEY subKey;
-
-            l = RegOpenKeyExW(key, subKeyName, 0, KEY_READ, &subKey);
-            if (!l)
-            {
-                TRACE("%s\n", debugstr_w(subKeyName));
-                SETUPDI_EnumerateMatchingDeviceInstances(set, parent,
-                        subKeyName, subKey, class, flags);
-                RegCloseKey(subKey);
-            }
-            /* Allow enumeration to continue */
-            l = ERROR_SUCCESS;
-        }
-    }
+    RegCloseKey(enum_key);
+    free(paths);
 }
 
 static void SETUPDI_EnumerateDevices(HDEVINFO DeviceInfoSet, const GUID *class,
-        LPCWSTR enumstr, DWORD flags)
+        const WCHAR *enum_str, DWORD flags)
 {
-    HKEY enumKey;
-    LONG l;
+    WCHAR class_guid[MAX_GUID_STRING_LEN], enum_str2[MAX_DEVICE_ID_LEN];
+    ULONG size, enum_str_len, cm_flags;
+    WCHAR *filter, *ids;
+    HKEY enum_key;
+    CONFIGRET cr;
 
-    TRACE("%p, %s, %s, %08lx\n", DeviceInfoSet, debugstr_guid(class),
-            debugstr_w(enumstr), flags);
+    TRACE("%p, %s, %s, %08lx.\n", DeviceInfoSet, debugstr_guid(class), debugstr_w(enum_str), flags);
 
-    l = RegCreateKeyExW(HKEY_LOCAL_MACHINE, Enum, 0, NULL, 0, KEY_READ, NULL,
-            &enumKey, NULL);
-    if (enumKey != INVALID_HANDLE_VALUE)
+    filter = ids = NULL;
+    cm_flags = (flags & DIGCF_PRESENT) ? CM_GETIDLIST_FILTER_PRESENT : 0;
+    if (class)
     {
-        if (enumstr)
-        {
-            HKEY enumStrKey;
-
-            l = RegOpenKeyExW(enumKey, enumstr, 0, KEY_READ,
-                    &enumStrKey);
-            if (!l)
-            {
-                WCHAR *bus, *device;
-
-                if (!wcschr(enumstr, '\\'))
-                {
-                    SETUPDI_EnumerateMatchingDevices(DeviceInfoSet, enumstr, enumStrKey, class, flags);
-                }
-                else if ((bus = wcsdup(enumstr)))
-                {
-                    device = wcschr(bus, '\\');
-                    *device++ = 0;
-
-                    SETUPDI_EnumerateMatchingDeviceInstances(DeviceInfoSet, bus, device, enumStrKey, class, flags);
-                    free(bus);
-                }
-
-                RegCloseKey(enumStrKey);
-            }
-        }
-        else
-        {
-            DWORD i, len;
-            WCHAR subKeyName[MAX_PATH];
-
-            l = ERROR_SUCCESS;
-            for (i = 0; !l; i++)
-            {
-                len = ARRAY_SIZE(subKeyName);
-                l = RegEnumKeyExW(enumKey, i, subKeyName, &len, NULL,
-                        NULL, NULL, NULL);
-                if (!l)
-                {
-                    HKEY subKey;
-
-                    l = RegOpenKeyExW(enumKey, subKeyName, 0, KEY_READ,
-                            &subKey);
-                    if (!l)
-                    {
-                        SETUPDI_EnumerateMatchingDevices(DeviceInfoSet,
-                                subKeyName, subKey, class, flags);
-                        RegCloseKey(subKey);
-                    }
-                    /* Allow enumeration to continue */
-                    l = ERROR_SUCCESS;
-                }
-            }
-        }
-        RegCloseKey(enumKey);
+        SETUPDI_GuidToString(class, class_guid);
+        cm_flags |= CM_GETIDLIST_FILTER_CLASS;
+        filter = class_guid;
     }
+
+    for (;;)
+    {
+        if (CM_Get_Device_ID_List_SizeW(&size, filter, cm_flags)) break;
+        if (!(ids = malloc(size * sizeof(*ids))))
+        {
+           ERR("Failed to allocate memory for device ID list.\n");
+           break;
+        }
+        if (!(cr = CM_Get_Device_ID_ListW(filter, ids, size, cm_flags))) break;
+        free(ids);
+        ids = NULL;
+        if (cr != CR_BUFFER_SMALL) break;
+    }
+    if (!ids) return;
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, Enum, 0, KEY_ENUMERATE_SUB_KEYS, &enum_key))
+    {
+        free(ids);
+        return;
+    }
+
+    if (enum_str)
+    {
+        wcscpy(enum_str2, enum_str);
+        wcscat(enum_str2, L"\\");
+    }
+    enum_str_len = enum_str ? wcslen(enum_str2) : 0;
+    for (WCHAR *id = ids; *id; id = id + wcslen(id) + 1)
+    {
+        DWORD size, phantom;
+        GUID dev_class;
+
+        /* Check if enum_str matches this device instance ID. */
+        if (enum_str)
+        {
+            WCHAR tmp[MAX_DEVICE_ID_LEN] = { 0 };
+
+            if (wcslen(id) < enum_str_len) continue;
+            memcpy(tmp, id, enum_str_len * sizeof(WCHAR));
+            tmp[enum_str_len] = 0;
+            if (wcsicmp(enum_str2, tmp)) continue;
+        }
+
+        /* SetupDiGetClassDevs() doesn't return phantom devices. */
+        size = sizeof(phantom);
+        if (!RegGetValueW(enum_key, id, L"Phantom", RRF_RT_REG_DWORD, NULL, &phantom, &size) && phantom)
+            continue;
+
+        class_guid[0] = 0;
+        size = sizeof(class_guid);
+        if (RegGetValueW(enum_key, id, L"ClassGUID", RRF_RT_REG_SZ, NULL, class_guid, &size)
+                || !guid_from_string_w(class_guid, &dev_class))
+            continue;
+
+        create_device(DeviceInfoSet, &dev_class, id, FALSE);
+    }
+    RegCloseKey(enum_key);
+    free(ids);
 }
 
 /***********************************************************************
@@ -2610,6 +2096,24 @@ HDEVINFO WINAPI SetupDiGetClassDevsW(const GUID *class, LPCWSTR enumstr, HWND pa
 {
     return SetupDiGetClassDevsExW(class, enumstr, parent, flags, NULL, NULL,
             NULL);
+}
+
+static BOOL is_valid_enumerator(const WCHAR *enumerator)
+{
+    WCHAR *tmp;
+
+    if (!enumerator[0])
+        return FALSE;
+    if (!(tmp = wcschr(enumerator, '\\')))
+        return TRUE;
+    /* Cannot have more than one '\'. */
+    if (!!wcschr(tmp + 1, '\\'))
+        return FALSE;
+    /* Enumerator can't end with '\'. */
+    if (tmp[1] == '\0')
+        return FALSE;
+
+    return TRUE;
 }
 
 /***********************************************************************
@@ -2630,6 +2134,11 @@ HDEVINFO WINAPI SetupDiGetClassDevsExW(const GUID *class, PCWSTR enumstr, HWND p
         SetLastError(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
+    if (!(flags & DIGCF_DEVICEINTERFACE) && enumstr && !is_valid_enumerator(enumstr))
+    {
+        SetLastError(ERROR_INVALID_DATA);
+        return INVALID_HANDLE_VALUE;
+    }
     if (flags & DIGCF_ALLCLASSES)
         class = NULL;
 
@@ -2645,7 +2154,19 @@ HDEVINFO WINAPI SetupDiGetClassDevsExW(const GUID *class, PCWSTR enumstr, HWND p
             FIXME("%s: unimplemented for remote machines\n",
                     debugstr_w(machine));
         else if (flags & DIGCF_DEVICEINTERFACE)
-            SETUPDI_EnumerateInterfaces(set, class, enumstr, flags);
+        {
+            if ((flags & DIGCF_ALLCLASSES))
+            {
+                GUID class_guid;
+
+                for (UINT i = 0; !CM_Enumerate_Classes(i, &class_guid, CM_ENUMERATE_CLASSES_INTERFACE); i++)
+                    SETUPDI_EnumerateMatchingInterfaces(set, &class_guid, enumstr, flags);
+            }
+            else
+            {
+                SETUPDI_EnumerateMatchingInterfaces(set, class, enumstr, flags);
+            }
+        }
         else
             SETUPDI_EnumerateDevices(set, class, enumstr, flags);
     }
@@ -3035,6 +2556,8 @@ BOOL WINAPI SetupDiGetDeviceInterfaceDetailA(HDEVINFO devinfo, SP_DEVICE_INTERFA
         else
             DeviceInterfaceDetailData->DevicePath[0] = '\0';
 
+        CharLowerA(DeviceInterfaceDetailData->DevicePath);
+
         ret = TRUE;
     }
     else
@@ -3093,6 +2616,8 @@ BOOL WINAPI SetupDiGetDeviceInterfaceDetailW(HDEVINFO devinfo, SP_DEVICE_INTERFA
         else
             DeviceInterfaceDetailData->DevicePath[0] = '\0';
 
+        CharLowerW(DeviceInterfaceDetailData->DevicePath);
+
         ret = TRUE;
     }
     else
@@ -3104,6 +2629,336 @@ BOOL WINAPI SetupDiGetDeviceInterfaceDetailW(HDEVINFO devinfo, SP_DEVICE_INTERFA
         copy_device_data(device_data, iface->device);
 
     return ret;
+}
+
+static DWORD get_device_reg_properties( HKEY base_key, DEVPROPKEY *buf, DWORD buf_len, DWORD *req_len )
+{
+    HKEY properties;
+    DEVPROPKEY *keys;
+    LSTATUS ls;
+    DWORD i, count = 0;
+
+    if (req_len)
+        *req_len = 0;
+    if ((ls = RegOpenKeyExW( base_key, L"Properties", 0, KEY_ENUMERATE_SUB_KEYS, &properties )))
+        return ls == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : ls;
+
+    keys = malloc( sizeof( *keys ) * buf_len );
+    if (!keys && buf_len)
+    {
+        RegCloseKey( properties );
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+
+    for (i = 0; ;i++)
+    {
+        WCHAR guid_str[39];
+        HKEY prop_fmtid_key;
+        GUID prop_guid;
+        DWORD len, j;
+
+        len = ARRAY_SIZE( guid_str );
+        if ((ls = RegEnumKeyExW( properties, i, guid_str, &len, NULL, NULL, NULL, NULL )))
+        {
+            if (ls == ERROR_NO_MORE_ITEMS)
+                ls = ERROR_SUCCESS;
+            else
+                ERR( "Could not enumerate subkeys: %lu\n", ls );
+            break;
+        }
+        if ((ls = RegOpenKeyExW( properties, guid_str, 0, KEY_ENUMERATE_SUB_KEYS, &prop_fmtid_key )))
+            break;
+        guid_str[37] = '\0';
+        if (UuidFromStringW( &guid_str[1], &prop_guid ))
+        {
+            ERR( "Could not parse propkey GUID string %s\n", debugstr_w( &guid_str[1] ) );
+            RegCloseKey( prop_fmtid_key );
+            continue;
+        }
+        for (j = 0; ;j++)
+        {
+            DEVPROPID pid;
+            WCHAR key_name[6];
+
+            len = 5;
+            if ((ls = RegEnumKeyExW( prop_fmtid_key, j, key_name, &len, NULL, NULL, NULL, NULL )))
+            {
+                if (ls != ERROR_NO_MORE_ITEMS)
+                    ERR( "Could not enumerate subkeys under fmtid %s: %lu", debugstr_guid( &prop_guid ), ls );
+                break;
+            }
+            swscanf( key_name, L"%04X", &pid );
+            if (++count <= buf_len)
+            {
+                keys[count - 1].fmtid = prop_guid;
+                keys[count - 1].pid = pid;
+            }
+        }
+        RegCloseKey( prop_fmtid_key );
+    }
+
+    RegCloseKey( properties );
+    if (!ls)
+    {
+        if (req_len)
+            *req_len = count;
+        if (buf_len < count)
+            ls = ERROR_INSUFFICIENT_BUFFER;
+        else
+            memcpy( buf, keys, count * sizeof( *keys ) );
+    }
+    free( keys );
+    return ls;
+}
+
+BOOL WINAPI SetupDiGetDeviceInterfacePropertyKeys( HDEVINFO devinfo, SP_DEVICE_INTERFACE_DATA *iface_data,
+                                                   DEVPROPKEY *buf, DWORD buf_len, DWORD *req_len, DWORD flags )
+{
+    DEVPROPKEY default_props[] = { DEVPKEY_DeviceInterface_Enabled, DEVPKEY_DeviceInterface_ClassGuid,
+                                   DEVPKEY_Device_InstanceId };
+    struct device_iface *iface;
+    DWORD ret, required = 0;
+
+    TRACE( "devinfo %p, iface_data %p, buf %p, buf_len %lu, req_len %p, flags %#lx\n", devinfo, iface_data, buf,
+           buf_len, req_len, flags );
+
+    if (!(iface = get_device_iface( devinfo, iface_data )))
+        return FALSE;
+    if (flags)
+    {
+        SetLastError( ERROR_INVALID_FLAGS );
+        return FALSE;
+    }
+    if (!buf && buf_len)
+    {
+        SetLastError( ERROR_INVALID_USER_BUFFER );
+        return FALSE;
+    }
+
+    ret = get_device_reg_properties( iface->refstr_key, buf, buf_len, &required );
+    if (!ret || ret == ERROR_INSUFFICIENT_BUFFER)
+    {
+        required += ARRAY_SIZE( default_props );
+        if (required <= buf_len)
+            memcpy( &buf[required - ARRAY_SIZE( default_props )], &default_props, sizeof( default_props ) );
+        else
+            ret = ERROR_INSUFFICIENT_BUFFER;
+    }
+    if (req_len)
+        *req_len = required;
+    SetLastError( ret );
+    return !ret;
+}
+
+static DWORD get_device_reg_property( HKEY base_key, const DEVPROPKEY *prop_key, DEVPROPTYPE *prop_type,
+                                      BYTE *buf, DWORD buf_size, DWORD *req_size, DWORD flags )
+{
+    WCHAR prop_path[55] = L"Properties\\";
+    HKEY property;
+    DWORD size = 0, val_type;
+    LSTATUS ret;
+
+    if (!prop_key)
+        return ERROR_INVALID_DATA;
+    if (!prop_type || (!buf && buf_size))
+        return ERROR_INVALID_USER_BUFFER;
+    if (flags)
+        return ERROR_INVALID_FLAGS;
+
+    SETUPDI_GuidToString( &prop_key->fmtid, prop_path + 11 );
+    swprintf( prop_path + 49, ARRAY_SIZE( prop_path ) - 49, L"\\%04X", prop_key->pid );
+    if (!(ret = RegOpenKeyExW( base_key, prop_path, 0, KEY_QUERY_VALUE, &property )))
+    {
+        size = buf_size;
+        ret = RegQueryValueExW( property, NULL, NULL, &val_type, buf, &size );
+        RegCloseKey( property );
+    }
+
+    switch (ret)
+    {
+    case ERROR_SUCCESS:
+    case ERROR_MORE_DATA:
+        *prop_type = val_type & 0xffff;
+        ret = (ret == ERROR_MORE_DATA || !buf) ? ERROR_INSUFFICIENT_BUFFER : ERROR_SUCCESS;
+        break;
+    case ERROR_FILE_NOT_FOUND:
+        *prop_type = DEVPROP_TYPE_EMPTY;
+        size = 0;
+        ret = ERROR_NOT_FOUND;
+        break;
+    default:
+        *prop_type = DEVPROP_TYPE_EMPTY;
+        size = 0;
+        FIXME( "Unhandled error: %lu\n", ret );
+        break;
+    }
+
+    if (req_size)
+        *req_size = size;
+    return ret;
+}
+
+BOOL WINAPI SetupDiGetDeviceInterfacePropertyW( HDEVINFO devinfo, SP_DEVICE_INTERFACE_DATA *iface_data,
+                                                const DEVPROPKEY *key, DEVPROPTYPE *type, BYTE *buf, DWORD buf_size,
+                                                DWORD *req_size, DWORD flags )
+{
+    struct device_iface *iface;
+    LSTATUS ret;
+
+    TRACE( "devinfo %p, iface_data %p, key %p, type %p, buf %p, buf_size %lu, req_size %p, flags %#lx\n",
+           devinfo, iface_data, key, type, buf, buf_size, req_size, flags );
+
+    if (!(iface = get_device_iface( devinfo, iface_data )))
+        return FALSE;
+    if (!type || (!buf && buf_size))
+    {
+        SetLastError( ERROR_INVALID_USER_BUFFER );
+        return FALSE;
+    }
+    if (!key)
+    {
+        SetLastError( ERROR_INVALID_DATA );
+        return FALSE;
+    }
+    if (flags)
+    {
+        SetLastError( ERROR_INVALID_FLAGS );
+        return FALSE;
+    }
+
+    ret = ERROR_SUCCESS;
+    if (IsEqualDevPropKey( *key, DEVPKEY_DeviceInterface_Enabled ))
+    {
+        *type = DEVPROP_TYPE_BOOLEAN;
+        if (buf_size >= sizeof( DEVPROP_BOOLEAN ))
+            *buf = (iface->flags & SPINT_ACTIVE) ? DEVPROP_TRUE : DEVPROP_FALSE;
+        else
+            ret = ERROR_INSUFFICIENT_BUFFER;
+        if (req_size)
+            *req_size = sizeof( DEVPROP_BOOLEAN );
+    }
+    else if (IsEqualDevPropKey( *key, DEVPKEY_DeviceInterface_ClassGuid ))
+    {
+        *type = DEVPROP_TYPE_GUID;
+        if (buf_size >= sizeof( iface->class ))
+            memcpy( buf, &iface->class, sizeof( iface->class ) );
+        else
+            ret = ERROR_INSUFFICIENT_BUFFER;
+        if (req_size)
+            *req_size = sizeof( GUID );
+    }
+    else if (IsEqualDevPropKey( *key, DEVPKEY_Device_InstanceId ))
+    {
+        DWORD size = (wcslen( iface->device->instanceId ) + 1) * sizeof( WCHAR );
+
+        *type = DEVPROP_TYPE_STRING;
+        if (buf_size >= size)
+            wcscpy( (WCHAR *)buf, iface->device->instanceId );
+        else
+            ret = ERROR_INSUFFICIENT_BUFFER;
+        if (req_size)
+            *req_size = size;
+    }
+    else
+        ret = get_device_reg_property( iface->refstr_key, key, type, buf, buf_size, req_size, flags );
+
+    SetLastError( ret );
+    return !ret;
+}
+
+static DWORD set_device_reg_property( HKEY base_key, const DEVPROPKEY *key, DEVPROPTYPE type, const BYTE *buf,
+                                      DWORD buf_size )
+{
+    HKEY properties, property;
+    WCHAR prop_path[44];
+    LSTATUS ret;
+
+    ret = RegCreateKeyExW( base_key, L"Properties", 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &properties, NULL );
+    if (ret)
+    {
+        SetLastError( ret );
+        return FALSE;
+    }
+
+    SETUPDI_GuidToString( &key->fmtid, prop_path );
+    swprintf( &prop_path[38], ARRAY_SIZE( prop_path ) - 38, L"\\%04X", key->pid );
+    switch (type)
+    {
+    case DEVPROP_TYPE_EMPTY:
+        ret = RegDeleteKeyW( properties, prop_path );
+        SetLastError( ret == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : ret );
+        break;
+    case DEVPROP_TYPE_NULL:
+        if (!(ret = RegOpenKeyW( properties, prop_path, &property )))
+        {
+            ret = RegDeleteValueW( property, NULL );
+            RegCloseKey( property );
+        }
+        break;
+    default:
+        if (!(ret = RegCreateKeyExW( properties, prop_path, 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &property, NULL )))
+        {
+            ret = RegSetValueExW( property, NULL, 0, 0xffff0000 | (0xffff & type), buf, buf_size );
+            RegCloseKey( property );
+        }
+        break;
+    }
+
+    RegCloseKey( properties );
+    return ret == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : ret;
+}
+
+BOOL WINAPI SetupDiSetDeviceInterfacePropertyW( HDEVINFO devinfo, SP_DEVICE_INTERFACE_DATA *iface_data,
+                                                const DEVPROPKEY *key, DEVPROPTYPE type, const BYTE *buf,
+                                                DWORD buf_size, DWORD flags )
+{
+    struct device_iface *iface;
+    DWORD ret;
+
+    TRACE( "devinfo %p, iface_data %p, key %p, type %#lx, buf %p, buf_size %lu, flags %#lx\n", devinfo,
+           iface_data, key, type, buf, buf_size, flags );
+
+    if (!(iface = get_device_iface( devinfo, iface_data )))
+        return FALSE;
+    if (buf_size && !buf)
+    {
+        SetLastError( ERROR_INVALID_USER_BUFFER );
+        return FALSE;
+    }
+    if (!key || !is_valid_property_type(type)
+        || (!(buf && buf_size) && !(type == DEVPROP_TYPE_EMPTY || type == DEVPROP_TYPE_NULL))
+        || (buf && buf_size && (type == DEVPROP_TYPE_EMPTY || type == DEVPROP_TYPE_NULL)))
+    {
+        SetLastError( ERROR_INVALID_DATA );
+        return FALSE;
+    }
+    if (flags)
+    {
+        SetLastError( ERROR_INVALID_FLAGS );
+        return FALSE;
+    }
+
+
+    if (IsEqualDevPropKey( *key, DEVPKEY_DeviceInterface_Enabled ))
+    {
+        DEVPROP_BOOLEAN val = *(DEVPROP_BOOLEAN *)buf;
+
+        if (type != DEVPROP_TYPE_BOOLEAN || buf_size != sizeof( DEVPROP_BOOLEAN )
+            || !(val == DEVPROP_FALSE || val == DEVPROP_TRUE))
+        {
+            SetLastError( ERROR_INVALID_DATA );
+            return FALSE;
+        }
+
+        ret = !!(iface->flags & SPINT_ACTIVE) == !!val ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
+        /* Setting this to the interface's current status is a no-op, otherwise return ERROR_ACCESS_DENEID. */
+        SetLastError( ret );
+        return !ret;
+    }
+
+    ret = set_device_reg_property( iface->refstr_key, key, type, buf, buf_size );
+    SetLastError( ret );
+    return !ret;
 }
 
 /***********************************************************************
@@ -3119,6 +2974,11 @@ BOOL WINAPI SetupDiGetDeviceRegistryPropertyA(HDEVINFO devinfo,
     TRACE("devinfo %p, device_data %p, property %ld, type %p, buffer %p, size %ld, required %p\n",
             devinfo, device_data, Property, PropertyRegDataType, PropertyBuffer, PropertyBufferSize, RequiredSize);
 
+    /* The ASCII version if this function returns a wide string for this property. */
+    if (Property == SPDRP_BASE_CONTAINERID)
+        return SetupDiGetDeviceRegistryPropertyW(devinfo, device_data, Property, PropertyRegDataType, PropertyBuffer,
+                PropertyBufferSize, RequiredSize);
+
     if (!(device = get_device(devinfo, device_data)))
         return FALSE;
 
@@ -3126,6 +2986,63 @@ BOOL WINAPI SetupDiGetDeviceRegistryPropertyA(HDEVINFO devinfo,
     {
         SetLastError(ERROR_INVALID_DATA);
         return FALSE;
+    }
+
+    if (Property == SPDRP_ENUMERATOR_NAME)
+    {
+        const WCHAR *backslash;
+        DWORD len;
+        int size_needed, size_written;
+
+        if (!device->instanceId || !*device->instanceId)
+        {
+            SetLastError(ERROR_INVALID_DATA);
+            return FALSE;
+        }
+
+        backslash = wcschr(device->instanceId, L'\\');
+        len = backslash ? (DWORD)(backslash - device->instanceId) : lstrlenW(device->instanceId);
+        if (len == 0)
+        {
+            SetLastError(ERROR_INVALID_DATA);
+            return FALSE;
+        }
+
+        size_needed = WideCharToMultiByte(CP_ACP, 0, device->instanceId, len, NULL, 0, NULL, NULL);
+        if (size_needed <= 0)
+        {
+            SetLastError(ERROR_INVALID_DATA);
+            return FALSE;
+        }
+
+        size_needed++;
+
+        if (RequiredSize)
+            *RequiredSize = size_needed;
+
+        if (PropertyRegDataType)
+            *PropertyRegDataType = REG_SZ;
+
+        if (!PropertyBuffer || (int)PropertyBufferSize < size_needed)
+        {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+
+        size_written = WideCharToMultiByte(CP_ACP, 0,
+                                           device->instanceId, len,
+                                           (char *)PropertyBuffer,
+                                           PropertyBufferSize - 1,
+                                           NULL, NULL);
+
+        if (size_written <= 0)
+        {
+            SetLastError(ERROR_INVALID_DATA);
+            return FALSE;
+        }
+
+        ((char *)PropertyBuffer)[size_written] = 0;
+        return TRUE;
     }
 
     if (Property < ARRAY_SIZE(PropertyMap) && PropertyMap[Property].nameA)
@@ -3144,6 +3061,10 @@ BOOL WINAPI SetupDiGetDeviceRegistryPropertyA(HDEVINFO devinfo,
             SetLastError(l);
         if (RequiredSize)
             *RequiredSize = size;
+    }
+    else
+    {
+        SetLastError(ERROR_INVALID_DATA);
     }
     return ret;
 }
@@ -3170,6 +3091,44 @@ BOOL WINAPI SetupDiGetDeviceRegistryPropertyW(HDEVINFO devinfo,
         return FALSE;
     }
 
+    if (Property == SPDRP_ENUMERATOR_NAME)
+    {
+        const WCHAR *backslash;
+        DWORD len, size_needed;
+
+        if (!device->instanceId || !*device->instanceId)
+        {
+            SetLastError(ERROR_INVALID_DATA);
+            return FALSE;
+        }
+
+        backslash = wcschr(device->instanceId, L'\\');
+        len = backslash ? (DWORD)(backslash - device->instanceId) : lstrlenW(device->instanceId);
+        if (len == 0)
+        {
+            SetLastError(ERROR_INVALID_DATA);
+            return FALSE;
+        }
+
+        size_needed = (len + 1) * sizeof(WCHAR);
+
+        if (RequiredSize)
+            *RequiredSize = size_needed;
+
+        if (PropertyRegDataType)
+            *PropertyRegDataType = REG_SZ;
+
+        if (!PropertyBuffer || PropertyBufferSize < size_needed)
+        {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+
+        memcpy(PropertyBuffer, device->instanceId, len * sizeof(WCHAR));
+        ((WCHAR *)PropertyBuffer)[len] = 0;
+        return TRUE;
+    }
+
     if (Property < ARRAY_SIZE(PropertyMap) && PropertyMap[Property].nameW)
     {
         DWORD size = PropertyBufferSize;
@@ -3186,6 +3145,10 @@ BOOL WINAPI SetupDiGetDeviceRegistryPropertyW(HDEVINFO devinfo,
             SetLastError(l);
         if (RequiredSize)
             *RequiredSize = size;
+    }
+    else
+    {
+        SetLastError(ERROR_INVALID_DATA);
     }
     return ret;
 }
@@ -3436,124 +3399,74 @@ BOOL WINAPI SetupDiInstallClassW(
 /***********************************************************************
  *		SetupDiOpenClassRegKey  (SETUPAPI.@)
  */
-HKEY WINAPI SetupDiOpenClassRegKey(
-        const GUID* ClassGuid,
-        REGSAM samDesired)
+HKEY WINAPI SetupDiOpenClassRegKey(const GUID *class, REGSAM access)
 {
-    return SetupDiOpenClassRegKeyExW(ClassGuid, samDesired,
-                                     DIOCR_INSTALLER, NULL, NULL);
+    return SetupDiOpenClassRegKeyExW(class, access, DIOCR_INSTALLER, NULL, NULL);
 }
 
 
 /***********************************************************************
  *		SetupDiOpenClassRegKeyExA  (SETUPAPI.@)
  */
-HKEY WINAPI SetupDiOpenClassRegKeyExA(
-        const GUID* ClassGuid,
-        REGSAM samDesired,
-        DWORD Flags,
-        PCSTR MachineName,
-        PVOID Reserved)
+HKEY WINAPI SetupDiOpenClassRegKeyExA(const GUID *class, REGSAM access, DWORD flags,
+        const char *machine_nameA, void *reserved)
 {
-    PWSTR MachineNameW = NULL;
-    HKEY hKey;
+    WCHAR *machine_nameW = strdupAtoW(machine_nameA);
+    HKEY hkey;
 
-    TRACE("\n");
+    TRACE("class %s, access %#lx, flags %#lx, machine_nameA %s, reserved %p.\n", debugstr_guid(class),
+            access, flags, debugstr_a(machine_nameA), reserved);
 
-    if (MachineName)
-    {
-        MachineNameW = MultiByteToUnicode(MachineName, CP_ACP);
-        if (MachineNameW == NULL)
-            return INVALID_HANDLE_VALUE;
-    }
-
-    hKey = SetupDiOpenClassRegKeyExW(ClassGuid, samDesired,
-                                     Flags, MachineNameW, Reserved);
-
-    MyFree(MachineNameW);
-
-    return hKey;
+    hkey = SetupDiOpenClassRegKeyExW(class, access, flags, machine_nameW, reserved);
+    free(machine_nameW);
+    return hkey;
 }
 
 
 /***********************************************************************
  *		SetupDiOpenClassRegKeyExW  (SETUPAPI.@)
  */
-HKEY WINAPI SetupDiOpenClassRegKeyExW(
-        const GUID* ClassGuid,
-        REGSAM samDesired,
-        DWORD Flags,
-        PCWSTR MachineName,
-        PVOID Reserved)
+HKEY WINAPI SetupDiOpenClassRegKeyExW(const GUID *class, REGSAM access, DWORD flags,
+        const WCHAR *machine_name, void *reserved)
 {
-    HKEY hClassesKey;
+    DWORD open_flags = 0;
+    GUID guid = {0};
+    CONFIGRET ret;
     HKEY key;
-    LPCWSTR lpKeyName;
-    LONG l;
 
-    if (MachineName && *MachineName)
+    TRACE("class %s, access %#lx, flags %#lx, machine_name %s, reserved %p.\n", debugstr_guid(class),
+            access, flags, debugstr_w(machine_name), reserved);
+
+    if (machine_name && *machine_name)
     {
         FIXME("Remote access not supported yet!\n");
         return INVALID_HANDLE_VALUE;
     }
 
-    if (Flags == DIOCR_INSTALLER)
-    {
-        lpKeyName = ControlClass;
-    }
-    else if (Flags == DIOCR_INTERFACE)
-    {
-        lpKeyName = DeviceClasses;
-    }
+    if (flags & DIOCR_INSTALLER)
+        open_flags = CM_OPEN_CLASS_KEY_INSTALLER;
+    else if (flags & DIOCR_INTERFACE)
+        open_flags = CM_OPEN_CLASS_KEY_INTERFACE;
     else
     {
-        ERR("Invalid Flags parameter!\n");
+        ERR("Invalid flags parameter!\n");
         SetLastError(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
 
-    if (!ClassGuid)
+    if (class)
     {
-        if ((l = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                          lpKeyName,
-                          0,
-                          samDesired,
-                          &hClassesKey)))
-        {
-            SetLastError(l);
-            hClassesKey = INVALID_HANDLE_VALUE;
-        }
-        key = hClassesKey;
+        guid = *class;
+        class = &guid;
     }
-    else
+
+    if ((ret = CM_Open_Class_Key_ExW((GUID *)class, NULL, access,
+                 RegDisposition_OpenExisting, &key, open_flags, NULL)))
     {
-        WCHAR bracedGuidString[39];
-
-        SETUPDI_GuidToString(ClassGuid, bracedGuidString);
-
-        if (!(l = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                          lpKeyName,
-                          0,
-                          samDesired,
-                          &hClassesKey)))
-        {
-            if ((l = RegOpenKeyExW(hClassesKey,
-                              bracedGuidString,
-                              0,
-                              samDesired,
-                              &key)))
-            {
-                SetLastError(l);
-                key = INVALID_HANDLE_VALUE;
-            }
-            RegCloseKey(hClassesKey);
-        }
-        else
-        {
-            SetLastError(l);
-            key = INVALID_HANDLE_VALUE;
-        }
+        SetLastError(CM_MapCrToWin32Err(ret, ERROR_INVALID_PARAMETER));
+        return INVALID_HANDLE_VALUE;
     }
+
     return key;
 }
 
@@ -3567,9 +3480,15 @@ BOOL WINAPI SetupDiOpenDeviceInfoA(HDEVINFO devinfo, PCSTR instance_id, HWND hwn
 
     TRACE("%p %s %p 0x%08lx %p\n", devinfo, debugstr_a(instance_id), hwnd_parent, flags, device_data);
 
-    if (!instance_id || strlen(instance_id) >= MAX_DEVICE_ID_LEN)
+    if (!instance_id)
     {
         SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    if (strlen(instance_id) >= MAX_DEVICE_ID_LEN)
+    {
+        SetLastError(ERROR_INVALID_DEVINST_NAME);
         return FALSE;
     }
 
@@ -3589,7 +3508,7 @@ BOOL WINAPI SetupDiOpenDeviceInfoW(HDEVINFO devinfo, PCWSTR instance_id, HWND hw
     GUID guid;
     HKEY enumKey = NULL;
     HKEY instanceKey = NULL;
-    DWORD phantom;
+    DWORD phantom = 0;
     DWORD size;
     DWORD error = ERROR_NO_SUCH_DEVINST;
 
@@ -3601,6 +3520,12 @@ BOOL WINAPI SetupDiOpenDeviceInfoW(HDEVINFO devinfo, PCWSTR instance_id, HWND hw
     if (!instance_id)
     {
         SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    if (!is_valid_device_instance_id(instance_id))
+    {
+        SetLastError(ERROR_INVALID_DEVINST_NAME);
         return FALSE;
     }
 
@@ -3617,16 +3542,15 @@ BOOL WINAPI SetupDiOpenDeviceInfoW(HDEVINFO devinfo, PCWSTR instance_id, HWND hw
 
     /* If it's an unregistered instance, aka phantom instance, report ERROR_NO_SUCH_DEVINST */
     size = sizeof(phantom);
-    if (!RegQueryValueExW(instanceKey, L"Phantom", NULL, NULL, (BYTE *)&phantom, &size))
+    if (!RegQueryValueExW(instanceKey, L"Phantom", NULL, NULL, (BYTE *)&phantom, &size)
+            && phantom != 0)
         goto done;
 
-    /* Check class GUID */
+    /* Check class GUID, and use it if present. */
     size = sizeof(classW);
-    if (RegQueryValueExW(instanceKey, L"ClassGUID", NULL, NULL, (BYTE *)classW, &size))
-        goto done;
-
-    classW[37] = 0;
-    UuidFromStringW(&classW[1], &guid);
+    if (RegGetValueW(instanceKey, NULL, L"ClassGUID", RRF_RT_REG_SZ, NULL, classW, &size)
+            || !guid_from_string_w(classW, &guid))
+        guid = GUID_NULL;
 
     if (!IsEqualGUID(&set->ClassGuid, &GUID_NULL) && !IsEqualGUID(&guid, &set->ClassGuid))
     {
@@ -4072,9 +3996,7 @@ BOOL WINAPI SetupDiSetDevicePropertyW(HDEVINFO devinfo, PSP_DEVINFO_DATA device_
                                       DEVPROPTYPE type, const BYTE *buffer, DWORD size, DWORD flags)
 {
     struct device *device;
-    HKEY properties_hkey, property_hkey;
-    WCHAR property_hkey_path[44];
-    LSTATUS ls;
+    DWORD ret;
 
     TRACE("%p %p %p %#lx %p %ld %#lx\n", devinfo, device_data, key, type, buffer, size, flags);
 
@@ -4101,48 +4023,9 @@ BOOL WINAPI SetupDiSetDevicePropertyW(HDEVINFO devinfo, PSP_DEVINFO_DATA device_
         return FALSE;
     }
 
-    ls = RegCreateKeyExW(device->key, L"Properties", 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &properties_hkey, NULL);
-    if (ls)
-    {
-        SetLastError(ls);
-        return FALSE;
-    }
-
-    SETUPDI_GuidToString(&key->fmtid, property_hkey_path);
-    swprintf(property_hkey_path + 38, ARRAY_SIZE(property_hkey_path) - 38, L"\\%04X", key->pid);
-
-    if (type == DEVPROP_TYPE_EMPTY)
-    {
-        ls = RegDeleteKeyW(properties_hkey, property_hkey_path);
-        RegCloseKey(properties_hkey);
-        SetLastError(ls == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : ls);
-        return !ls;
-    }
-    else if (type == DEVPROP_TYPE_NULL)
-    {
-        if (!(ls = RegOpenKeyW(properties_hkey, property_hkey_path, &property_hkey)))
-        {
-            ls = RegDeleteValueW(property_hkey, NULL);
-            RegCloseKey(property_hkey);
-        }
-
-        RegCloseKey(properties_hkey);
-        SetLastError(ls == ERROR_FILE_NOT_FOUND ? ERROR_NOT_FOUND : ls);
-        return !ls;
-    }
-    else
-    {
-        if (!(ls = RegCreateKeyExW(properties_hkey, property_hkey_path, 0, NULL, 0, KEY_READ | KEY_WRITE, NULL,
-                                  &property_hkey, NULL)))
-        {
-            ls = RegSetValueExW(property_hkey, NULL, 0, 0xffff0000 | (0xffff & type), buffer, size);
-            RegCloseKey(property_hkey);
-        }
-
-        RegCloseKey(properties_hkey);
-        SetLastError(ls);
-        return !ls;
-    }
+    ret = set_device_reg_property( device->key, key, type, buffer, size );
+    SetLastError( ret );
+    return !ret;
 }
 
 /***********************************************************************
@@ -4246,551 +4129,6 @@ BOOL WINAPI SetupDiDeleteDevRegKey(HDEVINFO devinfo, SP_DEVINFO_DATA *device_dat
     }
     SetLastError(l);
     return !l;
-}
-
-/***********************************************************************
- *              CM_Get_Device_IDA  (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_IDA(DEVINST devnode, char *buffer, ULONG len, ULONG flags)
-{
-    TRACE("%lu, %p, %lu, %#lx\n", devnode, buffer, len, flags);
-
-    if (devnode >= devinst_table_size || !devinst_table[devnode])
-        return CR_NO_SUCH_DEVINST;
-
-    WideCharToMultiByte(CP_ACP, 0, devinst_table[devnode], -1, buffer, len, 0, 0);
-    TRACE("Returning %s\n", debugstr_a(buffer));
-    return CR_SUCCESS;
-}
-
-/***********************************************************************
- *              CM_Get_Device_IDW  (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_IDW(DEVINST devnode, WCHAR *buffer, ULONG len, ULONG flags)
-{
-    TRACE("%lu, %p, %lu, %#lx\n", devnode, buffer, len, flags);
-
-    if (devnode >= devinst_table_size || !devinst_table[devnode])
-        return CR_NO_SUCH_DEVINST;
-
-    lstrcpynW(buffer, devinst_table[devnode], len);
-    TRACE("Returning %s\n", debugstr_w(buffer));
-    return CR_SUCCESS;
-}
-
-/***********************************************************************
- *              CM_Get_Device_ID_Size  (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_ID_Size(ULONG *len, DEVINST devnode, ULONG flags)
-{
-    TRACE("%p, %lu, %#lx\n", len, devnode, flags);
-
-    if (devnode >= devinst_table_size || !devinst_table[devnode])
-        return CR_NO_SUCH_DEVINST;
-
-    *len = lstrlenW(devinst_table[devnode]);
-    return CR_SUCCESS;
-}
-
-/***********************************************************************
- *      CM_Locate_DevNodeA (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Locate_DevNodeA(DEVINST *devinst, DEVINSTID_A device_id, ULONG flags)
-{
-    TRACE("%p %s %#lx.\n", devinst, debugstr_a(device_id), flags);
-
-    return CM_Locate_DevNode_ExA(devinst, device_id, flags, NULL);
-}
-
-/***********************************************************************
- *      CM_Locate_DevNodeW (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Locate_DevNodeW(DEVINST *devinst, DEVINSTID_W device_id, ULONG flags)
-{
-    TRACE("%p %s %#lx.\n", devinst, debugstr_w(device_id), flags);
-
-    return CM_Locate_DevNode_ExW(devinst, device_id, flags, NULL);
-}
-
-/***********************************************************************
- *      CM_Locate_DevNode_ExA (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Locate_DevNode_ExA(DEVINST *devinst, DEVINSTID_A device_id, ULONG flags, HMACHINE machine)
-{
-    CONFIGRET ret;
-    DEVINSTID_W device_idw;
-    unsigned int slen;
-
-    TRACE("%p %s %#lx %p.\n", devinst, debugstr_a(device_id), flags, machine);
-
-    if (!device_id)
-    {
-        FIXME("NULL device_id unsupported.\n");
-        return CR_CALL_NOT_IMPLEMENTED;
-    }
-
-    slen = strlen(device_id) + 1;
-    if (!(device_idw = malloc(slen * sizeof(*device_idw))))
-        return CR_OUT_OF_MEMORY;
-
-    MultiByteToWideChar(CP_ACP, 0, device_id, slen, device_idw, slen);
-    ret = CM_Locate_DevNode_ExW(devinst, device_idw, flags, NULL);
-    free(device_idw);
-    return ret;
-}
-
-/***********************************************************************
- *      CM_Locate_DevNode_ExW (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Locate_DevNode_ExW(DEVINST *devinst, DEVINSTID_W device_id, ULONG flags, HMACHINE machine)
-{
-    DEVINST ret;
-
-    TRACE("%p %s %#lx %p.\n", devinst, debugstr_w(device_id), flags, machine);
-
-    if (!devinst)
-        return CR_INVALID_POINTER;
-
-    *devinst = 0;
-
-    if (machine)
-        FIXME("machine %p not supported.\n", machine);
-    if (flags)
-        FIXME("flags %#lx are not supported.\n", flags);
-
-    if (!device_id)
-    {
-        FIXME("NULL device_id unsupported.\n");
-        return CR_CALL_NOT_IMPLEMENTED;
-    }
-
-    if ((ret = get_devinst_for_device_id(device_id)) < devinst_table_size && devinst_table[ret])
-    {
-        *devinst = ret;
-        return CR_SUCCESS;
-    }
-
-    return CR_NO_SUCH_DEVNODE;
-}
-
-static CONFIGRET get_device_id_list(const WCHAR *filter, WCHAR *buffer, ULONG *len, ULONG flags)
-{
-    const ULONG supported_flags = CM_GETIDLIST_FILTER_NONE | CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
-    SP_DEVINFO_DATA device = { sizeof(device) };
-    CONFIGRET ret = CR_SUCCESS;
-    GUID guid, *pguid = NULL;
-    unsigned int i, id_len;
-    ULONG query_flags = 0;
-    HDEVINFO set;
-    WCHAR id[256];
-    ULONG needed;
-    WCHAR *p;
-
-    if (!len || (buffer && !*len))
-        return CR_INVALID_POINTER;
-
-    needed = 1;
-
-    if (buffer)
-        *buffer = 0;
-    if (flags & ~supported_flags)
-    {
-        FIXME("Flags %#lx are not supported.\n", flags);
-        *len = needed;
-        return CR_SUCCESS;
-    }
-
-    if (!buffer)
-        *len = 0;
-
-    if (flags & CM_GETIDLIST_FILTER_CLASS)
-    {
-        if (!filter)
-            return CR_INVALID_POINTER;
-        if (IIDFromString((WCHAR *)filter, &guid))
-            return CR_INVALID_DATA;
-        pguid = &guid;
-    }
-
-    if (!buffer)
-        *len = needed;
-
-    if (!pguid)
-        query_flags |= DIGCF_ALLCLASSES;
-    if (flags & CM_GETIDLIST_FILTER_PRESENT)
-        query_flags |= DIGCF_PRESENT;
-
-    set = SetupDiGetClassDevsW(pguid, NULL, NULL, query_flags);
-    if (set == INVALID_HANDLE_VALUE)
-        return CR_SUCCESS;
-
-    p = buffer;
-    for (i = 0; SetupDiEnumDeviceInfo(set, i, &device); ++i)
-    {
-        ret = SetupDiGetDeviceInstanceIdW(set, &device, id, ARRAY_SIZE(id), NULL);
-        if (!ret) continue;
-        id_len = wcslen(id) + 1;
-        needed += id_len;
-        if (buffer)
-        {
-            if (needed > *len)
-            {
-                SetupDiDestroyDeviceInfoList(set);
-                *buffer = 0;
-                return CR_BUFFER_SMALL;
-            }
-            memcpy(p, id, sizeof(*p) * id_len);
-            p += id_len;
-        }
-    }
-    SetupDiDestroyDeviceInfoList(set);
-    *len = needed;
-    if (buffer)
-        *p = 0;
-    return CR_SUCCESS;
-}
-
-/***********************************************************************
- *             CM_Get_Device_ID_List_ExW  (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_ID_List_ExW(const WCHAR *filter, WCHAR *buffer, ULONG len, ULONG flags, HMACHINE machine)
-{
-    TRACE("%s %p %ld %#lx %p.\n", debugstr_w(filter), buffer, len, flags, machine);
-
-    if (machine)
-        FIXME("machine %p.\n", machine);
-
-    if (!buffer)
-        return CR_INVALID_POINTER;
-
-    return get_device_id_list(filter, buffer, &len, flags);
-}
-
-/***********************************************************************
- *             CM_Get_Device_ID_ListW  (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_ID_ListW(const WCHAR *filter, WCHAR *buffer, ULONG len, ULONG flags)
-{
-    return CM_Get_Device_ID_List_ExW(filter, buffer, len, flags, NULL);
-}
-
-/***********************************************************************
- *             CM_Get_Device_ID_List_Size_ExW  (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_ID_List_Size_ExW(ULONG *len, const WCHAR *filter, ULONG flags, HMACHINE machine)
-{
-    TRACE("%p %s %#lx, machine %p.\n", len, debugstr_w(filter), flags, machine);
-
-    if (machine)
-        FIXME("machine %p.\n", machine);
-
-    return get_device_id_list(filter, NULL, len, flags);
-}
-
-/***********************************************************************
- *             CM_Get_Device_ID_List_SizeW  (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_ID_List_SizeW(ULONG *len, const WCHAR *filter, ULONG flags)
-{
-    TRACE("%p %s %#lx.\n", len, debugstr_w(filter), flags);
-
-    return get_device_id_list(filter, NULL, len, flags);
-}
-
-/***********************************************************************
- *             CM_Get_Device_ID_List_ExA  (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_ID_List_ExA(const char *filter, char *buffer, ULONG len, ULONG flags, HMACHINE machine)
-{
-    WCHAR *wbuffer, *wfilter = NULL, *p;
-    unsigned int slen;
-    CONFIGRET ret;
-
-    TRACE("%s %p %ld %#lx.\n", debugstr_a(filter), buffer, len, flags);
-
-    if (machine)
-        FIXME("machine %p.\n", machine);
-
-    if (!buffer || !len)
-        return CR_INVALID_POINTER;
-
-    if (!(wbuffer = malloc(len * sizeof(*wbuffer))))
-        return CR_OUT_OF_MEMORY;
-
-    if (filter)
-    {
-        slen = strlen(filter) + 1;
-        if (!(wfilter = malloc(slen * sizeof(*wfilter))))
-        {
-            free(wbuffer);
-            return CR_OUT_OF_MEMORY;
-        }
-        MultiByteToWideChar(CP_ACP, 0, filter, slen, wfilter, slen);
-    }
-
-    if (!(ret = CM_Get_Device_ID_ListW(wfilter, wbuffer, len, flags)))
-    {
-        p = wbuffer;
-        while (*p)
-        {
-            slen = wcslen(p) + 1;
-            WideCharToMultiByte(CP_ACP, 0, p, slen, buffer, slen, NULL, NULL);
-            p += slen;
-            buffer += slen;
-        }
-        *buffer = 0;
-    }
-    free(wfilter);
-    free(wbuffer);
-    return ret;
-}
-
-/***********************************************************************
- *             CM_Get_Device_ID_ListA  (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_ID_ListA(const char *filter, char *buffer, ULONG len, ULONG flags)
-{
-    return CM_Get_Device_ID_List_ExA(filter, buffer, len, flags, NULL);
-}
-
-/***********************************************************************
- *             CM_Get_Device_ID_List_Size_ExA  (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_ID_List_Size_ExA(ULONG *len, const char *filter, ULONG flags, HMACHINE machine)
-{
-    WCHAR *wfilter = NULL;
-    unsigned int slen;
-    CONFIGRET ret;
-
-    TRACE("%p %s %#lx.\n", len, debugstr_a(filter), flags);
-
-    if (machine)
-        FIXME("machine %p.\n", machine);
-
-    if (filter)
-    {
-        slen = strlen(filter) + 1;
-        if (!(wfilter = malloc(slen * sizeof(*wfilter))))
-            return CR_OUT_OF_MEMORY;
-        MultiByteToWideChar(CP_ACP, 0, filter, slen, wfilter, slen);
-    }
-    ret = CM_Get_Device_ID_List_SizeW(len, wfilter, flags);
-    free(wfilter);
-    return ret;
-}
-
-/***********************************************************************
- *             CM_Get_Device_ID_List_SizeA  (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_ID_List_SizeA(ULONG *len, const char *filter, ULONG flags)
-{
-    return CM_Get_Device_ID_List_Size_ExA(len, filter, flags, NULL);
-}
-
-static CONFIGRET get_device_interface_list(const GUID *class_guid, DEVINSTID_W device_id, WCHAR *buffer, ULONG *len,
-        ULONG flags)
-{
-    const ULONG supported_flags = CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES;
-
-    BYTE iface_detail_buffer[sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) + 256 * sizeof(WCHAR)];
-    SP_DEVICE_INTERFACE_DATA iface = {sizeof(iface)};
-    SP_DEVICE_INTERFACE_DETAIL_DATA_W *iface_data;
-    SP_DEVINFO_DATA device = { sizeof(device) };
-    ULONG query_flags = DIGCF_DEVICEINTERFACE;
-    CONFIGRET ret = CR_SUCCESS;
-    unsigned int i, id_len;
-    HDEVINFO set;
-    ULONG needed;
-    WCHAR *p;
-
-    if (!len || (buffer && !*len))
-        return CR_INVALID_POINTER;
-
-    needed = 1;
-
-    if (buffer)
-        *buffer = 0;
-    if (flags & ~supported_flags)
-        FIXME("Flags %#lx are not supported.\n", flags);
-
-    if (!buffer)
-        *len = 0;
-
-    if (!buffer)
-        *len = needed;
-
-    if (!(flags & CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES)) query_flags |= DIGCF_PRESENT;
-    set = SetupDiGetClassDevsW(class_guid, device_id, NULL, query_flags);
-    if (set == INVALID_HANDLE_VALUE)
-        return CR_SUCCESS;
-
-    iface_data = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)iface_detail_buffer;
-    iface_data->cbSize = sizeof(*iface_data);
-
-    p = buffer;
-    for (i = 0; SetupDiEnumDeviceInterfaces(set, NULL, class_guid, i, &iface); ++i)
-    {
-        ret = SetupDiGetDeviceInterfaceDetailW(set, &iface, iface_data, sizeof(iface_detail_buffer), NULL, &device);
-        if (!ret) continue;
-        id_len = wcslen(iface_data->DevicePath) + 1;
-        needed += id_len;
-        if (buffer)
-        {
-            if (needed > *len)
-            {
-                SetupDiDestroyDeviceInfoList(set);
-                *buffer = 0;
-                return CR_BUFFER_SMALL;
-            }
-            memcpy(p, iface_data->DevicePath, sizeof(*p) * id_len);
-            p += id_len;
-        }
-    }
-    SetupDiDestroyDeviceInfoList(set);
-    *len = needed;
-    if (buffer)
-        *p = 0;
-    return CR_SUCCESS;
-}
-
-/***********************************************************************
- *      CM_Get_Device_Interface_List_Size_ExW (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_Interface_List_Size_ExW(PULONG len, LPGUID class, DEVINSTID_W id,
-                                                       ULONG flags, HMACHINE machine)
-{
-    TRACE("%p %s %s 0x%08lx %p\n", len, debugstr_guid(class), debugstr_w(id), flags, machine);
-
-    if (machine)
-        FIXME("machine %p.\n", machine);
-
-    return get_device_interface_list(class, id, NULL, len, flags);
-}
-
-/***********************************************************************
- *      CM_Get_Device_Interface_List_SizeW (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_Interface_List_SizeW(PULONG len, LPGUID class, DEVINSTID_W id, ULONG flags)
-{
-    TRACE("%p %s %s 0x%08lx\n", len, debugstr_guid(class), debugstr_w(id), flags);
-    return get_device_interface_list(class, id, NULL, len, flags);
-}
-
-/***********************************************************************
- *      CM_Get_Device_Interface_List_W (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_Interface_List_ExW(LPGUID class, DEVINSTID_W id, PZZWSTR buffer, ULONG len, ULONG flags,
-        HMACHINE machine)
-{
-    TRACE("%s %s %p %lu %#lx\n", debugstr_guid(class), debugstr_w(id), buffer, len, flags);
-
-    if (machine)
-        FIXME("machine %p.\n", machine);
-
-    return get_device_interface_list(class, id, buffer, &len, flags);
-}
-
-/***********************************************************************
- *      CM_Get_Device_Interface_List_W (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_Interface_ListW(LPGUID class, DEVINSTID_W id, PZZWSTR buffer, ULONG len, ULONG flags)
-{
-    TRACE("%s %s %p %lu %#lx\n", debugstr_guid(class), debugstr_w(id), buffer, len, flags);
-
-    return get_device_interface_list(class, id, buffer, &len, flags);
-}
-
-/***********************************************************************
- *      CM_Get_Device_Interface_List_SizeA (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_Interface_List_SizeA(PULONG len, LPGUID class, DEVINSTID_A id,
-        ULONG flags)
-{
-    return CM_Get_Device_Interface_List_Size_ExA(len, class, id, flags, NULL);
-}
-
-/***********************************************************************
- *      CM_Get_Device_Interface_List_Size_ExA (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_Interface_List_Size_ExA(PULONG len, LPGUID class, DEVINSTID_A id,
-                                                       ULONG flags, HMACHINE machine)
-{
-    WCHAR *wid = NULL;
-    unsigned int slen;
-    CONFIGRET ret;
-
-    TRACE("%p %s %s 0x%08lx %p\n", len, debugstr_guid(class), debugstr_a(id), flags, machine);
-
-    if (machine)
-        FIXME("machine %p.\n", machine);
-
-    if (id)
-    {
-        slen = strlen(id) + 1;
-        if (!(wid = malloc(slen * sizeof(*wid))))
-            return CR_OUT_OF_MEMORY;
-        MultiByteToWideChar(CP_ACP, 0, id, slen, wid, slen);
-    }
-    ret = CM_Get_Device_Interface_List_SizeW(len, class, wid, flags);
-    free(wid);
-    return ret;
-}
-
-/***********************************************************************
- *      CM_Get_Device_Interface_List_ExA (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_Interface_List_ExA(LPGUID class, DEVINSTID_A id, PZZSTR buffer, ULONG len, ULONG flags,
-        HMACHINE machine)
-{
-    WCHAR *wbuffer, *wid = NULL, *p;
-    unsigned int slen;
-    CONFIGRET ret;
-
-    TRACE("%s %s %p %lu 0x%08lx %p\n", debugstr_guid(class), debugstr_a(id), buffer, len, flags, machine);
-
-    if (machine)
-        FIXME("machine %p.\n", machine);
-
-    if (!buffer || !len)
-        return CR_INVALID_POINTER;
-
-    if (!(wbuffer = malloc(len * sizeof(*wbuffer))))
-        return CR_OUT_OF_MEMORY;
-
-    if (id)
-    {
-        slen = strlen(id) + 1;
-        if (!(wid = malloc(slen * sizeof(*wid))))
-        {
-            free(wbuffer);
-            return CR_OUT_OF_MEMORY;
-        }
-        MultiByteToWideChar(CP_ACP, 0, id, slen, wid, slen);
-    }
-
-    if (!(ret = CM_Get_Device_Interface_List_ExW(class, wid, wbuffer, len, flags, machine)))
-    {
-        p = wbuffer;
-        while (*p)
-        {
-            slen = wcslen(p) + 1;
-            WideCharToMultiByte(CP_ACP, 0, p, slen, buffer, slen, NULL, NULL);
-            p += slen;
-            buffer += slen;
-        }
-        *buffer = 0;
-    }
-    free(wid);
-    free(wbuffer);
-    return ret;
-}
-
-/***********************************************************************
- *      CM_Get_Device_Interface_ListA (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_Device_Interface_ListA(LPGUID class, DEVINSTID_A id, PZZSTR buffer, ULONG len, ULONG flags)
-{
-    return CM_Get_Device_Interface_List_ExA(class, id, buffer, len, flags, NULL);
 }
 
 /***********************************************************************
@@ -4955,69 +4293,12 @@ out:
     return retval;
 }
 
-static LSTATUS get_device_property(struct device *device, const DEVPROPKEY *prop_key, DEVPROPTYPE *prop_type,
-                BYTE *prop_buff, DWORD prop_buff_size, DWORD *required_size, DWORD flags)
-{
-    WCHAR key_path[55] = L"Properties\\";
-    HKEY hkey;
-    DWORD value_type;
-    DWORD value_size = 0;
-    LSTATUS ls;
-
-    if (!prop_key)
-        return ERROR_INVALID_DATA;
-
-    if (!prop_type || (!prop_buff && prop_buff_size))
-        return ERROR_INVALID_USER_BUFFER;
-
-    if (flags)
-        return ERROR_INVALID_FLAGS;
-
-    SETUPDI_GuidToString(&prop_key->fmtid, key_path + 11);
-    swprintf(key_path + 49, ARRAY_SIZE(key_path) - 49, L"\\%04X", prop_key->pid);
-
-    ls = RegOpenKeyExW(device->key, key_path, 0, KEY_QUERY_VALUE, &hkey);
-    if (!ls)
-    {
-        value_size = prop_buff_size;
-        ls = RegQueryValueExW(hkey, NULL, NULL, &value_type, prop_buff, &value_size);
-        RegCloseKey(hkey);
-    }
-
-    switch (ls)
-    {
-    case NO_ERROR:
-    case ERROR_MORE_DATA:
-        *prop_type = 0xffff & value_type;
-        ls = (ls == ERROR_MORE_DATA || !prop_buff) ? ERROR_INSUFFICIENT_BUFFER : NO_ERROR;
-        break;
-    case ERROR_FILE_NOT_FOUND:
-        *prop_type = DEVPROP_TYPE_EMPTY;
-        value_size = 0;
-        ls = ERROR_NOT_FOUND;
-        break;
-    default:
-        *prop_type = DEVPROP_TYPE_EMPTY;
-        value_size = 0;
-        FIXME("Unhandled error %#lx\n", ls);
-        break;
-    }
-
-    if (required_size)
-        *required_size = value_size;
-
-    return ls;
-}
-
 BOOL WINAPI SetupDiGetDevicePropertyKeys( HDEVINFO devinfo, PSP_DEVINFO_DATA device_data,
                                           DEVPROPKEY *prop_keys, DWORD prop_keys_len,
                                           DWORD *required_prop_keys, DWORD flags )
 {
     struct device *device;
-    DWORD count = 0, i;
-    HKEY hkey;
-    LSTATUS ls;
-    DEVPROPKEY *keys_buf = NULL;
+    LSTATUS ret;
 
     TRACE( "%p, %p, %p, %lu, %p, %#lx\n", devinfo, device_data, prop_keys, prop_keys_len,
            required_prop_keys, flags);
@@ -5036,91 +4317,82 @@ BOOL WINAPI SetupDiGetDevicePropertyKeys( HDEVINFO devinfo, PSP_DEVINFO_DATA dev
     device = get_device( devinfo, device_data );
     if (!device)
         return FALSE;
+    ret = get_device_reg_properties( device->key, prop_keys, prop_keys_len, required_prop_keys );
+    SetLastError( ret );
+    return !ret;
+}
 
-    ls = RegOpenKeyExW( device->key, L"Properties", 0, KEY_ENUMERATE_SUB_KEYS, &hkey );
-    if (ls)
+static DWORD get_device_property( struct device *device, HDEVINFO devinfo, PSP_DEVINFO_DATA device_data,
+                                  const DEVPROPKEY *prop_key, DEVPROPTYPE *prop_type, BYTE *buf, DWORD buf_size,
+                                  DWORD *req_size, DWORD flags )
+{
+    DWORD ret = ERROR_SUCCESS;
+
+    if (!prop_key)
+        return ERROR_INVALID_DATA;
+    if (!prop_type || (!buf && buf_size))
+        return ERROR_INVALID_USER_BUFFER;
+    if (flags)
+        return ERROR_INVALID_FLAGS;
+
+    if (IsEqualGUID( &prop_key->fmtid, &DEVPKEY_Device_DeviceDesc.fmtid ) && prop_key->pid >= 2)
     {
-        SetLastError( ls );
-        return FALSE;
-    }
+        DWORD reg_prop = prop_key->pid - 2, size, type;
 
-    keys_buf = malloc( sizeof( *keys_buf ) * prop_keys_len );
-    if (!keys_buf && prop_keys_len)
-    {
-        RegCloseKey( hkey );
-        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
-        return FALSE;
-    }
-
-    for (i = 0; ;i++)
-    {
-        WCHAR guid_str[39];
-        HKEY propkey;
-        DWORD len, j;
-        GUID prop_guid;
-
-        len = ARRAY_SIZE( guid_str );
-        ls = RegEnumKeyExW( hkey, i, guid_str, &len, NULL, NULL, NULL, NULL );
-        if (ls)
+        if (reg_prop >= ARRAY_SIZE(PropertyMap) || !PropertyMap[reg_prop].devPropType)
+            return get_device_reg_property( device->key, prop_key, prop_type, buf, buf_size, req_size, flags );
+        type = PropertyMap[reg_prop].devPropType;
+        if (type == DEVPROP_TYPE_GUID)
         {
-            if (ls == ERROR_NO_MORE_ITEMS)
-                ls = ERROR_SUCCESS;
+            WCHAR guid_str[39];
+
+            size = sizeof( GUID );
+            if (!SetupDiGetDeviceRegistryPropertyW( devinfo, device_data, reg_prop, NULL, (BYTE *)guid_str,
+                                                    sizeof( guid_str ), NULL ))
+                ret = GetLastError();
+            else if (buf_size >= sizeof( GUID ))
+            {
+                if (guid_str[0] == '{' && guid_str[37] == '}')
+                {
+                    guid_str[37] = 0;
+                    UuidFromStringW( &guid_str[1], (GUID *)buf );
+                }
+                else
+                    ERR("Invalid GUID string: %s\n", debugstr_w( guid_str ));
+            }
             else
-                ERR( "Could not enumerate subkeys for device %s: %lu\n",
-                     debugstr_w( device->instanceId ), ls );
-            break;
+                ret = ERROR_INSUFFICIENT_BUFFER;
         }
-        ls = RegOpenKeyExW( hkey, guid_str, 0, KEY_ENUMERATE_SUB_KEYS, &propkey );
-        if (ls)
-            break;
-        guid_str[37] = 0;
-        if (UuidFromStringW( &guid_str[1], &prop_guid ))
-        {
-            ERR( "Could not parse propkey GUID string %s\n", debugstr_w( &guid_str[1] ) );
-            RegCloseKey( propkey );
-            continue;
-        }
-        for (j = 0; ;j++)
-        {
-            DEVPROPID pid;
-            WCHAR key_name[6];
+        else if (!SetupDiGetDeviceRegistryPropertyW( devinfo, device_data, reg_prop, NULL, buf, buf_size, &size ))
+            ret = GetLastError();
 
-            len = 5;
-            ls = RegEnumKeyExW( propkey, j, key_name, &len, NULL, NULL, NULL, NULL );
-            if (ls)
-            {
-                if (ls != ERROR_NO_MORE_ITEMS)
-                    ERR( "Could not enumerate subkeys for device %s under %s: %lu\n", debugstr_w( device->instanceId ),
-                         debugstr_guid( &prop_guid ), ls );
-                break;
-            }
-            swscanf( key_name, L"%04X", &pid );
-            if (++count <= prop_keys_len)
-            {
-                keys_buf[count-1].fmtid = prop_guid;
-                keys_buf[count-1].pid = pid;
-            }
+        if (ret != ERROR_INVALID_DATA)
+        {
+            *prop_type = type;
+            if (req_size)
+                *req_size = size;
         }
-        RegCloseKey( propkey );
+        else
+            ret = ERROR_NOT_FOUND;
     }
-
-    RegCloseKey( hkey );
-    if (!ls)
+    else if (IsEqualDevPropKey( *prop_key, DEVPKEY_Device_InstanceId ))
     {
-        if (required_prop_keys)
-            *required_prop_keys = count;
+        DWORD size = (wcslen( device->instanceId ) + 1) * sizeof( WCHAR );
 
-        if (prop_keys_len < count)
-        {
-            free( keys_buf );
-            SetLastError( ERROR_INSUFFICIENT_BUFFER );
-            return FALSE;
-        }
-        memcpy( prop_keys, keys_buf, count * sizeof( *keys_buf ) );
+        *prop_type = DEVPROP_TYPE_STRING;
+        if (buf_size >= size)
+            wcscpy( (WCHAR *)buf, device->instanceId );
+        else
+            ret = ERROR_INSUFFICIENT_BUFFER;
+        if (req_size)
+            *req_size = size;
     }
-    free( keys_buf );
-    SetLastError( ls );
-    return !ls;
+    else if (IsEqualDevPropKey( *prop_key, DEVPKEY_Device_ContainerId ))
+        ret = get_device_property( device, devinfo, device_data, &DEVPKEY_Device_BaseContainerId, prop_type, buf,
+                                    buf_size, req_size, flags );
+    else
+        ret = get_device_reg_property( device->key, prop_key, prop_type, buf, buf_size, req_size, flags );
+    return ret;
 }
 
 /***********************************************************************
@@ -5139,61 +4411,11 @@ BOOL WINAPI SetupDiGetDevicePropertyW(HDEVINFO devinfo, PSP_DEVINFO_DATA device_
     if (!(device = get_device(devinfo, device_data)))
         return FALSE;
 
-    ls = get_device_property(device, prop_key, prop_type, prop_buff, prop_buff_size, required_size, flags);
+    ls = get_device_property(device, devinfo, device_data, prop_key, prop_type, prop_buff, prop_buff_size,
+                             required_size, flags);
 
     SetLastError(ls);
     return !ls;
-}
-
-/***********************************************************************
- *              CM_Get_DevNode_Property_ExW (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_DevNode_Property_ExW(DEVINST devnode, const DEVPROPKEY *prop_key, DEVPROPTYPE *prop_type,
-    BYTE *prop_buff, ULONG *prop_buff_size, ULONG flags, HMACHINE machine)
-{
-    HDEVINFO set;
-    struct device *device;
-    LSTATUS ls;
-
-    TRACE("%lu, %p, %p, %p, %p, %#lx, %p\n", devnode, prop_key, prop_type, prop_buff, prop_buff_size,
-          flags, machine);
-
-    if (machine)
-        return CR_MACHINE_UNAVAILABLE;
-
-    if (!prop_buff_size)
-        return CR_INVALID_POINTER;
-
-    if (!(device = get_devnode_device(devnode, &set)))
-        return CR_NO_SUCH_DEVINST;
-
-    ls = get_device_property(device, prop_key, prop_type, prop_buff, *prop_buff_size, prop_buff_size, flags);
-    SetupDiDestroyDeviceInfoList(set);
-    switch (ls)
-    {
-    case NO_ERROR:
-        return CR_SUCCESS;
-    case ERROR_INVALID_DATA:
-        return CR_INVALID_DATA;
-    case ERROR_INVALID_USER_BUFFER:
-        return CR_INVALID_POINTER;
-    case ERROR_INVALID_FLAGS:
-        return CR_INVALID_FLAG;
-    case ERROR_INSUFFICIENT_BUFFER:
-        return CR_BUFFER_SMALL;
-    case ERROR_NOT_FOUND:
-        return CR_NO_SUCH_VALUE;
-    }
-    return CR_FAILURE;
-}
-
-/***********************************************************************
- *              CM_Get_DevNode_PropertyW (SETUPAPI.@)
- */
-CONFIGRET WINAPI CM_Get_DevNode_PropertyW(DEVINST dev, const DEVPROPKEY *key, DEVPROPTYPE *type,
-    PVOID buf, PULONG len, ULONG flags)
-{
-    return CM_Get_DevNode_Property_ExW(dev, key, type, buf, len, flags, NULL);
 }
 
 /***********************************************************************
@@ -5968,7 +5190,12 @@ BOOL WINAPI SetupDiInstallDevice(HDEVINFO devinfo, SP_DEVINFO_DATA *device_data)
     SetupTermDefaultQueueCallback(callback_ctx);
     SetupCloseInfFile(hinf);
 
-    SetupCopyOEMInfW(driver->inf_path, NULL, SPOST_NONE, 0, inf_path, ARRAY_SIZE(inf_path), NULL, &filepart);
+    if (!SetupCopyOEMInfW(driver->inf_path, NULL, SPOST_NONE, 0, inf_path, ARRAY_SIZE(inf_path), NULL, &filepart))
+    {
+        RegCloseKey(device_key);
+        RegCloseKey(driver_key);
+        return FALSE;
+    }
     TRACE("Copied INF file %s to %s.\n", debugstr_w(driver->inf_path), debugstr_w(inf_path));
 
     RegSetValueExW(driver_key, L"InfPath", 0, REG_SZ, (BYTE *)filepart, lstrlenW(filepart) * sizeof(WCHAR));
@@ -6035,7 +5262,6 @@ BOOL WINAPI SetupCopyOEMInfA( PCSTR source, PCSTR location,
 {
     BOOL ret = FALSE;
     LPWSTR destW = NULL, sourceW = NULL, locationW = NULL;
-    DWORD size;
 
     TRACE("%s, %s, %ld, %ld, %p, %ld, %p, %p\n", debugstr_a(source), debugstr_a(location),
           media_type, style, dest, buffer_size, required_size, component);
@@ -6044,19 +5270,12 @@ BOOL WINAPI SetupCopyOEMInfA( PCSTR source, PCSTR location,
     if (source && !(sourceW = strdupAtoW( source ))) goto done;
     if (location && !(locationW = strdupAtoW( location ))) goto done;
 
-    ret = SetupCopyOEMInfW( sourceW, locationW, media_type, style, destW, buffer_size, &size, NULL );
+    ret = SetupCopyOEMInfW( sourceW, locationW, media_type, style, destW, buffer_size, required_size, NULL );
 
-    if (required_size) *required_size = size;
-
-    if (dest)
+    if (dest && (ret || GetLastError() == ERROR_FILE_EXISTS))
     {
-        if (buffer_size >= size)
-        {
-            WideCharToMultiByte( CP_ACP, 0, destW, -1, dest, buffer_size, NULL, NULL );
-            if (component) *component = strrchr( dest, '\\' ) + 1;
-        }
-        else
-            SetLastError( ERROR_INSUFFICIENT_BUFFER );
+        WideCharToMultiByte( CP_ACP, 0, destW, -1, dest, buffer_size, NULL, NULL );
+        if (component) *component = strrchr( dest, '\\' ) + 1;
     }
 
 done:
@@ -6629,37 +5848,6 @@ static void queue_copy_file(const struct driver_package *package, HSPFILEQ queue
     }
 }
 
-static DWORD driver_package_install_to_store(const struct driver_package *package, DWORD style, WCHAR *infdir_path)
-{
-    HSPFILEQ queue = SetupOpenFileQueue();
-    DWORD ret = ERROR_SUCCESS;
-    void *setupapi_ctx;
-    WCHAR *store_inf;
-
-    for (size_t i = 0; i < package->file_count; ++i)
-        queue_copy_file(package, queue, &package->files[i]);
-
-    setupapi_ctx = SetupInitDefaultQueueCallback(NULL);
-    if (!SetupCommitFileQueueW(NULL, queue, SetupDefaultQueueCallbackW, setupapi_ctx))
-    {
-        ERR("Failed to commit queue, error %lu.\n", GetLastError());
-        ret = GetLastError();
-    }
-
-    SetupTermDefaultQueueCallback(setupapi_ctx);
-    SetupCloseFileQueue(queue);
-
-    if (!ret)
-    {
-        store_inf = concat_path(package->dst_root, package->inf_name);
-        if ((ret = copy_inf(store_inf, style, infdir_path)))
-            ERR("Failed to copy INF %s, error %lu.\n", debugstr_w(store_inf), GetLastError());
-        free(store_inf);
-    }
-
-    return ret;
-}
-
 static DWORD driver_package_delete(const struct driver_package *package)
 {
     WCHAR infdir_path[MAX_PATH];
@@ -6722,6 +5910,76 @@ static DWORD driver_package_delete(const struct driver_package *package)
     return ERROR_SUCCESS;
 }
 
+struct driver_store_queue_context
+{
+    void *default_context;
+    WCHAR last_file[MAX_PATH];
+    DWORD error;
+};
+
+static UINT CALLBACK driver_store_queue_callback(void *context, UINT notification, UINT_PTR param1, UINT_PTR param2)
+{
+    struct driver_store_queue_context *ctx = context;
+
+    switch (notification)
+    {
+    case SPFILENOTIFY_NEEDMEDIA:
+    {
+        const SOURCE_MEDIA_W *media = (const SOURCE_MEDIA_W *)param1;
+
+        /* Asked for the same file again without a successful copy in
+         * between: it doesn't exist. Fail instead of retrying forever. */
+        if (!wcsicmp(media->SourceFile, ctx->last_file))
+        {
+            ctx->error = ERROR_FILE_NOT_FOUND;
+            return FILEOP_ABORT;
+        }
+        lstrcpynW(ctx->last_file, media->SourceFile, ARRAY_SIZE(ctx->last_file));
+        break;
+    }
+    case SPFILENOTIFY_ENDCOPY:
+    case SPFILENOTIFY_COPYERROR:
+        ctx->last_file[0] = 0;
+        break;
+    }
+
+    return SetupDefaultQueueCallbackW(ctx->default_context, notification, param1, param2);
+}
+
+static DWORD driver_package_install_to_store(const struct driver_package *package, DWORD style, WCHAR *infdir_path)
+{
+    HSPFILEQ queue = SetupOpenFileQueue();
+    DWORD ret = ERROR_SUCCESS;
+    struct driver_store_queue_context ctx = {0};
+    WCHAR *store_inf;
+
+    for (size_t i = 0; i < package->file_count; ++i)
+        queue_copy_file(package, queue, &package->files[i]);
+
+    ctx.default_context = SetupInitDefaultQueueCallback(NULL);
+    if (!SetupCommitFileQueueW(NULL, queue, driver_store_queue_callback, &ctx))
+    {
+        ret = ctx.error ? ctx.error : GetLastError();
+        ERR("Failed to commit queue, error %lu.\n", ret);
+    }
+
+    SetupTermDefaultQueueCallback(ctx.default_context);
+    SetupCloseFileQueue(queue);
+
+    if (!ret)
+    {
+        store_inf = concat_path(package->dst_root, package->inf_name);
+        if ((ret = copy_inf(store_inf, style, infdir_path)))
+        {
+            ERR("Failed to copy INF %s, error %lu.\n", debugstr_w(store_inf), GetLastError());
+            driver_package_delete(package);
+        }
+        free(store_inf);
+    }
+
+    return ret;
+}
+
 /***********************************************************************
  *      SetupCopyOEMInfW  (SETUPAPI.@)
  */
@@ -6768,6 +6026,14 @@ BOOL WINAPI SetupCopyOEMInfW(const WCHAR *source, const WCHAR *location, DWORD m
         ret = driver_package_install_to_store(&package, style, target);
     }
 
+    driver_package_cleanup(&package);
+
+    if (ret && ret != ERROR_FILE_EXISTS)
+    {
+        SetLastError(ret);
+        return FALSE;
+    }
+
     if (style & SP_COPY_DELETESOURCE)
         DeleteFileW(source);
 
@@ -6775,7 +6041,7 @@ BOOL WINAPI SetupCopyOEMInfW(const WCHAR *source, const WCHAR *location, DWORD m
     if (required_size)
         *required_size = size;
 
-    if ((!ret || ret == ERROR_FILE_EXISTS) && dest)
+    if (dest)
     {
         if (buffer_size >= size)
         {

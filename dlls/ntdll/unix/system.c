@@ -24,6 +24,7 @@
 
 #include "config.h"
 
+#include <assert.h>
 #include <fcntl.h>
 #include <string.h>
 #include <stdarg.h>
@@ -36,6 +37,9 @@
 #include <sys/time.h>
 #include <time.h>
 #include <dirent.h>
+#ifdef HAVE_ASM_HWCAP_H
+# include <asm/hwcap.h>
+#endif
 #ifdef HAVE_SYS_PARAM_H
 # include <sys/param.h>
 #endif
@@ -69,8 +73,63 @@
 # include <mach/vm_map.h>
 #endif
 
+#if defined(HAVE_LIBHWLOC)
+# include <hwloc.h>
+#endif
+
+#ifdef __linux__
+# define AT_HWCAP2          26
+#endif
+
+#if defined(__aarch64__) && defined(AT_HWCAP)
+# define HWCAP_AES          (1 << 3)
+# define HWCAP_CRC32        (1 << 7)
+# define HWCAP_ATOMICS      (1 << 8)
+# define HWCAP_FPHP         (1 << 9)
+# define HWCAP_CPUID        (1 << 11)
+# define HWCAP_JSCVT        (1 << 13)
+# define HWCAP_LRCPC        (1 << 15)
+# define HWCAP_SHA3         (1 << 17)
+# define HWCAP_ASIMDDP      (1 << 20)
+# define HWCAP_SHA512       (1 << 21)
+# define HWCAP_SVE          (1 << 22)
+# define HWCAP_USCAT        (1 << 25)
+# define HWCAP_SME2P2       (1UL << 42)
+# define HWCAP_SME_SBITPERM (1UL << 43)
+# define HWCAP_SME_AES      (1UL << 44)
+# define HWCAP2_SVE2        (1 << 1)
+# define HWCAP2_SVEAES      (1 << 2)
+# define HWCAP2_SVEPMULL    (1 << 3)
+# define HWCAP2_SVEBITPERM  (1 << 4)
+# define HWCAP2_SVESHA3     (1 << 5)
+# define HWCAP2_SVESM4      (1 << 6)
+# define HWCAP2_SVEI8MM     (1 << 9)
+# define HWCAP2_SVEF32MM    (1 << 10)
+# define HWCAP2_SVEF64MM    (1 << 11)
+# define HWCAP2_SVEBF16     (1 << 12)
+# define HWCAP2_I8MM        (1 << 13)
+# define HWCAP2_BF16        (1 << 14)
+# define HWCAP2_SME         (1 << 23)
+# define HWCAP2_SME_I16I64  (1 << 24)
+# define HWCAP2_SME_F64F64  (1 << 25)
+# define HWCAP2_SME_FA64    (1 << 30)
+# define HWCAP2_EBF16       (1UL << 32)
+# define HWCAP2_SVE_EBF16   (1UL << 33)
+# define HWCAP2_SVE2P1      (1UL << 36)
+# define HWCAP2_SME2        (1UL << 37)
+# define HWCAP2_SME2P1      (1UL << 38)
+# define HWCAP2_SME_F16F16  (1UL << 42)
+# define HWCAP2_SME_B16B16  (1UL << 41)
+# define HWCAP2_SVE_B16B16  (1UL << 45)
+# define HWCAP2_SME_LUTV2   (1UL << 57)
+# define HWCAP2_SME_F8F16   (1UL << 58)
+# define HWCAP2_SME_F8F32   (1UL << 59)
+# define HWCAP2_SME_SF8FMA  (1UL << 60)
+# define HWCAP2_SME_SF8DP4  (1UL << 61)
+# define HWCAP2_SME_SF8DP2  (1UL << 62)
+#endif
+
 #include "ntstatus.h"
-#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winternl.h"
 #include "ddk/wdm.h"
@@ -245,19 +304,32 @@ enum smbios_type
 #define FIRM 0x4649524D
 #define RSMB 0x52534D42
 
+ULONG cpu_count = 1;
+
 static char cpu_name[49];
 static char cpu_vendor[13];
 static USHORT cpu_level, cpu_revision;
 static ULONGLONG cpu_id;
+static ULONGLONG cpu_features_bitmap[2];
 static ULONG *performance_cores;
 static unsigned int performance_cores_capacity = 0;
 static SYSTEM_LOGICAL_PROCESSOR_INFORMATION *logical_proc_info;
 static unsigned int logical_proc_info_len, logical_proc_info_alloc_len;
 static SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *logical_proc_info_ex;
 static unsigned int logical_proc_info_ex_size, logical_proc_info_ex_alloc_size;
+static SYSTEM_NUMA_INFORMATION numa_info;
 static ULONG_PTR system_cpu_mask;
 
 static pthread_mutex_t timezone_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static const char default_tzinfo_dir[] = "/usr/share/zoneinfo";
+static const WCHAR Time_ZonesW[] = { '\\','R','e','g','i','s','t','r','y','\\',
+    'M','a','c','h','i','n','e','\\',
+    'S','o','f','t','w','a','r','e','\\',
+    'M','i','c','r','o','s','o','f','t','\\',
+    'W','i','n','d','o','w','s',' ','N','T','\\',
+    'C','u','r','r','e','n','t','V','e','r','s','i','o','n','\\',
+    'T','i','m','e',' ','Z','o','n','e','s',0 };
 
 /*******************************************************************************
  * Architecture specific feature detection for CPUs
@@ -436,7 +508,6 @@ static void init_xstate_features( XSTATE_CONFIGURATION *xstate )
     TRACE( "XSAVE details %#x, %#x, %#x, %#x.\n", regs[0], regs[1], regs[2], regs[3] );
     supported_mask = ((ULONG64)regs[3] << 32) | regs[0];
     supported_mask &= do_xgetbv(0) & supported_features;
-    if (!(supported_mask >> 2)) return;
 
     xstate->EnabledFeatures = (1 << XSTATE_LEGACY_FLOATING_POINT) | (1 << XSTATE_LEGACY_SSE) | supported_mask;
     xstate->EnabledVolatileFeatures = xstate->EnabledFeatures;
@@ -469,7 +540,8 @@ static void init_xstate_features( XSTATE_CONFIGURATION *xstate )
                xstate->Features[i].Offset, xstate->Features[i].Size, !!(regs[2] & 2) );
     }
 
-    xstate->Size = xstate->CompactionEnabled ? off : xstate->Features[i - 1].Offset + xstate->Features[i - 1].Size;
+    xstate->Size = xstate->CompactionEnabled ? off :
+           offsetof( XSAVE_FORMAT, XmmRegisters ) + xstate->Features[i - 1].Offset + xstate->Features[i - 1].Size;
     TRACE( "xstate size %x, compacted %d, optimized %d.\n",
            xstate->Size, xstate->CompactionEnabled, xstate->OptimizedSave );
 }
@@ -509,7 +581,8 @@ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
         features[PF_ERMS_AVAILABLE]                 = !!(regs[1] & (1 << 9));
         features[PF_AVX512F_INSTRUCTIONS_AVAILABLE] = !!(regs[1] & (1 << 16));
         features[PF_RDPID_INSTRUCTION_AVAILABLE]    = !!(regs[2] & (1 << 22));
-#if defined(__linux__) && defined(AT_HWCAP2)
+        features[PF_MOVDIR64B_INSTRUCTION_AVAILABLE]= !!(regs[2] & (1 << 28));
+#if defined(__linux__)
         features[PF_RDWRFSGSBASE_AVAILABLE] &= !!(getauxval( AT_HWCAP2 ) & 2);
 #endif
     }
@@ -525,24 +598,73 @@ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
         features[PF_3DNOW_INSTRUCTIONS_AVAILABLE]   = !!(regs[3] & (1u << 31));
     }
 
-    if (features[PF_AVX_INSTRUCTIONS_AVAILABLE] && features[PF_XSAVE_ENABLED])
+    if (features[PF_XSAVE_ENABLED])
         init_xstate_features( &data->XState );
 }
 
 #elif defined(__arm__) || defined(__aarch64__)
 
-static int has_feature( const char *line, const char *feat )
+#if defined(AT_HWCAP)
+static BOOLEAN has_capability( int hwcap, unsigned long hwcap_bit )
 {
-    size_t len = strlen(feat);
-
-    while (*line)
+    unsigned long type;
+    switch (hwcap)
     {
-        while (*line == ' ' || *line == '\t') line++;
-        if (!strncmp( line, feat, len ) && (!line[len] || isspace(line[len]))) return 1;
-        while (*line && *line != ' ' && *line != '\t') line++;
+    case 1: type = AT_HWCAP;  break;
+    case 2: type = AT_HWCAP2; break;
+    default: return FALSE;
     }
-    return 0;
+    return !!(getauxval( type ) & hwcap_bit);
 }
+
+#define HAS_FEATURE(hwcap, hwcap_bit, ...) has_capability( hwcap, hwcap_bit )
+#elif defined(__APPLE__)
+static BOOLEAN has_feature( const char *feature )
+{
+    char buf[200];
+    int val;
+    size_t size = sizeof(val);
+
+    snprintf( buf, sizeof(buf), "hw.optional.arm.%s", feature );
+    if (!sysctlbyname( buf, &val, &size, NULL, 0 ))
+        return !!val;
+    return FALSE;
+}
+
+static BOOLEAN has_features( int dummy, ... )
+{
+    BOOLEAN ret = TRUE;
+    const char *feature;
+    va_list args;
+
+    va_start( args, dummy );
+
+    while ((feature = va_arg( args, const char * )))
+    {
+        if (has_feature( feature ))
+            continue;
+
+        ret = FALSE;
+        break;
+    }
+
+    va_end( args );
+    return ret;
+}
+#define HAS_FEATURE(hwcap, hwcap_bit, ...) has_features( 0, __VA_ARGS__, NULL )
+#else
+#define HAS_FEATURE(hwcap, hwcap_bit, ...) 0
+#endif
+
+#ifdef __aarch64__
+static void set_feature_bitmap( ULONG flag, BOOLEAN enabled )
+{
+    assert( flag >= PROCESSOR_FEATURE_MAX );
+    if (!enabled) return;
+    flag -= PROCESSOR_FEATURE_MAX;
+    cpu_features_bitmap[flag / 64] |= 1ull << (flag % 64);
+}
+#endif
 
 static void init_cpu_model(void)
 {
@@ -572,6 +694,13 @@ static void init_cpu_model(void)
         }
         fclose( f );
     }
+#elif defined(__APPLE__)
+    size_t size = sizeof(cpu_name);
+
+    if (sysctlbyname( "machdep.cpu.brand_string", cpu_name, &size, NULL, 0 ))
+        cpu_name[sizeof(cpu_name) - 1] = '\0';
+
+    implementer = 0x61;
 #endif
     cpu_level = part;
     cpu_revision = (variant << 8) | revision;
@@ -587,9 +716,42 @@ static void init_cpu_model(void)
     case 0x51: strcpy( cpu_vendor, "Qualcomm" ); break;
     case 0x53: strcpy( cpu_vendor, "Samsung" ); break;
     case 0x56: strcpy( cpu_vendor, "Marvell" ); break;
+    case 0x61: strcpy( cpu_vendor, "Apple" ); break;
     case 0x66: strcpy( cpu_vendor, "Faraday" ); break;
     case 0x69: strcpy( cpu_vendor, "Intel" ); break;
     }
+
+#ifdef __aarch64__
+    set_feature_bitmap( PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE,      HAS_FEATURE( 1, HWCAP_SHA3, "FEAT_SHA3" ) );
+    set_feature_bitmap( PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE,    HAS_FEATURE( 1, HWCAP_SHA512, "FEAT_SHA512" ) );
+    set_feature_bitmap( PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE,  HAS_FEATURE( 2, HWCAP2_I8MM, "FEAT_I8MM" ) );
+    set_feature_bitmap( PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE,  HAS_FEATURE( 1, HWCAP_FPHP, "FEAT_FP16" ) );
+    set_feature_bitmap( PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE,  HAS_FEATURE( 2, HWCAP2_BF16, "FEAT_BF16" ) );
+    set_feature_bitmap( PF_ARM_V86_EBF16_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_EBF16, "FEAT_EBF16" ) );
+    set_feature_bitmap( PF_ARM_SME_INSTRUCTIONS_AVAILABLE,       HAS_FEATURE( 2, HWCAP2_SME, "FEAT_SME" ) );
+    set_feature_bitmap( PF_ARM_SME2_INSTRUCTIONS_AVAILABLE,      HAS_FEATURE( 2, HWCAP2_SME2, "FEAT_SME2" ) );
+    set_feature_bitmap( PF_ARM_SME2_1_INSTRUCTIONS_AVAILABLE,    HAS_FEATURE( 2, HWCAP2_SME2P1, "FEAT_SME2p1" ) );
+    set_feature_bitmap( PF_ARM_SME2_2_INSTRUCTIONS_AVAILABLE,    HAS_FEATURE( 1, HWCAP_SME2P2, "FEAT_SME2p2" ) );
+    set_feature_bitmap( PF_ARM_SME_AES_INSTRUCTIONS_AVAILABLE,   HAS_FEATURE( 1, HWCAP_SME_AES, "FEAT_SSVE_AES" ) );
+    set_feature_bitmap( PF_ARM_SME_SBITPERM_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 1, HWCAP_SME_SBITPERM, "FEAT_SSVE_BitPerm" ) );
+    /* The PF_ARM_SME_SF8MM4_INSTRUCTIONS_AVAILABLE and
+     * PF_ARM_SME_SF8MM8_INSTRUCTIONS_AVAILABLE flags aren't exposed by
+     * the Linux kernel, see
+     * https://lists.infradead.org/pipermail/linux-arm-kernel/2025-January/991187.html */
+    set_feature_bitmap( PF_ARM_SME_SF8MM4_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 0, 0, "FEAT_SSVE_F8F16MM" ) );
+    set_feature_bitmap( PF_ARM_SME_SF8MM8_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 0, 0, "FEAT_SSVE_F8F32MM" ) );
+    set_feature_bitmap( PF_ARM_SME_SF8DP2_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_SF8DP2, "FEAT_SSVE_FP8DOT2" ) );
+    set_feature_bitmap( PF_ARM_SME_SF8DP4_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_SF8DP4, "FEAT_SSVE_FP8DOT4" ) );
+    set_feature_bitmap( PF_ARM_SME_SF8FMA_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_SF8FMA, "FEAT_SSVE_FP8FMA" ) );
+    set_feature_bitmap( PF_ARM_SME_F8F32_INSTRUCTIONS_AVAILABLE,  HAS_FEATURE( 2, HWCAP2_SME_F8F32, "FEAT_SME_F8F32" ) );
+    set_feature_bitmap( PF_ARM_SME_F8F16_INSTRUCTIONS_AVAILABLE,  HAS_FEATURE( 2, HWCAP2_SME_F8F16, "FEAT_SME_F8F16" ) );
+    set_feature_bitmap( PF_ARM_SME_F16F16_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_F16F16, "FEAT_SME_F16F16" ) );
+    set_feature_bitmap( PF_ARM_SME_B16B16_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_B16B16, "FEAT_SME_B16B16" ) );
+    set_feature_bitmap( PF_ARM_SME_F64F64_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_F64F64, "FEAT_SME_F64F64" ) );
+    set_feature_bitmap( PF_ARM_SME_I16I64_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_I16I64, "FEAT_SME_I16I64" ) );
+    set_feature_bitmap( PF_ARM_SME_LUTv2_INSTRUCTIONS_AVAILABLE,  HAS_FEATURE( 2, HWCAP2_SME_LUTV2, "FEAT_SME_LUTv2" ) );
+    set_feature_bitmap( PF_ARM_SME_FA64_INSTRUCTIONS_AVAILABLE,   HAS_FEATURE( 2, HWCAP2_SME_FA64, "FEAT_SME_FA64" ) );
+#endif
 }
 
 static ULONGLONG get_cpu_features(void)
@@ -599,85 +761,84 @@ static ULONGLONG get_cpu_features(void)
 
 void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
 {
-    BOOLEAN *features = data->ProcessorFeatures;
-
-#ifdef linux
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    if (f)
-    {
-        char *s, *value, line[512];
-        while (fgets( line, sizeof(line), f ))
-        {
-            /* NOTE: the ':' is the only character we can rely on */
-            if (!(value = strchr(line,':'))) continue;
-            /* terminate the valuename */
-            s = value - 1;
-            while ((s >= line) && (*s == ' ' || *s == '\t')) s--;
-            s[1] = 0;
-            value++;
-            if ((s = strchr( value, '\n' ))) *s = 0;
-            if (strcmp( line, "Features" )) continue;
-            features[PF_ARM_VFP_32_REGISTERS_AVAILABLE]          = has_feature( value, "vfpv3" );
-            features[PF_ARM_NEON_INSTRUCTIONS_AVAILABLE]         = has_feature( value, "neon" );
-            features[PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE]        = has_feature( value, "idivt" );
-            if (native_machine == IMAGE_FILE_MACHINE_ARMNT) break;
-            features[PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE]     = has_feature( value, "crc32" );
-            features[PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE]    = has_feature( value, "aes" );
-            features[PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE]   = has_feature( value, "atomics" );
-            features[PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE]       = has_feature( value, "asimddp" );
-            features[PF_ARM_V83_JSCVT_INSTRUCTIONS_AVAILABLE]    = has_feature( value, "jscvt" );
-            features[PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE]    = has_feature( value, "lrcpc" );
-            features[PF_ARM_SVE_INSTRUCTIONS_AVAILABLE]          = has_feature( value, "sve" );
-            features[PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE]         = has_feature( value, "sve2" );
-            features[PF_ARM_SVE2_1_INSTRUCTIONS_AVAILABLE]       = has_feature( value, "sve2p1" );
-            features[PF_ARM_SVE_AES_INSTRUCTIONS_AVAILABLE]      = has_feature( value, "sveaes" );
-            features[PF_ARM_SVE_PMULL128_INSTRUCTIONS_AVAILABLE] = has_feature( value, "svepmull" );
-            features[PF_ARM_SVE_BITPERM_INSTRUCTIONS_AVAILABLE]  = has_feature( value, "svebitperm" );
-            features[PF_ARM_SVE_BF16_INSTRUCTIONS_AVAILABLE]     = has_feature( value, "svebf16" );
-            features[PF_ARM_SVE_EBF16_INSTRUCTIONS_AVAILABLE]    = has_feature( value, "sveebf16" );
-            features[PF_ARM_SVE_B16B16_INSTRUCTIONS_AVAILABLE]   = has_feature( value, "sveb16b16" );
-            features[PF_ARM_SVE_SHA3_INSTRUCTIONS_AVAILABLE]     = has_feature( value, "svesha3" );
-            features[PF_ARM_SVE_SM4_INSTRUCTIONS_AVAILABLE]      = has_feature( value, "svesm4" );
-            features[PF_ARM_SVE_I8MM_INSTRUCTIONS_AVAILABLE]     = has_feature( value, "svei8mm" );
-            features[PF_ARM_SVE_F32MM_INSTRUCTIONS_AVAILABLE]    = has_feature( value, "svef32mm" );
-            features[PF_ARM_SVE_F64MM_INSTRUCTIONS_AVAILABLE]    = has_feature( value, "svef64mm" );
-            break;
-        }
-        fclose( f );
-    }
-#endif
+    BOOLEAN *features = data->ProcessorFeatures, have_x86 = FALSE;
 
     features[PF_FASTFAIL_AVAILABLE]      = TRUE;
     features[PF_COMPARE_EXCHANGE_DOUBLE] = TRUE;
 
-    if (native_machine == IMAGE_FILE_MACHINE_ARMNT) return;
-
-    features[PF_ARM_V8_INSTRUCTIONS_AVAILABLE] = TRUE;
-    features[PF_NX_ENABLED]                    = TRUE;
+#ifdef __arm__
+    features[PF_ARM_VFP_32_REGISTERS_AVAILABLE]          = HAS_FEATURE( 1, HWCAP_VFPv3 );
+    features[PF_ARM_NEON_INSTRUCTIONS_AVAILABLE]         = HAS_FEATURE( 1, HWCAP_NEON );
+    features[PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE]        = HAS_FEATURE( 1, HWCAP_IDIVT );
+#else
+    features[PF_ARM_VFP_32_REGISTERS_AVAILABLE]          = TRUE;
+    features[PF_ARM_NEON_INSTRUCTIONS_AVAILABLE]         = TRUE;
+    features[PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE]        = TRUE;
+    features[PF_ARM_64BIT_LOADSTORE_ATOMIC]              = TRUE;
+    features[PF_ARM_FMAC_INSTRUCTIONS_AVAILABLE]         = TRUE;
+    features[PF_ARM_V8_INSTRUCTIONS_AVAILABLE]           = TRUE;
+    features[PF_NX_ENABLED]                              = TRUE;
+    features[PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 1, HWCAP_AES, "FEAT_AES" );
+    features[PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE]     = HAS_FEATURE( 1, HWCAP_CRC32, "FEAT_CRC32" );
+    features[PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE]   = HAS_FEATURE( 1, HWCAP_ATOMICS, "FEAT_LSE" );
+    features[PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE]       = HAS_FEATURE( 1, HWCAP_ASIMDDP, "FEAT_DotProd" );
+    features[PF_ARM_V83_JSCVT_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 1, HWCAP_JSCVT, "FEAT_JSCVT" );
+    features[PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 1, HWCAP_LRCPC, "FEAT_LRCPC" );
+    features[PF_ARM_SVE_INSTRUCTIONS_AVAILABLE]          = HAS_FEATURE( 1, HWCAP_SVE, "FEAT_SVE" );
+    features[PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE]         = HAS_FEATURE( 2, HWCAP2_SVE2, "FEAT_SVE2" );
+    features[PF_ARM_SVE2_1_INSTRUCTIONS_AVAILABLE]       = HAS_FEATURE( 2, HWCAP2_SVE2P1, "FEAT_SVE2p1" );
+    features[PF_ARM_SVE_AES_INSTRUCTIONS_AVAILABLE]      = HAS_FEATURE( 2, HWCAP2_SVEAES, "FEAT_SVE_AES" );
+    features[PF_ARM_SVE_PMULL128_INSTRUCTIONS_AVAILABLE] = HAS_FEATURE( 2, HWCAP2_SVEPMULL, "FEAT_SVE_PMULL128" );
+    features[PF_ARM_SVE_BITPERM_INSTRUCTIONS_AVAILABLE]  = HAS_FEATURE( 2, HWCAP2_SVEBITPERM, "FEAT_SVE_BitPerm" );
+    features[PF_ARM_SVE_BF16_INSTRUCTIONS_AVAILABLE]     = HAS_FEATURE( 2, HWCAP2_SVEBF16, "FEAT_SVE", "FEAT_BF16" );
+    features[PF_ARM_SVE_EBF16_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 2, HWCAP2_SVE_EBF16, "FEAT_SVE", "FEAT_EBF16" );
+    features[PF_ARM_SVE_B16B16_INSTRUCTIONS_AVAILABLE]   = HAS_FEATURE( 2, HWCAP2_SVE_B16B16, "FEAT_SVE_B16B16" );
+    features[PF_ARM_SVE_SHA3_INSTRUCTIONS_AVAILABLE]     = HAS_FEATURE( 2, HWCAP2_SVESHA3, "FEAT_SVE_SHA3" );
+    features[PF_ARM_SVE_SM4_INSTRUCTIONS_AVAILABLE]      = HAS_FEATURE( 2, HWCAP2_SVESM4, "FEAT_SVE_SM4" );
+    features[PF_ARM_SVE_I8MM_INSTRUCTIONS_AVAILABLE]     = HAS_FEATURE( 2, HWCAP2_SVEI8MM, "FEAT_SVE", "FEAT_I8MM" );
+    features[PF_ARM_SVE_F32MM_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 2, HWCAP2_SVEF32MM, "FEAT_F32MM" );
+    features[PF_ARM_SVE_F64MM_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 2, HWCAP2_SVEF64MM, "FEAT_F64MM" );
+    features[PF_ARM_LSE2_AVAILABLE]                      = HAS_FEATURE( 1, HWCAP_USCAT, "FEAT_LSE2" );
 
     /* add features for other architectures supported by wow64 */
     for (unsigned int i = 0; i < supported_machines_count; i++)
     {
         switch (supported_machines[i])
         {
-        case IMAGE_FILE_MACHINE_ARMNT:
-            features[PF_ARM_VFP_32_REGISTERS_AVAILABLE]   = TRUE;
-            features[PF_ARM_NEON_INSTRUCTIONS_AVAILABLE]  = TRUE;
-            features[PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE] = TRUE;
-            break;
         case IMAGE_FILE_MACHINE_I386:
-            features[PF_MMX_INSTRUCTIONS_AVAILABLE]    = TRUE;
-            features[PF_XMMI_INSTRUCTIONS_AVAILABLE]   = TRUE;
-            features[PF_RDTSC_INSTRUCTION_AVAILABLE]   = TRUE;
-            features[PF_XMMI64_INSTRUCTIONS_AVAILABLE] = TRUE;
-            features[PF_SSE3_INSTRUCTIONS_AVAILABLE]   = TRUE;
-            features[PF_COMPARE_EXCHANGE128]           = TRUE;
-            features[PF_RDTSCP_INSTRUCTION_AVAILABLE]  = TRUE;
-            features[PF_SSSE3_INSTRUCTIONS_AVAILABLE]  = TRUE;
-            features[PF_SSE4_1_INSTRUCTIONS_AVAILABLE] = TRUE;
-            features[PF_SSE4_2_INSTRUCTIONS_AVAILABLE] = TRUE;
+        case IMAGE_FILE_MACHINE_AMD64:
+            have_x86 = TRUE;
             break;
         }
+    }
+#endif
+
+    if (have_x86)
+    {
+        XSTATE_CONFIGURATION *xstate_config = &data->XState;
+
+        features[PF_MMX_INSTRUCTIONS_AVAILABLE]    = TRUE;
+        features[PF_XMMI_INSTRUCTIONS_AVAILABLE]   = TRUE;
+        features[PF_RDTSC_INSTRUCTION_AVAILABLE]   = TRUE;
+        features[PF_XMMI64_INSTRUCTIONS_AVAILABLE] = TRUE;
+        features[PF_SSE3_INSTRUCTIONS_AVAILABLE]   = TRUE;
+        features[PF_COMPARE_EXCHANGE128]           = TRUE;
+        features[PF_XSAVE_ENABLED]                 = TRUE;
+        features[PF_RDTSCP_INSTRUCTION_AVAILABLE]  = TRUE;
+        features[PF_SSSE3_INSTRUCTIONS_AVAILABLE]  = TRUE;
+        features[PF_SSE4_1_INSTRUCTIONS_AVAILABLE] = TRUE;
+        features[PF_SSE4_2_INSTRUCTIONS_AVAILABLE] = TRUE;
+        features[PF_AVX_INSTRUCTIONS_AVAILABLE]    = TRUE;
+        features[PF_AVX2_INSTRUCTIONS_AVAILABLE]   = TRUE;
+
+        xstate_config->EnabledFeatures = xstate_config->EnabledVolatileFeatures = XSTATE_MASK_LEGACY | XSTATE_MASK_AVX;
+        xstate_config->Features[XSTATE_LEGACY_FLOATING_POINT].Offset = 0;
+        xstate_config->Features[XSTATE_LEGACY_FLOATING_POINT].Size   = 10 * sizeof(M128A);
+        xstate_config->Features[XSTATE_LEGACY_SSE].Offset = 10 * sizeof(M128A);
+        xstate_config->Features[XSTATE_LEGACY_SSE].Size   = 16 * sizeof(M128A);
+        xstate_config->Features[XSTATE_AVX].Offset = sizeof(XSAVE_AREA);
+        xstate_config->Features[XSTATE_AVX].Size   = sizeof(YMMCONTEXT);
+        xstate_config->Size = xstate_config->AllFeatureSize = sizeof(XSAVE_FORMAT) + sizeof(XSTATE);
     }
 }
 
@@ -1049,7 +1210,7 @@ static NTSTATUS create_logical_proc_info(void)
             unsigned int phys_core = 0;
             ULONG_PTR thread_mask = 0;
 
-            if (i > 8 * sizeof(ULONG_PTR)) break;
+            if (i >= 8 * sizeof(ULONG_PTR)) break;
 
             snprintf(name, sizeof(name), core_info, i, "physical_package_id");
             f = fopen(name, "r");
@@ -1218,7 +1379,7 @@ static NTSTATUS create_logical_proc_info(void)
     size_t size;
     unsigned int p, i, j, k;
 
-    lcpu_no = peb->NumberOfProcessors;
+    lcpu_no = cpu_count;
 
     size = sizeof(pkgs_no);
     if (sysctlbyname("hw.packages", &pkgs_no, &size, NULL, 0))
@@ -1339,6 +1500,138 @@ static NTSTATUS create_logical_proc_info(void)
     return STATUS_SUCCESS;
 }
 
+#elif defined(HAVE_LIBHWLOC)
+
+static NTSTATUS add_hwloc_cache(hwloc_obj_t obj, int level)
+{
+    CACHE_DESCRIPTOR cache;
+
+    memset(&cache, 0, sizeof(cache));
+    cache.Level = level;
+    if (obj->attr)
+    {
+        cache.Associativity = obj->attr->cache.associativity;
+        cache.LineSize = obj->attr->cache.linesize;
+        cache.Size = obj->attr->cache.size;
+        switch (obj->attr->cache.type)
+        {
+        case HWLOC_OBJ_CACHE_UNIFIED:
+            cache.Type = CacheUnified;
+            break;
+        case HWLOC_OBJ_CACHE_DATA:
+            cache.Type = CacheData;
+            break;
+        case HWLOC_OBJ_CACHE_INSTRUCTION:
+            cache.Type = CacheInstruction;
+            break;
+        default:
+            break;
+        }
+    }
+    if (!logical_proc_info_add_cache(hwloc_bitmap_to_ulong(obj->cpuset), &cache))
+        return STATUS_NO_MEMORY;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS add_hwloc_numa_nodes(hwloc_topology_t topology)
+{
+    hwloc_obj_t obj;
+
+    for (obj = hwloc_get_obj_by_type(topology, HWLOC_OBJ_NUMANODE, 0); obj != NULL; obj = obj->next_cousin)
+    {
+        if (!logical_proc_info_add_numa_node(hwloc_bitmap_to_ulong(obj->cpuset), obj->logical_index))
+            return STATUS_NO_MEMORY;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS traverse_hwloc_topology(hwloc_obj_t obj)
+{
+    int i;
+    NTSTATUS nt_status = STATUS_SUCCESS;
+
+    switch (obj->type)
+    {
+    case HWLOC_OBJ_PACKAGE:
+        if (!logical_proc_info_add_by_id(RelationProcessorPackage, obj->logical_index, hwloc_bitmap_to_ulong(obj->cpuset)))
+            return STATUS_NO_MEMORY;
+        break;
+    case HWLOC_OBJ_CORE:
+        if (!logical_proc_info_add_by_id(RelationProcessorCore, obj->logical_index, hwloc_bitmap_to_ulong(obj->cpuset)))
+            return STATUS_NO_MEMORY;
+        break;
+    case HWLOC_OBJ_L1CACHE:
+    case HWLOC_OBJ_L1ICACHE:
+        nt_status = add_hwloc_cache(obj, 1);
+        break;
+    case HWLOC_OBJ_L2CACHE:
+    case HWLOC_OBJ_L2ICACHE:
+        nt_status = add_hwloc_cache(obj, 2);
+        break;
+    case HWLOC_OBJ_L3CACHE:
+    case HWLOC_OBJ_L3ICACHE:
+        nt_status = add_hwloc_cache(obj, 3);
+        break;
+    case HWLOC_OBJ_L4CACHE:
+        nt_status = add_hwloc_cache(obj, 4);
+        break;
+    case HWLOC_OBJ_L5CACHE:
+        nt_status = add_hwloc_cache(obj, 5);
+        break;
+    default:
+        break;
+    }
+
+    for (i = 0; i < obj->arity && nt_status == STATUS_SUCCESS; i++)
+        nt_status = traverse_hwloc_topology(obj->children[i]);
+    return nt_status;
+}
+
+static NTSTATUS create_logical_proc_info(void)
+{
+    NTSTATUS nt_status = STATUS_SUCCESS;
+    int ret;
+    hwloc_topology_t topology;
+    hwloc_obj_t root_obj;
+
+    ret = hwloc_topology_init(&topology);
+    if (ret != 0)
+        return STATUS_NO_MEMORY;
+
+    hwloc_topology_set_icache_types_filter(topology, HWLOC_TYPE_FILTER_KEEP_ALL);
+    ret = hwloc_topology_load(topology);
+    if (ret != 0)
+    {
+        nt_status = STATUS_NO_MEMORY;
+        goto end;
+    }
+
+    root_obj = hwloc_get_root_obj(topology);
+    if (root_obj == NULL)
+    {
+        nt_status = STATUS_NO_MEMORY;
+        goto end;
+    }
+
+    nt_status = traverse_hwloc_topology(root_obj);
+    if (nt_status != STATUS_SUCCESS)
+        goto end;
+
+    nt_status = add_hwloc_numa_nodes(topology);
+    if (nt_status != STATUS_SUCCESS)
+        goto end;
+
+    if (!logical_proc_info_add_group(hwloc_get_nbobjs_by_type(topology, HWLOC_OBJ_PU), hwloc_bitmap_to_ulong(root_obj->cpuset)))
+    {
+        nt_status = STATUS_NO_MEMORY;
+        goto end;
+    }
+
+end:
+    hwloc_topology_destroy(topology);
+    return nt_status;
+}
+
 #else
 
 static NTSTATUS create_logical_proc_info(void)
@@ -1381,6 +1674,8 @@ static pthread_once_t logical_proc_init_once = PTHREAD_ONCE_INIT;
 
 static void init_logical_proc_info(void)
 {
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *p;
+    unsigned numa_node_count = 0;
     NTSTATUS status;
 
     if ((status = create_logical_proc_info()))
@@ -1402,6 +1697,59 @@ static void init_logical_proc_info(void)
         logical_proc_info_ex_alloc_size = logical_proc_info_ex_size;
     }
     init_tsc_frequency();
+
+    if (logical_proc_info_ex)
+    {
+        p = logical_proc_info_ex;
+        while ((char *)p - (char *)logical_proc_info_ex < logical_proc_info_ex_size)
+        {
+            if (p->Relationship == RelationNumaNode || p->Relationship == RelationNumaNodeEx)
+            {
+                numa_info.ActiveProcessorsGroupAffinity[p->NumaNode.NodeNumber] = p->NumaNode.GroupMask;
+                ++numa_node_count;
+            }
+            p = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)((char *)p + p->Size);
+        }
+    }
+    if (!numa_node_count)
+    {
+        numa_node_count = 1;
+        numa_info.ActiveProcessorsGroupAffinity[0].Group = 0;
+        numa_info.ActiveProcessorsGroupAffinity[0].Mask = system_cpu_mask;
+    }
+    numa_info.HighestNodeNumber = numa_node_count - 1;
+}
+
+static void read_dev_urandom( void *buf, ULONG len )
+{
+    int fd = open( "/dev/urandom", O_RDONLY );
+    if (fd != -1)
+    {
+        int ret;
+        do
+        {
+            ret = read( fd, buf, len );
+        }
+        while (ret == -1 && errno == EINTR);
+        close( fd );
+    }
+    else WARN( "can't open /dev/urandom\n" );
+}
+
+void get_random( void *buf, ULONG len )
+{
+#ifdef HAVE_GETRANDOM
+    int ret;
+    do
+    {
+        ret = getrandom( buf, len, 0 );
+    }
+    while (ret == -1 && errno == EINTR);
+
+    if (ret == -1 && errno == ENOSYS) read_dev_urandom( buf, len );
+#else
+    read_dev_urandom( buf, len );
+#endif
 }
 
 /******************************************************************
@@ -1415,27 +1763,20 @@ void init_cpu_info(void)
 
 #ifdef _SC_NPROCESSORS_ONLN
     num = sysconf(_SC_NPROCESSORS_ONLN);
-    if (num < 1)
-    {
-        num = 1;
-        WARN("Failed to detect the number of processors.\n");
-    }
+    if (num >= 1) cpu_count = num;
+    else WARN("Failed to detect the number of processors.\n");
 #elif defined(CTL_HW) && defined(HW_NCPU)
     int mib[2];
     size_t len = sizeof(num);
     mib[0] = CTL_HW;
     mib[1] = HW_NCPU;
-    if (sysctl(mib, 2, &num, &len, NULL, 0) != 0)
-    {
-        num = 1;
-        WARN("Failed to detect the number of processors.\n");
-    }
+    if (!sysctl(mib, 2, &num, &len, NULL, 0)) cpu_count = num;
+    else WARN("Failed to detect the number of processors.\n");
 #else
-    num = 1;
     FIXME("Detecting the number of processors is not supported.\n");
 #endif
-    peb->NumberOfProcessors = num;
     init_cpu_model();
+    get_random( &process_cookie, sizeof(process_cookie) );
 }
 
 static SYSTEM_CPU_INFORMATION get_cpuinfo(void)
@@ -1444,7 +1785,7 @@ static SYSTEM_CPU_INFORMATION get_cpuinfo(void)
     {
         .ProcessorLevel        = cpu_level,
         .ProcessorRevision     = cpu_revision,
-        .MaximumProcessors     = peb->NumberOfProcessors,
+        .MaximumProcessors     = cpu_count,
         .ProcessorFeatureBits  = get_cpu_features(),
 #ifdef __arm__
         .ProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM,
@@ -1468,12 +1809,10 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
     const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *proc_info;
     const DWORD cpu_info_size = logical_proc_info_ex_size;
     BYTE core_index, cache_index, max_cache_level;
-    unsigned int i, j, count;
+    unsigned int i, j;
     ULONG64 cpu_mask;
 
     if (!logical_proc_info_ex) return STATUS_NOT_IMPLEMENTED;
-
-    count = peb->NumberOfProcessors;
 
     max_cache_level = 0;
     proc_info = logical_proc_info_ex;
@@ -1487,12 +1826,12 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
         proc_info = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)((BYTE *)proc_info + proc_info->Size);
     }
 
-    memset(info, 0, count * sizeof(*info));
+    memset(info, 0, cpu_count * sizeof(*info));
 
     core_index = 0;
     cache_index = 0;
     proc_info = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)logical_proc_info_ex;
-    for (i = 0; i < count; ++i)
+    for (i = 0; i < cpu_count; ++i)
     {
         info[i].Size = sizeof(*info);
         info[i].Type = CpuSetInformation;
@@ -1510,7 +1849,7 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
                 continue;
             }
             cpu_mask = proc_info->Processor.GroupMask[0].Mask;
-            for (j = 0; j < count; ++j)
+            for (j = 0; j < cpu_count; ++j)
                 if (((ULONG64)1 << j) & cpu_mask)
                 {
                     info[j].CpuSet.CoreIndex = core_index;
@@ -1523,7 +1862,7 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
             if (proc_info->Cache.Level == max_cache_level)
             {
                 cpu_mask = proc_info->Cache.GroupMask.Mask;
-                for (j = 0; j < count; ++j)
+                for (j = 0; j < cpu_count; ++j)
                     if (((ULONG64)1 << j) & cpu_mask)
                         info[j].CpuSet.LastLevelCacheIndex = cache_index;
             }
@@ -1532,7 +1871,7 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
         else if (proc_info->Relationship == RelationNumaNode)
         {
             cpu_mask = proc_info->NumaNode.GroupMask.Mask;
-            for (j = 0; j < count; ++j)
+            for (j = 0; j < cpu_count; ++j)
                 if (((ULONG64)1 << j) & cpu_mask)
                     info[j].CpuSet.NumaNodeIndex = proc_info->NumaNode.NodeNumber;
         }
@@ -1726,8 +2065,6 @@ static WORD append_smbios_boot_info( struct smbios_buffer *buf )
 #ifdef __aarch64__
 #ifdef linux
 
-#include <asm/hwcap.h>
-
 static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs,
                                      WORD logical_thread_id )
 {
@@ -1786,7 +2123,7 @@ static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs
 
 #else
 
-static DWORD get_core_id_regs_arm64( struct smbios_wine_core_id_regs_arm64 *core_id_regs,
+static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs,
                                      WORD logical_thread_id )
 {
     FIXME("stub\n");
@@ -2275,12 +2612,7 @@ static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
 
         count = HOST_CPU_LOAD_INFO_COUNT;
         if (host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&load_info, &count) == KERN_SUCCESS)
-        {
-            /* Believe it or not, based on my reading of XNU source, this is
-             * already in the units we want (100 ns).
-             */
-            info->IdleTime.QuadPart = load_info.cpu_ticks[CPU_STATE_IDLE];
-        }
+            info->IdleTime.QuadPart = (ULONGLONG)load_info.cpu_ticks[CPU_STATE_IDLE] * 100000;
         mach_port_deallocate(mach_task_self(), host);
     }
 #else
@@ -2416,14 +2748,14 @@ static void get_cpu_idle_cycle_times( ULONG64 *times )
     unsigned long long idle;
     FILE *f;
 
-    memset( times, 0, peb->NumberOfProcessors * sizeof(*times) );
+    memset( times, 0, cpu_count * sizeof(*times) );
     if (!(f = fopen( "/proc/stat", "r" ))) return;
 
     /* skip combined cpu statistics line. */
     fgets( line, sizeof(line), f );
 
     index = 0;
-    while (fgets( line, sizeof(line), f ) && index < peb->NumberOfProcessors)
+    while (fgets( line, sizeof(line), f ) && index < cpu_count)
     {
         count = sscanf(line, "%s %*u %*u %*u %llu", name, &idle);
 
@@ -2443,7 +2775,7 @@ static void get_cpu_idle_cycle_times( ULONG64 *times )
     static int once;
 
     if (!once++) FIXME( "SystemProcessorIdleCycleTimeInformation stub.\n" );
-    memset( times, 0, peb->NumberOfProcessors * sizeof(*times) );
+    memset( times, 0, cpu_count * sizeof(*times) );
 }
 
 #endif
@@ -2469,6 +2801,7 @@ static int weekday_to_mday(int year, int day, int mon, int day_of_week)
     do
     {
         date.tm_mday++;
+        date.tm_isdst = -1;
         tmp = mktime(&date);
     } while (date.tm_wday != day_of_week || date.tm_mon != mon);
 
@@ -2481,6 +2814,7 @@ static int weekday_to_mday(int year, int day, int mon, int day_of_week)
         struct tm *tm;
 
         date.tm_mday += 7;
+        date.tm_isdst = -1;
         tmp = mktime(&date);
         tm = localtime(&tmp);
         if (tm->tm_mon != mon)
@@ -2509,7 +2843,7 @@ static BOOL match_tz_date( const RTL_SYSTEM_TIME *st, const RTL_SYSTEM_TIME *reg
 
     return (st->wDay == wDay &&
             st->wHour == reg_st->wHour &&
-            st->wMinute == reg_st->wMinute &&
+            (st->wMinute == reg_st->wMinute || (st->wMinute == 30 && !reg_st->wMinute)) &&
             st->wSecond == reg_st->wSecond &&
             st->wMilliseconds == reg_st->wMilliseconds);
 }
@@ -2520,48 +2854,6 @@ static BOOL match_tz_info( const RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi,
     return (tzi->Bias == reg_tzi->Bias &&
             match_tz_date(&tzi->StandardDate, &reg_tzi->StandardDate) &&
             match_tz_date(&tzi->DaylightDate, &reg_tzi->DaylightDate));
-}
-
-static BOOL match_past_tz_bias( time_t past_time, LONG past_bias )
-{
-    LONG bias;
-    struct tm *tm;
-    if (!past_time) return TRUE;
-
-    tm = gmtime( &past_time );
-    bias = (LONG)(mktime(tm) - past_time) / 60;
-    return bias == past_bias;
-}
-
-static BOOL match_tz_name( const char *tz_name, const RTL_DYNAMIC_TIME_ZONE_INFORMATION *reg_tzi )
-{
-    static const struct {
-        WCHAR key_name[32];
-        const char *short_name;
-        time_t past_time;
-        LONG past_bias;
-    }
-    mapping[] =
-    {
-        { {'N','o','r','t','h',' ','K','o','r','e','a',' ','S','t','a','n','d','a','r','d',' ','T','i','m','e',0 },
-          "KST", 1451606400 /* 2016-01-01 00:00:00 UTC */, -510 },
-        { {'K','o','r','e','a',' ','S','t','a','n','d','a','r','d',' ','T','i','m','e',0 },
-          "KST", 1451606400 /* 2016-01-01 00:00:00 UTC */, -540 },
-        { {'T','o','k','y','o',' ','S','t','a','n','d','a','r','d',' ','T','i','m','e',0 },
-          "JST" },
-        { {'Y','a','k','u','t','s','k',' ','S','t','a','n','d','a','r','d',' ','T','i','m','e',0 },
-          "+09" }, /* YAKST was used until tzdata 2016f */
-    };
-    unsigned int i;
-
-    if (reg_tzi->DaylightDate.wMonth) return TRUE;
-    for (i = 0; i < ARRAY_SIZE(mapping); i++)
-    {
-        if (!wcscmp( mapping[i].key_name, reg_tzi->TimeZoneKeyName ))
-            return !strcmp( mapping[i].short_name, tz_name )
-                && match_past_tz_bias( mapping[i].past_time, mapping[i].past_bias );
-    }
-    return TRUE;
 }
 
 static BOOL reg_query_value( HKEY key, LPCWSTR name, DWORD type, void *data, DWORD count )
@@ -2582,32 +2874,83 @@ static BOOL reg_query_value( HKEY key, LPCWSTR name, DWORD type, void *data, DWO
     return TRUE;
 }
 
-static void find_reg_tz_info(RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi, const char* tz_name, int year)
+static BOOL read_reg_tz_info( HANDLE key, UNICODE_STRING *zone_key_name, int year, RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
 {
     static const WCHAR stdW[] = { 'S','t','d',0 };
     static const WCHAR dltW[] = { 'D','l','t',0 };
     static const WCHAR mui_stdW[] = { 'M','U','I','_','S','t','d',0 };
     static const WCHAR mui_dltW[] = { 'M','U','I','_','D','l','t',0 };
     static const WCHAR tziW[] = { 'T','Z','I',0 };
-    static const WCHAR Time_ZonesW[] = { '\\','R','e','g','i','s','t','r','y','\\',
-        'M','a','c','h','i','n','e','\\',
-        'S','o','f','t','w','a','r','e','\\',
-        'M','i','c','r','o','s','o','f','t','\\',
-        'W','i','n','d','o','w','s',' ','N','T','\\',
-        'C','u','r','r','e','n','t','V','e','r','s','i','o','n','\\',
-        'T','i','m','e',' ','Z','o','n','e','s',0 };
     static const WCHAR Dynamic_DstW[] = { 'D','y','n','a','m','i','c',' ','D','S','T',0 };
+    HANDLE subkey, subkey_dyn;
+    OBJECT_ATTRIBUTES attr;
+    struct tz_reg_data
+    {
+        LONG bias;
+        LONG std_bias;
+        LONG dlt_bias;
+        RTL_SYSTEM_TIME std_date;
+        RTL_SYSTEM_TIME dlt_date;
+    } tz_data;
+    BOOL is_dynamic = FALSE;
+    UNICODE_STRING name;
+    BOOL ret = FALSE;
+    char buffer[16];
+    WCHAR yearW[16];
+
+    InitializeObjectAttributes( &attr, zone_key_name, 0, key, NULL );
+    if (NtOpenKey( &subkey, KEY_READ, &attr )) return FALSE;
+
+    memset( tzi, 0, sizeof(*tzi) );
+    memcpy(tzi->TimeZoneKeyName, zone_key_name->Buffer, zone_key_name->Length);
+    tzi->TimeZoneKeyName[zone_key_name->Length / sizeof(WCHAR)] = 0;
+
+    if (!reg_query_value(subkey, mui_stdW, REG_SZ, tzi->StandardName, sizeof(tzi->StandardName)) &&
+        !reg_query_value(subkey, stdW, REG_SZ, tzi->StandardName, sizeof(tzi->StandardName)))
+        goto done;
+
+    if (!reg_query_value(subkey, mui_dltW, REG_SZ, tzi->DaylightName, sizeof(tzi->DaylightName)) &&
+        !reg_query_value(subkey, dltW, REG_SZ, tzi->DaylightName, sizeof(tzi->DaylightName)))
+        goto done;
+
+    /* Check for Dynamic DST entry first */
+    name.Buffer = (WCHAR *)Dynamic_DstW;
+    name.Length = sizeof(Dynamic_DstW) - sizeof(WCHAR);
+    attr.RootDirectory = subkey;
+    attr.ObjectName = &name;
+    if (!NtOpenKey( &subkey_dyn, KEY_READ, &attr ))
+    {
+        snprintf( buffer, sizeof(buffer), "%u", year );
+        ascii_to_unicode( yearW, buffer, strlen(buffer) + 1 );
+        is_dynamic = reg_query_value( subkey_dyn, yearW, REG_BINARY, &tz_data, sizeof(tz_data) );
+        NtClose( subkey_dyn );
+    }
+    if (!is_dynamic && !reg_query_value( subkey, tziW, REG_BINARY, &tz_data, sizeof(tz_data) ))
+        goto done;
+
+    tzi->Bias = tz_data.bias;
+    tzi->StandardBias = tz_data.std_bias;
+    tzi->DaylightBias = tz_data.dlt_bias;
+    tzi->StandardDate = tz_data.std_date;
+    tzi->DaylightDate = tz_data.dlt_date;
+
+    ret = TRUE;
+
+done:
+    NtClose( subkey );
+    return ret;
+}
+
+static void find_reg_tz_info(RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi, int year)
+{
     RTL_DYNAMIC_TIME_ZONE_INFORMATION reg_tzi;
-    HANDLE key, subkey, subkey_dyn = 0;
+    HANDLE key;
     ULONG idx, len;
     OBJECT_ATTRIBUTES attr;
     UNICODE_STRING nameW;
-    WCHAR yearW[16];
     char buffer[128];
     KEY_BASIC_INFORMATION *info = (KEY_BASIC_INFORMATION *)buffer;
 
-    snprintf( buffer, sizeof(buffer), "%u", year );
-    ascii_to_unicode( yearW, buffer, strlen(buffer) + 1 );
     init_unicode_string( &nameW, Time_ZonesW );
     InitializeObjectAttributes( &attr, &nameW, 0, 0, NULL );
     if (NtOpenKey( &key, KEY_READ, &attr )) return;
@@ -2615,50 +2958,9 @@ static void find_reg_tz_info(RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi, const char*
     idx = 0;
     while (!NtEnumerateKey( key, idx++, KeyBasicInformation, buffer, sizeof(buffer), &len ))
     {
-        struct tz_reg_data
-        {
-            LONG bias;
-            LONG std_bias;
-            LONG dlt_bias;
-            RTL_SYSTEM_TIME std_date;
-            RTL_SYSTEM_TIME dlt_date;
-        } tz_data;
-        BOOL is_dynamic = FALSE;
-
         nameW.Buffer = info->Name;
         nameW.Length = info->NameLength;
-        attr.RootDirectory = key;
-        if (NtOpenKey( &subkey, KEY_READ, &attr )) continue;
-
-        memset( &reg_tzi, 0, sizeof(reg_tzi) );
-        memcpy(reg_tzi.TimeZoneKeyName, nameW.Buffer, nameW.Length);
-        reg_tzi.TimeZoneKeyName[nameW.Length/sizeof(WCHAR)] = 0;
-
-        if (!reg_query_value(subkey, mui_stdW, REG_SZ, reg_tzi.StandardName, sizeof(reg_tzi.StandardName)) &&
-            !reg_query_value(subkey, stdW, REG_SZ, reg_tzi.StandardName, sizeof(reg_tzi.StandardName)))
-            goto next;
-
-        if (!reg_query_value(subkey, mui_dltW, REG_SZ, reg_tzi.DaylightName, sizeof(reg_tzi.DaylightName)) &&
-            !reg_query_value(subkey, dltW, REG_SZ, reg_tzi.DaylightName, sizeof(reg_tzi.DaylightName)))
-            goto next;
-
-        /* Check for Dynamic DST entry first */
-        nameW.Buffer = (WCHAR *)Dynamic_DstW;
-        nameW.Length = sizeof(Dynamic_DstW) - sizeof(WCHAR);
-        attr.RootDirectory = subkey;
-        if (!NtOpenKey( &subkey_dyn, KEY_READ, &attr ))
-        {
-            is_dynamic = reg_query_value( subkey_dyn, yearW, REG_BINARY, &tz_data, sizeof(tz_data) );
-            NtClose( subkey_dyn );
-        }
-        if (!is_dynamic && !reg_query_value( subkey, tziW, REG_BINARY, &tz_data, sizeof(tz_data) ))
-            goto next;
-
-        reg_tzi.Bias = tz_data.bias;
-        reg_tzi.StandardBias = tz_data.std_bias;
-        reg_tzi.DaylightBias = tz_data.dlt_bias;
-        reg_tzi.StandardDate = tz_data.std_date;
-        reg_tzi.DaylightDate = tz_data.dlt_date;
+        if (!read_reg_tz_info( key, &nameW, year, &reg_tzi )) continue;
 
         TRACE("%s: bias %d\n", debugstr_us(&nameW), reg_tzi.Bias);
         TRACE("std (d/m/y): %u/%02u/%04u day of week %u %u:%02u:%02u.%03u bias %d\n",
@@ -2674,23 +2976,20 @@ static void find_reg_tz_info(RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi, const char*
               reg_tzi.DaylightDate.wSecond, reg_tzi.DaylightDate.wMilliseconds,
               reg_tzi.DaylightBias);
 
-        if (match_tz_info( tzi, &reg_tzi ) && match_tz_name( tz_name, &reg_tzi ))
+        if (match_tz_info( tzi, &reg_tzi ))
         {
             *tzi = reg_tzi;
-            NtClose( subkey );
             NtClose( key );
             return;
         }
-    next:
-        NtClose( subkey );
     }
     NtClose( key );
 
     if (idx == 1) return;  /* registry info not initialized yet */
 
     FIXME("Can't find matching timezone information in the registry for "
-          "%s, bias %d, std (d/m/y): %u/%02u/%04u, dlt (d/m/y): %u/%02u/%04u\n",
-          tz_name, tzi->Bias,
+          "bias %d, std (d/m/y): %u/%02u/%04u, dlt (d/m/y): %u/%02u/%04u\n",
+          tzi->Bias,
           tzi->StandardDate.wDay, tzi->StandardDate.wMonth, tzi->StandardDate.wYear,
           tzi->DaylightDate.wDay, tzi->DaylightDate.wMonth, tzi->DaylightDate.wYear);
 }
@@ -2700,14 +2999,25 @@ static time_t find_dst_change(time_t start, time_t end, int *is_dst)
     struct tm *tm;
     ULONGLONG min = (sizeof(time_t) == sizeof(int)) ? (ULONG)start : start;
     ULONGLONG max = (sizeof(time_t) == sizeof(int)) ? (ULONG)end : end;
+    time_t pos;
 
     tm = localtime(&start);
     *is_dst = !tm->tm_isdst;
     TRACE("starting date isdst %d, %s", !*is_dst, ctime(&start));
 
+    for (pos = min; pos <= max; pos += 30 * 24 * 3600)
+    {
+        tm = localtime(&pos);
+        if (tm->tm_isdst == *is_dst)
+        {
+            max = pos;
+            break;
+        }
+    }
+
     while (min <= max)
     {
-        time_t pos = (min + max) / 2;
+        pos = (min + max) / 2;
         tm = localtime(&pos);
 
         if (tm->tm_isdst != *is_dst)
@@ -2718,14 +3028,99 @@ static time_t find_dst_change(time_t start, time_t end, int *is_dst)
     return min;
 }
 
+static BOOL get_tz_info_from_zoneinfo_name( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi, const char *name, int year )
+{
+    static const WCHAR wine_tz_map[] = { '\\','R','e','g','i','s','t','r','y','\\',
+        'M','a','c','h','i','n','e','\\',
+        'S','o','f','t','w','a','r','e','\\',
+        'W','i','n','e','\\',
+        'T','i','m','e',' ','Z','o','n','e','s','\\',
+        'T','Z',' ','M','a','p','p','i','n','g',
+        0 };
+
+    const char *tzinfo_dir = getenv( "TZDIR" );
+    UNICODE_STRING key_name, win_name;
+    WCHAR nameW[64], win_nameW[64];
+    OBJECT_ATTRIBUTES attr;
+    char buf[MAX_PATH];
+    HANDLE key;
+    BOOL ret;
+    FILE *f;
+
+    TRACE( "name %s.\n", debugstr_a( name ));
+
+    if (strlen(name) >= ARRAY_SIZE(nameW)) return FALSE;
+
+    if (!tzinfo_dir) tzinfo_dir = default_tzinfo_dir;
+    snprintf( buf, sizeof(buf), "%s/%s", tzinfo_dir, name );
+
+    if (!(f = fopen( buf, "r" )))
+    {
+        WARN( "Could not open %s.\n", debugstr_a( buf ));
+        return FALSE;
+    }
+    fclose( f );
+
+    init_unicode_string( &key_name, wine_tz_map );
+    InitializeObjectAttributes( &attr, &key_name, 0, NULL, NULL );
+    if (NtOpenKey( &key, KEY_READ, &attr )) return FALSE;
+
+    ascii_to_unicode( nameW, name, strlen( name ) + 1 );
+    ret = reg_query_value( key, nameW, REG_SZ, win_nameW, sizeof(win_nameW) );
+    NtClose( key );
+    if (!ret) return FALSE;
+    TRACE( "got %s for %s.\n", debugstr_w(win_nameW), debugstr_a( name ) );
+
+    init_unicode_string( &key_name, Time_ZonesW );
+    if (NtOpenKey( &key, KEY_READ, &attr )) return FALSE;
+    init_unicode_string( &win_name, win_nameW );
+    ret = read_reg_tz_info( key, &win_name, year, tzi );
+    NtClose( key );
+    return ret;
+}
+
+static BOOL get_system_config_tz_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi, int year )
+{
+    char path[PATH_MAX];
+    const char *str;
+    int len;
+
+    if ((str = getenv( "TZ" )))
+    {
+        if (*str == ':') ++str;
+        return get_tz_info_from_zoneinfo_name( tzi, str, year );
+    }
+
+    if (!realpath( "/etc/localtime", path )) return FALSE;
+    len = sizeof( default_tzinfo_dir ) - 1;
+    if (strncmp( path, default_tzinfo_dir, len )) return FALSE;
+    if (path[len] != '/') return FALSE;
+    return get_tz_info_from_zoneinfo_name( tzi, path + len + 1, year );
+}
+
+static LONG64 get_current_tz_bias(void)
+{
+    ULONG high, low;
+
+    do
+    {
+        high = user_shared_data->TimeZoneBias.High1Time;
+        low = user_shared_data->TimeZoneBias.LowPart;
+    }
+    while (high != user_shared_data->TimeZoneBias.High2Time);
+
+    return ((LONG64)high << 32) | low;
+}
+
 static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
 {
     static RTL_DYNAMIC_TIME_ZONE_INFORMATION cached_tzi;
     static int current_year = -1, current_bias = 65535;
-    struct tm *tm;
-    char tz_name[16];
+    RTL_DYNAMIC_TIME_ZONE_INFORMATION reg_tzi;
+    struct tm *tm, tm1, tm2;
     time_t year_start, year_end, tmp, dlt = 0, std = 0;
     int is_dst, bias;
+    BOOL inverted_dst;
 
     mutex_lock( &timezone_mutex );
 
@@ -2741,24 +3136,26 @@ static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
         return;
     }
 
-    memset(tzi, 0, sizeof(*tzi));
-    if (!strftime(tz_name, sizeof(tz_name), "%Z", tm)) {
-        /* not enough room or another error */
-        tz_name[0] = '\0';
-    }
-
-    TRACE("tz data will be valid through year %d, bias %d\n", tm->tm_year + 1900, bias);
     current_year = tm->tm_year;
     current_bias = bias;
+    tm1 = tm2 = *tm;
+    tm1.tm_isdst = 0;
+    tm2.tm_isdst = 1;
+    inverted_dst = mktime(&tm1) < mktime(&tm2);
+    if (inverted_dst) bias += 60;
+
+    memset(tzi, 0, sizeof(*tzi));
+    TRACE("tz data will be valid through year %d, bias %d, inverted_dst %d\n", tm->tm_year + 1900, bias, inverted_dst);
 
     tzi->Bias = bias;
 
-    tm->tm_isdst = 0;
+    tm->tm_isdst = inverted_dst;
     tm->tm_mday = 1;
     tm->tm_mon = tm->tm_hour = tm->tm_min = tm->tm_sec = tm->tm_wday = tm->tm_yday = 0;
     year_start = mktime(tm);
     TRACE("year_start: %s", ctime(&year_start));
 
+    tm->tm_isdst = inverted_dst;
     tm->tm_mday = tm->tm_wday = tm->tm_yday = 0;
     tm->tm_mon = 12;
     tm->tm_hour = 23;
@@ -2767,12 +3164,14 @@ static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
     TRACE("year_end: %s", ctime(&year_end));
 
     tmp = find_dst_change(year_start, year_end, &is_dst);
+    if (inverted_dst) is_dst = !is_dst;
     if (is_dst)
         dlt = tmp;
     else
         std = tmp;
 
     tmp = find_dst_change(tmp, year_end, &is_dst);
+    if (inverted_dst) is_dst = !is_dst;
     if (is_dst)
         dlt = tmp;
     else
@@ -2828,27 +3227,21 @@ static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
             tzi->StandardBias);
     }
 
-    find_reg_tz_info(tzi, tz_name, current_year + 1900);
+    if (get_system_config_tz_info( &reg_tzi, current_year + 1900 ))
+    {
+        if (match_tz_info( tzi, &reg_tzi ))
+        {
+            cached_tzi = *tzi = reg_tzi;
+            mutex_unlock( &timezone_mutex );
+            return;
+        }
+        WARN( "System config TZ info didn't match guessed parameters, falling back to search.\n" );
+    }
+    find_reg_tz_info(tzi, current_year + 1900);
     cached_tzi = *tzi;
     mutex_unlock( &timezone_mutex );
 }
 
-
-static void read_dev_urandom( void *buf, ULONG len )
-{
-    int fd = open( "/dev/urandom", O_RDONLY );
-    if (fd != -1)
-    {
-        int ret;
-        do
-        {
-            ret = read( fd, buf, len );
-        }
-        while (ret == -1 && errno == EINTR);
-        close( fd );
-    }
-    else WARN( "can't open /dev/urandom\n" );
-}
 
 static unsigned int get_system_process_info( SYSTEM_INFORMATION_CLASS class, void *info, ULONG size, ULONG *len )
 {
@@ -2942,8 +3335,7 @@ C_ASSERT( sizeof(struct process_info) <= sizeof(SYSTEM_PROCESS_INFORMATION) );
             {
                 ti = (SYSTEM_EXTENDED_THREAD_INFORMATION *)((BYTE *)nt_process->ti + j * thread_info_size);
                 ti->ThreadInfo.CreateTime.QuadPart = server_thread->start_time;
-                ti->ThreadInfo.ClientId.UniqueProcess = UlongToHandle(server_process->pid);
-                ti->ThreadInfo.ClientId.UniqueThread = UlongToHandle(server_thread->tid);
+                ti->ThreadInfo.ClientId = make_client_id( server_process->pid, server_thread->tid );
                 ti->ThreadInfo.dwCurrentPriority = server_thread->current_priority;
                 ti->ThreadInfo.dwBasePriority = server_thread->base_priority;
                 get_thread_times( server_process->unix_pid, server_thread->unix_tid,
@@ -3036,27 +3428,10 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
 
     case SystemTimeOfDayInformation:  /* 3 */
     {
-        static LONGLONG last_bias;
-        static time_t last_utc;
-        struct tm *tm;
-        time_t utc;
         SYSTEM_TIMEOFDAY_INFORMATION sti = {{{ 0 }}};
 
         sti.BootTime.QuadPart = server_start_time;
-
-        utc = time( NULL );
-        pthread_mutex_lock( &timezone_mutex );
-        if (utc != last_utc)
-        {
-            last_utc = utc;
-            tm = gmtime( &utc );
-            last_bias = mktime( tm ) - utc;
-            tm = localtime( &utc );
-            if (tm->tm_isdst) last_bias -= 3600;
-            last_bias *= TICKSPERSEC;
-        }
-        sti.TimeZoneBias.QuadPart = last_bias;
-        pthread_mutex_unlock( &timezone_mutex );
+        sti.TimeZoneBias.QuadPart = get_current_tz_bias();
 
         NtQuerySystemTime( &sti.SystemTime );
 
@@ -3108,9 +3483,10 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
                 cpus = min(cpus,out_cpus);
                 for (i = 0; i < cpus; i++)
                 {
-                    sppi[i].IdleTime.QuadPart = pinfo[i].cpu_ticks[CPU_STATE_IDLE];
-                    sppi[i].KernelTime.QuadPart = pinfo[i].cpu_ticks[CPU_STATE_SYSTEM];
-                    sppi[i].UserTime.QuadPart = pinfo[i].cpu_ticks[CPU_STATE_USER];
+                    sppi[i].IdleTime.QuadPart = (ULONGLONG)pinfo[i].cpu_ticks[CPU_STATE_IDLE] * 100000;
+                    sppi[i].KernelTime.QuadPart = (ULONGLONG)pinfo[i].cpu_ticks[CPU_STATE_SYSTEM] * 100000 +
+                                                  sppi[i].IdleTime.QuadPart;
+                    sppi[i].UserTime.QuadPart = (ULONGLONG)pinfo[i].cpu_ticks[CPU_STATE_USER] * 100000;
                 }
                 vm_deallocate (mach_task_self (), (vm_address_t) pinfo, info_count * sizeof(natural_t));
             }
@@ -3170,7 +3546,8 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
                     {
                         if (cpus * CPUSTATES * sizeof(long) >= size) break;
                         sppi[cpus].IdleTime.QuadPart = (ULONGLONG)ptimes[cpus*CPUSTATES + CP_IDLE] * 10000000 / clockrate.stathz;
-                        sppi[cpus].KernelTime.QuadPart = (ULONGLONG)ptimes[cpus*CPUSTATES + CP_SYS] * 10000000 / clockrate.stathz;
+                        sppi[cpus].KernelTime.QuadPart = (ULONGLONG)ptimes[cpus*CPUSTATES + CP_SYS] * 10000000 / clockrate.stathz +
+                                                         sppi[cpus].IdleTime.QuadPart;
                         sppi[cpus].UserTime.QuadPart = (ULONGLONG)ptimes[cpus*CPUSTATES + CP_USER] * 10000000 / clockrate.stathz;
                     }
                 }
@@ -3182,7 +3559,7 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
         {
             static int i = 1;
             unsigned int n;
-            cpus = min(peb->NumberOfProcessors, out_cpus);
+            cpus = min(cpu_count, out_cpus);
             FIXME("stub info_class SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION\n");
             /* many programs expect these values to change so fake change */
             for (n = 0; n < cpus; n++)
@@ -3308,25 +3685,11 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
 
     case SystemInterruptInformation: /* 23 */
     {
-        len = peb->NumberOfProcessors * sizeof(SYSTEM_INTERRUPT_INFORMATION);
+        len = cpu_count * sizeof(SYSTEM_INTERRUPT_INFORMATION);
         if (size >= len)
         {
             if (!info) ret = STATUS_ACCESS_VIOLATION;
-            else
-            {
-#ifdef HAVE_GETRANDOM
-                int ret;
-                do
-                {
-                    ret = getrandom( info, len, 0 );
-                }
-                while (ret == -1 && errno == EINTR);
-
-                if (ret == -1 && errno == ENOSYS) read_dev_urandom( info, len );
-#else
-                read_dev_urandom( info, len );
-#endif
-            }
+            else get_random( info, len );
         }
         else ret = STATUS_INFO_LENGTH_MISMATCH;
         break;
@@ -3401,6 +3764,28 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
             else memcpy( info, &tz, len);
         }
         else ret = STATUS_INFO_LENGTH_MISMATCH;
+        break;
+    }
+
+    case SystemNumaProcessorMap:  /* 55 */
+    {
+        SYSTEM_NUMA_INFORMATION *ret_info = info;
+        ULONG data_size;
+
+        pthread_once( &logical_proc_init_once, init_logical_proc_info );
+
+        len = sizeof(ULONG);
+        if (size < len)
+        {
+            ret = STATUS_INFO_LENGTH_MISMATCH;
+            break;
+        }
+        ret_info->HighestNodeNumber = numa_info.HighestNodeNumber;
+        data_size = offsetof(SYSTEM_NUMA_INFORMATION, ActiveProcessorsGroupAffinity[numa_info.HighestNodeNumber + 1]);
+        if (size < data_size) break;
+        len = data_size;
+        memcpy( ret_info->ActiveProcessorsGroupAffinity, numa_info.ActiveProcessorsGroupAffinity,
+                sizeof (*numa_info.ActiveProcessorsGroupAffinity) * (numa_info.HighestNodeNumber + 1) );
         break;
     }
 
@@ -3666,6 +4051,9 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
     }
 
     case SystemProcessorBrandString:  /* 105 */
+#if !defined(__i386__) && !defined(__x86_64__)
+        return STATUS_NOT_SUPPORTED;
+#endif
         if (!cpu_name[0]) return STATUS_NOT_SUPPORTED;
         if ((ULONG_PTR)info & 3) return STATUS_DATATYPE_MISALIGNMENT;
         len = sizeof(cpu_name);
@@ -3721,6 +4109,12 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
         break;
     }
 
+    case SystemProcessorFeaturesBitMapInformation:  /* 250 */
+        len = sizeof(cpu_features_bitmap);
+        if (size == len) memcpy( info, cpu_features_bitmap, len );
+        else ret = STATUS_INFO_LENGTH_MISMATCH;
+        break;
+
     /* Wine extensions */
 
     case SystemWineVersionInformation:  /* 1000 */
@@ -3767,7 +4161,7 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
     switch (class)
     {
     case SystemProcessorIdleCycleTimeInformation:
-        len = peb->NumberOfProcessors * sizeof(ULONG64);
+        len = cpu_count * sizeof(ULONG64);
         if (!query || query_len < sizeof(USHORT) || *(USHORT *)query) return STATUS_INVALID_PARAMETER;
         if (size < len)
         {
@@ -3813,7 +4207,6 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
 
     case SystemCpuSetInformation:
     {
-        unsigned int cpu_count = peb->NumberOfProcessors;
         PROCESS_BASIC_INFORMATION pbi;
         HANDLE process;
 
@@ -3838,11 +4231,14 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
     }
 
     case SystemSupportedProcessorArchitectures:
+    case SystemSupportedProcessorArchitectures2:
     {
         SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION *machines = info;
         HANDLE process;
         ULONG i;
         USHORT machine = 0;
+        USHORT machines_to_return[8];
+        unsigned int machines_to_return_count = 0;
 
         if (!query || query_len < sizeof(HANDLE)) return STATUS_INVALID_PARAMETER;
         process = *(HANDLE *)query;
@@ -3857,7 +4253,18 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
             if (ret) return ret;
         }
 
-        len = (supported_machines_count + 1) * sizeof(*machines);
+        for (i = 0; i < supported_machines_count; i++)
+        {
+#ifdef __aarch64__
+            if (class == SystemSupportedProcessorArchitectures &&
+                supported_machines[i] == IMAGE_FILE_MACHINE_AMD64)
+                continue;
+#endif
+            machines_to_return[machines_to_return_count] = supported_machines[i];
+            machines_to_return_count++;
+        }
+
+        len = (machines_to_return_count + 1) * sizeof(*machines);
         if (size < len)
         {
             ret = STATUS_BUFFER_TOO_SMALL;
@@ -3866,20 +4273,23 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
         memset( machines, 0, len );
 
         /* native machine */
-        machines[0].Machine = supported_machines[0];
+        machines[0].Machine = machines_to_return[0];
         machines[0].UserMode = 1;
         machines[0].KernelMode = 1;
         machines[0].Native = 1;
-        machines[0].Process = (supported_machines[0] == machine || is_machine_64bit( machine ));
+        machines[0].Process = (machines_to_return[0] == machine ||
+                               (class == SystemSupportedProcessorArchitectures &&
+                                machine == IMAGE_FILE_MACHINE_AMD64));
         machines[0].WoW64Container = 0;
         machines[0].ReservedZero0 = 0;
-        /* wow64 machines */
-        for (i = 1; i < supported_machines_count; i++)
+        /* other machines */
+        for (i = 1; i < machines_to_return_count; i++)
         {
-            machines[i].Machine = supported_machines[i];
+            machines[i].Machine = machines_to_return[i];
             machines[i].UserMode = 1;
-            machines[i].Process = supported_machines[i] == machine;
-            machines[i].WoW64Container = 1;
+            machines[i].Process = machines_to_return[i] == machine;
+            if (!is_machine_64bit( machines_to_return[i] ))
+                machines[i].WoW64Container = 1;
         }
         ret = STATUS_SUCCESS;
         break;
@@ -4296,7 +4706,7 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input, 
         int i, out_cpus;
 
         if ((output == NULL) || (out_size == 0)) return STATUS_INVALID_PARAMETER;
-        out_cpus = peb->NumberOfProcessors;
+        out_cpus = cpu_count;
         if ((out_size / sizeof(PROCESSOR_POWER_INFORMATION)) < out_cpus) return STATUS_BUFFER_TOO_SMALL;
 #if defined(linux)
         {

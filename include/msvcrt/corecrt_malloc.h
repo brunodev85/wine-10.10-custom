@@ -32,6 +32,7 @@ _ACRTIMP void*  __cdecl malloc(size_t);
 _ACRTIMP void*  __cdecl realloc(void*,size_t);
 _ACRTIMP void*  __cdecl _recalloc(void*,size_t,size_t) __WINE_ALLOC_SIZE(2,3) __WINE_DEALLOC(free);
 
+_ACRTIMP int    __cdecl _callnewh(size_t);
 _ACRTIMP void*  __cdecl _expand(void*,size_t);
 _ACRTIMP size_t __cdecl _msize(void*);
 
@@ -41,6 +42,8 @@ _ACRTIMP size_t __cdecl _aligned_msize(void*,size_t,size_t);
 _ACRTIMP void*  __cdecl _aligned_offset_malloc(size_t,size_t,size_t) __WINE_ALLOC_SIZE(1) __WINE_DEALLOC(_aligned_free) __WINE_MALLOC;
 _ACRTIMP void*  __cdecl _aligned_realloc(void*,size_t,size_t) __WINE_ALLOC_SIZE(2) __WINE_DEALLOC(_aligned_free);
 _ACRTIMP void*  __cdecl _aligned_offset_realloc(void*,size_t,size_t,size_t) __WINE_ALLOC_SIZE(2) __WINE_DEALLOC(_aligned_free);
+_ACRTIMP void*  __cdecl _aligned_recalloc(void*,size_t,size_t,size_t) __WINE_ALLOC_SIZE(2,3) __WINE_DEALLOC(_aligned_free);
+_ACRTIMP void*  __cdecl _aligned_offset_recalloc(void*,size_t,size_t,size_t,size_t) __WINE_ALLOC_SIZE(2,3) __WINE_DEALLOC(_aligned_free);
 
 #ifdef __cplusplus
 }

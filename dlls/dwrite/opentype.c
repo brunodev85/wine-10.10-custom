@@ -21,6 +21,7 @@
 #define COBJMACROS
 
 #include <stdint.h>
+#include <intrin.h>
 #include "dwrite_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dwrite);
@@ -1305,7 +1306,7 @@ struct var_axis_record
 
 static const void *table_read_ensure(const struct dwrite_fonttable *table, unsigned int offset, unsigned int size)
 {
-    if (size > table->size || offset > table->size - size)
+    if (!size || size > table->size || offset > table->size - size)
         return NULL;
 
     return table->data + offset;
@@ -1334,6 +1335,90 @@ static DWORD table_read_dword(const struct dwrite_fonttable *table, unsigned int
     return ptr ? *ptr : 0;
 }
 
+HRESULT opentype_try_get_font_table(const struct file_stream_desc *stream_desc, UINT32 tag, const void **table_data,
+    void **table_context, UINT32 *table_size, BOOL *found)
+{
+    void *table_directory_context, *sfnt_context;
+    const struct ot_table_record *table_record = NULL;
+    const struct ot_table_dir *table_dir = NULL;
+    UINT32 table_offset = 0;
+    UINT16 table_count;
+    HRESULT hr;
+
+    if (found) *found = FALSE;
+    if (table_size) *table_size = 0;
+
+    *table_data = NULL;
+    *table_context = NULL;
+
+    if (stream_desc->face_type == DWRITE_FONT_FACE_TYPE_OPENTYPE_COLLECTION)
+    {
+        const struct ttc_header *ttc_header;
+        void * ttc_context;
+
+        hr = IDWriteFontFileStream_ReadFileFragment(stream_desc->stream, (const void **)&ttc_header, 0,
+                sizeof(*ttc_header), &ttc_context);
+        if (SUCCEEDED(hr))
+        {
+            if (stream_desc->face_index >= GET_BE_DWORD(ttc_header->num_fonts))
+                hr = E_INVALIDARG;
+            else
+            {
+                table_offset = GET_BE_DWORD(ttc_header->offsets[stream_desc->face_index]);
+                hr = IDWriteFontFileStream_ReadFileFragment(stream_desc->stream, (const void **)&table_dir, table_offset,
+                        sizeof(*table_dir), &sfnt_context);
+            }
+            IDWriteFontFileStream_ReleaseFileFragment(stream_desc->stream, ttc_context);
+        }
+    }
+    else
+        hr = IDWriteFontFileStream_ReadFileFragment(stream_desc->stream, (const void **)&table_dir, 0,
+                sizeof(*table_dir), &sfnt_context);
+
+    if (FAILED(hr))
+        return hr;
+
+    table_count = GET_BE_WORD(table_dir->numTables);
+    table_offset += sizeof(*table_dir);
+
+    IDWriteFontFileStream_ReleaseFileFragment(stream_desc->stream, sfnt_context);
+
+    hr = IDWriteFontFileStream_ReadFileFragment(stream_desc->stream, (const void **)&table_record, table_offset,
+            table_count * sizeof(*table_record), &table_directory_context);
+    if (hr == S_OK)
+    {
+        UINT16 i;
+
+        for (i = 0; i < table_count; ++i)
+        {
+            if (table_record->tag == tag)
+            {
+                UINT32 offset = GET_BE_DWORD(table_record->offset);
+                UINT32 length = GET_BE_DWORD(table_record->length);
+
+                if (found)
+                    *found = TRUE;
+                if (table_size)
+                    *table_size = length;
+                hr = IDWriteFontFileStream_ReadFileFragment(stream_desc->stream, table_data, offset,
+                        length, table_context);
+                break;
+            }
+            table_record++;
+        }
+
+        IDWriteFontFileStream_ReleaseFileFragment(stream_desc->stream, table_directory_context);
+    }
+
+    return hr;
+}
+
+static HRESULT opentype_get_font_table(const struct file_stream_desc *stream_desc, UINT32 tag,
+        struct dwrite_fonttable *table)
+{
+    return opentype_try_get_font_table(stream_desc, tag, (const void **)&table->data, &table->context, &table->size, &table->exists);
+}
+
 BOOL is_face_type_supported(DWRITE_FONT_FACE_TYPE type)
 {
     return (type == DWRITE_FONT_FACE_TYPE_CFF) ||
@@ -1352,7 +1437,7 @@ static HRESULT opentype_ttc_analyzer(IDWriteFontFileStream *stream, UINT32 *font
     void *context;
     HRESULT hr;
 
-    hr = IDWriteFontFileStream_ReadFileFragment(stream, (const void**)&header, 0, sizeof(header), &context);
+    hr = IDWriteFontFileStream_ReadFileFragment(stream, (const void **)&header, 0, sizeof(*header), &context);
     if (FAILED(hr))
         return hr;
 
@@ -1371,6 +1456,9 @@ static HRESULT opentype_ttc_analyzer(IDWriteFontFileStream *stream, UINT32 *font
 static HRESULT opentype_ttf_analyzer(IDWriteFontFileStream *stream, UINT32 *font_count, DWRITE_FONT_FILE_TYPE *file_type,
     DWRITE_FONT_FACE_TYPE *face_type)
 {
+    struct file_stream_desc stream_desc = { .stream = stream };
+    const struct colr_header *colr_header;
+    struct dwrite_fonttable colr;
     const DWORD *header;
     void *context;
     HRESULT hr;
@@ -1379,15 +1467,25 @@ static HRESULT opentype_ttf_analyzer(IDWriteFontFileStream *stream, UINT32 *font
     if (FAILED(hr))
         return hr;
 
-    if (GET_BE_DWORD(*header) == 0x10000) {
-        *font_count = 1;
-        *file_type = DWRITE_FONT_FILE_TYPE_TRUETYPE;
-        *face_type = DWRITE_FONT_FACE_TYPE_TRUETYPE;
-    }
+    if (GET_BE_DWORD(*header) == 0x10000)
+        stream_desc.face_type = DWRITE_FONT_FACE_TYPE_TRUETYPE;
 
     IDWriteFontFileStream_ReleaseFileFragment(stream, context);
 
-    return *file_type != DWRITE_FONT_FILE_TYPE_UNKNOWN ? S_OK : S_FALSE;
+    if (stream_desc.face_type != DWRITE_FONT_FACE_TYPE_TRUETYPE)
+        return S_FALSE;
+
+    opentype_get_font_table(&stream_desc, MS_COLR_TAG, &colr);
+    if (colr.data && (colr_header = table_read_ensure(&colr, 0, sizeof(*header)))
+            && colr_header->version && !colr_header->num_baseglyph_records)
+    {
+        FIXME("COLR version %d, skipping font.\n", GET_BE_WORD(colr_header->version));
+        return S_FALSE;
+    }
+    *font_count = 1;
+    *file_type = DWRITE_FONT_FILE_TYPE_TRUETYPE;
+    *face_type = DWRITE_FONT_FACE_TYPE_TRUETYPE;
+    return S_OK;
 }
 
 static HRESULT opentype_otf_analyzer(IDWriteFontFileStream *stream, UINT32 *font_count, DWRITE_FONT_FILE_TYPE *file_type,
@@ -1523,90 +1621,6 @@ HRESULT opentype_analyze_font(IDWriteFontFileStream *stream, BOOL *supported, DW
 
     *supported = is_face_type_supported(*face_type);
     return S_OK;
-}
-
-HRESULT opentype_try_get_font_table(const struct file_stream_desc *stream_desc, UINT32 tag, const void **table_data,
-    void **table_context, UINT32 *table_size, BOOL *found)
-{
-    void *table_directory_context, *sfnt_context;
-    const struct ot_table_record *table_record = NULL;
-    const struct ot_table_dir *table_dir = NULL;
-    UINT32 table_offset = 0;
-    UINT16 table_count;
-    HRESULT hr;
-
-    if (found) *found = FALSE;
-    if (table_size) *table_size = 0;
-
-    *table_data = NULL;
-    *table_context = NULL;
-
-    if (stream_desc->face_type == DWRITE_FONT_FACE_TYPE_OPENTYPE_COLLECTION)
-    {
-        const struct ttc_header *ttc_header;
-        void * ttc_context;
-
-        hr = IDWriteFontFileStream_ReadFileFragment(stream_desc->stream, (const void **)&ttc_header, 0,
-                sizeof(*ttc_header), &ttc_context);
-        if (SUCCEEDED(hr))
-        {
-            if (stream_desc->face_index >= GET_BE_DWORD(ttc_header->num_fonts))
-                hr = E_INVALIDARG;
-            else
-            {
-                table_offset = GET_BE_DWORD(ttc_header->offsets[stream_desc->face_index]);
-                hr = IDWriteFontFileStream_ReadFileFragment(stream_desc->stream, (const void **)&table_dir, table_offset,
-                        sizeof(*table_dir), &sfnt_context);
-            }
-            IDWriteFontFileStream_ReleaseFileFragment(stream_desc->stream, ttc_context);
-        }
-    }
-    else
-        hr = IDWriteFontFileStream_ReadFileFragment(stream_desc->stream, (const void **)&table_dir, 0,
-                sizeof(*table_dir), &sfnt_context);
-
-    if (FAILED(hr))
-        return hr;
-
-    table_count = GET_BE_WORD(table_dir->numTables);
-    table_offset += sizeof(*table_dir);
-
-    IDWriteFontFileStream_ReleaseFileFragment(stream_desc->stream, sfnt_context);
-
-    hr = IDWriteFontFileStream_ReadFileFragment(stream_desc->stream, (const void **)&table_record, table_offset,
-            table_count * sizeof(*table_record), &table_directory_context);
-    if (hr == S_OK)
-    {
-        UINT16 i;
-
-        for (i = 0; i < table_count; ++i)
-        {
-            if (table_record->tag == tag)
-            {
-                UINT32 offset = GET_BE_DWORD(table_record->offset);
-                UINT32 length = GET_BE_DWORD(table_record->length);
-
-                if (found)
-                    *found = TRUE;
-                if (table_size)
-                    *table_size = length;
-                hr = IDWriteFontFileStream_ReadFileFragment(stream_desc->stream, table_data, offset,
-                        length, table_context);
-                break;
-            }
-            table_record++;
-        }
-
-        IDWriteFontFileStream_ReleaseFileFragment(stream_desc->stream, table_directory_context);
-    }
-
-    return hr;
-}
-
-static HRESULT opentype_get_font_table(const struct file_stream_desc *stream_desc, UINT32 tag,
-        struct dwrite_fonttable *table)
-{
-    return opentype_try_get_font_table(stream_desc, tag, (const void **)&table->data, &table->context, &table->size, &table->exists);
 }
 
 /**********
@@ -1830,8 +1844,8 @@ void dwrite_cmap_init(struct dwrite_cmap *cmap, IDWriteFontFile *file, unsigned 
         { 0, 1 },
         { 0, 0 },
     };
+    unsigned int length, offset, array_offset, format, count, i, num_records;
     const struct cmap_encoding_record *records, *found_record = NULL;
-    unsigned int length, offset, format, count, f, i, num_records;
     struct file_stream_desc stream_desc;
     struct dwrite_fonttable table;
     const UINT16 *pair = NULL;
@@ -1887,23 +1901,44 @@ void dwrite_cmap_init(struct dwrite_cmap *cmap, IDWriteFontFile *file, unsigned 
         case 4:
             length = table_read_be_word(&table, offset + 2);
             cmap->u.format4.seg_count = count = table_read_be_word(&table, offset + 6) / 2;
-            cmap->u.format4.ends = table_read_ensure(&table, offset + 14, count * 2);
+
+            /* The glyph id array section is optional, so make sure that fixed part of
+               the data is accessible, leaving glyph data as a remainder. */
+
+            array_offset = 16 + 8 * count;
+            if (!table_read_ensure(&table, offset, array_offset))
+                break;
+            if (!table_read_ensure(&table, offset, length))
+                break;
+
+            cmap->u.format4.ends = (const UINT16 *)(table.data + offset + 14);
             cmap->u.format4.starts = cmap->u.format4.ends + count + 1;
             cmap->u.format4.id_delta = cmap->u.format4.starts + count;
             cmap->u.format4.id_range_offset = cmap->u.format4.id_delta + count;
-            cmap->u.format4.glyph_id_array = cmap->data = cmap->u.format4.id_range_offset + count;
-            cmap->u.format4.glyph_id_array_len = (length - 16 - 8 * count) / 2;
+
+            if (length > array_offset)
+            {
+                cmap->u.format4.glyph_id_array_len = (length - array_offset) / 2;
+                cmap->u.format4.glyph_id_array = table_read_ensure(&table, offset + array_offset, length - array_offset);
+            }
+            cmap->data = cmap;
+
             cmap->get_glyph = opentype_cmap_format4_get_glyph;
             cmap->get_ranges = opentype_cmap_format4_get_ranges;
             break;
         case 6:
+            cmap->u.format6_10.first = table_read_be_word(&table, offset + 6);
+            count = table_read_be_word(&table, offset + 8);
+            cmap->u.format6_10.last = cmap->u.format6_10.first + count - 1;
+            cmap->data = table_read_ensure(&table, offset + 10, count * 2);
+            cmap->get_glyph = opentype_cmap_format6_10_get_glyph;
+            cmap->get_ranges = opentype_cmap_format6_10_get_ranges;
+            break;
         case 10:
-            /* Format 10 uses 4 byte fields. */
-            f = format == 6 ? 1 : 2;
-            cmap->u.format6_10.first = table_read_be_word(&table, offset + f * 6);
-            count = table_read_be_word(&table, offset + f * 8);
-            cmap->u.format6_10.last = cmap->u.format6_10.first + count;
-            cmap->data = table_read_ensure(&table, offset + f * 10, count * 2);
+            cmap->u.format6_10.first = table_read_be_dword(&table, offset + 12);
+            count = table_read_be_dword(&table, offset + 16);
+            cmap->u.format6_10.last = cmap->u.format6_10.first + count - 1;
+            cmap->data = table_read_ensure(&table, offset + 20, count * 2);
             cmap->get_glyph = opentype_cmap_format6_10_get_glyph;
             cmap->get_ranges = opentype_cmap_format6_10_get_ranges;
             break;
@@ -2067,7 +2102,7 @@ void opentype_get_font_metrics(struct file_stream_desc *stream_desc, DWRITE_FONT
     }
 
     if (metrics->underlineThickness == 0)
-        metrics->underlineThickness = metrics->designUnitsPerEm / 14;
+        metrics->underlineThickness = (metrics->designUnitsPerEm + 7) / 14;
     if (metrics->strikethroughThickness == 0)
         metrics->strikethroughThickness = metrics->underlineThickness;
 
@@ -2378,9 +2413,6 @@ static BOOL opentype_decode_namerecord(const struct dwrite_fonttable *table, uns
     offset = GET_BE_WORD(record->offset);
     encoding = GET_BE_WORD(record->encodingID);
 
-    if (!(name = table_read_ensure(table, string_offset + offset, length)))
-        return FALSE;
-
     if (lang_id < 0x8000)
     {
         WCHAR locale[LOCALE_NAME_MAX_LENGTH];
@@ -2390,19 +2422,29 @@ static BOOL opentype_decode_namerecord(const struct dwrite_fonttable *table, uns
         codepage = get_name_record_codepage(platform, encoding);
         get_name_record_locale(platform, lang_id, locale, ARRAY_SIZE(locale));
 
-        if (codepage)
+        if (length)
         {
-            DWORD len = MultiByteToWideChar(codepage, 0, name, length, NULL, 0);
-            name_string = malloc(sizeof(WCHAR) * (len+1));
-            MultiByteToWideChar(codepage, 0, name, length, name_string, len);
-            name_string[len] = 0;
+            if (!(name = table_read_ensure(table, string_offset + offset, length)))
+                return FALSE;
+
+            if (codepage)
+            {
+                DWORD len = MultiByteToWideChar(codepage, 0, name, length, NULL, 0);
+                name_string = malloc(sizeof(WCHAR) * (len+1));
+                MultiByteToWideChar(codepage, 0, name, length, name_string, len);
+                name_string[len] = 0;
+            }
+            else
+            {
+                length /= sizeof(WCHAR);
+                name_string = heap_strdupnW(name, length);
+                for (i = 0; i < length; i++)
+                    name_string[i] = GET_BE_WORD(name_string[i]);
+            }
         }
         else
         {
-            length /= sizeof(WCHAR);
-            name_string = heap_strdupnW(name, length);
-            for (i = 0; i < length; i++)
-                name_string[i] = GET_BE_WORD(name_string[i]);
+            name_string = calloc(1, sizeof(*name_string));
         }
 
         TRACE("string %s for locale %s found\n", debugstr_w(name_string), debugstr_w(locale));
@@ -2648,7 +2690,6 @@ HRESULT opentype_get_font_familyname(const struct file_stream_desc *stream_desc,
     BOOL try_wws_name;
     HRESULT hr;
 
-    opentype_get_font_table(stream_desc, MS_OS2_TAG, &os2);
     opentype_get_font_table(stream_desc, MS_NAME_TAG, &name);
 
     *names = NULL;
@@ -2710,6 +2751,8 @@ HRESULT opentype_get_font_facename(struct file_stream_desc *stream_desc, WCHAR *
         hr = opentype_get_font_strings_from_id(&name, OPENTYPE_STRING_TYPOGRAPHIC_SUBFAMILY_NAME, names);
     if (FAILED(hr))
         hr = opentype_get_font_strings_from_id(&name, OPENTYPE_STRING_SUBFAMILY_NAME, names);
+    if (FAILED(hr))
+        hr = opentype_get_font_strings_from_id(&name, OPENTYPE_STRING_FAMILY_NAME, names);
 
     /* User locale is preferred, with fallback to en-us. */
     *lfname = 0;
@@ -3520,17 +3563,6 @@ static unsigned int opentype_layout_is_glyph_covered(const struct dwrite_fonttab
     return -1;
 }
 
-static inline unsigned int dwrite_popcount(unsigned int x)
-{
-#if defined(__MINGW32__)
-    return __builtin_popcount(x);
-#else
-    x -= x >> 1 & 0x55555555;
-    x = (x & 0x33333333) + (x >> 2 & 0x33333333);
-    return ((x + (x >> 4)) & 0x0f0f0f0f) * 0x01010101 >> 24;
-#endif
-}
-
 static float opentype_scale_gpos_be_value(WORD value, float emsize, UINT16 upem)
 {
     return (short)GET_BE_WORD(value) * emsize / upem;
@@ -3909,7 +3941,7 @@ static BOOL opentype_layout_apply_gpos_single_adjustment(struct scriptshaping_co
 
     coverage = table_read_be_word(table, subtable_offset + FIELD_OFFSET(struct ot_gpos_singlepos_format1, coverage));
     value_format = table_read_be_word(table, subtable_offset + FIELD_OFFSET(struct ot_gpos_singlepos_format1, value_format));
-    value_len = dwrite_popcount(value_format);
+    value_len = __popcnt(value_format);
 
     glyph = context->u.pos.glyphs[context->cur];
 
@@ -4018,8 +4050,8 @@ static BOOL opentype_layout_apply_gpos_pair_adjustment(struct scriptshaping_cont
         value_format1 = GET_BE_WORD(format1->value_format1) & 0xff;
         value_format2 = GET_BE_WORD(format1->value_format2) & 0xff;
 
-        value_len1 = dwrite_popcount(value_format1);
-        value_len2 = dwrite_popcount(value_format2);
+        value_len1 = __popcnt(value_format1);
+        value_len2 = __popcnt(value_format2);
         pairvalue_len = FIELD_OFFSET(struct ot_gpos_pairvalue, data) + value_len1 * sizeof(WORD) +
                 value_len2 * sizeof(WORD);
 
@@ -4057,8 +4089,8 @@ static BOOL opentype_layout_apply_gpos_pair_adjustment(struct scriptshaping_cont
         class1_count = table_read_be_word(table, subtable_offset + FIELD_OFFSET(struct ot_gpos_pairpos_format2, class1_count));
         class2_count = table_read_be_word(table, subtable_offset + FIELD_OFFSET(struct ot_gpos_pairpos_format2, class2_count));
 
-        value_len1 = dwrite_popcount(value_format1);
-        value_len2 = dwrite_popcount(value_format2);
+        value_len1 = __popcnt(value_format1);
+        value_len2 = __popcnt(value_format2);
 
         format2 = table_read_ensure(table, subtable_offset, FIELD_OFFSET(struct ot_gpos_pairpos_format2,
                 values[class1_count * class2_count * (value_len1 + value_len2)]));
@@ -4822,7 +4854,7 @@ static unsigned int shaping_features_get_mask(const struct shaping_features *fea
 unsigned int shape_get_feature_1_mask(const struct shaping_features *features, unsigned int tag)
 {
     unsigned int shift, mask = shaping_features_get_mask(features, tag, &shift);
-    return (1 << shift) & mask;
+    return mask ? ((1 << shift) & mask) : 0;
 }
 
 static void opentype_layout_get_glyph_range_for_text(struct scriptshaping_context *context, unsigned int start_char,
@@ -5438,8 +5470,10 @@ static BOOL opentype_layout_context_apply_lookup(struct scriptshaping_context *c
 
     for (i = 0; i < lookup_count; ++i)
     {
-        unsigned int idx = GET_BE_WORD(lookup_records[i]);
-        unsigned int orig_len, lookup_index, next;
+        unsigned int idx, orig_len, lookup_index, next;
+
+        idx = GET_BE_WORD(lookup_records[2*i]);
+        lookup_index = GET_BE_WORD(lookup_records[2*i+1]);
 
         if (idx >= count)
             continue;
@@ -5447,8 +5481,6 @@ static BOOL opentype_layout_context_apply_lookup(struct scriptshaping_context *c
         context->cur = match_positions[idx];
 
         orig_len = context->glyph_count;
-
-        lookup_index = GET_BE_WORD(lookup_records[i+1]);
 
         --context->nesting_level_left;
         context->u.buffer.apply_context_lookup(context, lookup_index);
@@ -6002,6 +6034,27 @@ static unsigned int opentype_is_default_ignorable(unsigned int codepoint)
             (codepoint >= 0xfff0 && codepoint <= 0xfff8) ||
             (codepoint >= 0x1d173 && codepoint <= 0x1d17a) ||
             (codepoint >= 0xe0000 && codepoint <= 0xe0fff);
+}
+
+/*
+    * 0009..000D # TABs, FF, CR
+    * 0020       # SPACE
+    * 0085       # NL
+    * 00A0       # NBSP
+    * 1680       # OGHAM SPACE MARK
+    * 2000..200A # NQSP, MQSP, ENSP, EMSP, 3/MSP, 4/MSP, 6/MSP, FSP, PSP, THSP, HSP
+    * 2028..2029 # LSEP, PSEP
+    * 202F       # NNBSP
+    * 205F       # MMSP
+    * 3000       # IDSP
+*/
+bool opentype_is_whitespace(unsigned int codepoint)
+{
+    return (codepoint >= 0x9 && codepoint <= 0xd) ||
+            codepoint == 0x20 || codepoint == 0x85 || codepoint == 0xa0 ||
+            codepoint == 0x1680 || (codepoint >= 0x2000 && codepoint <= 0x200a) ||
+            codepoint == 0x2028 || codepoint == 0x2029 || codepoint == 0x202f ||
+            codepoint == 0x205f || codepoint == 0x3000;
 }
 
 static unsigned int opentype_is_diacritic(unsigned int codepoint)
@@ -6690,22 +6743,27 @@ static void opentype_font_var_add_static_axis(struct dwrite_var_axis **axis, uns
     entry->attributes = 0;
 }
 
+float opentype_get_width_axis_value(DWRITE_FONT_STRETCH stretch)
+{
+    static const float values[] =
+    {
+        [DWRITE_FONT_STRETCH_ULTRA_CONDENSED] = 50.0f,
+        [DWRITE_FONT_STRETCH_EXTRA_CONDENSED] = 62.5f,
+        [DWRITE_FONT_STRETCH_CONDENSED] = 75.0f,
+        [DWRITE_FONT_STRETCH_SEMI_CONDENSED] = 87.5f,
+        [DWRITE_FONT_STRETCH_NORMAL] = 100.0f,
+        [DWRITE_FONT_STRETCH_SEMI_EXPANDED] = 112.5f,
+        [DWRITE_FONT_STRETCH_EXPANDED] = 125.0f,
+        [DWRITE_FONT_STRETCH_EXTRA_EXPANDED] = 150.0f,
+        [DWRITE_FONT_STRETCH_ULTRA_EXPANDED] = 200.0f,
+    };
+
+    return values[stretch];
+}
+
 HRESULT opentype_get_font_var_axis(const struct file_stream_desc *stream_desc, struct dwrite_var_axis **axis,
         unsigned int *axis_count)
 {
-    static const float width_axis_values[] =
-    {
-        0.0f, /* DWRITE_FONT_STRETCH_UNDEFINED */
-        50.0f, /* DWRITE_FONT_STRETCH_ULTRA_CONDENSED */
-        62.5f, /* DWRITE_FONT_STRETCH_EXTRA_CONDENSED */
-        75.0f, /* DWRITE_FONT_STRETCH_CONDENSED */
-        87.5f, /* DWRITE_FONT_STRETCH_SEMI_CONDENSED */
-        100.0f, /* DWRITE_FONT_STRETCH_NORMAL */
-        112.5f, /* DWRITE_FONT_STRETCH_SEMI_EXPANDED */
-        125.0f, /* DWRITE_FONT_STRETCH_EXPANDED */
-        150.0f, /* DWRITE_FONT_STRETCH_EXTRA_EXPANDED */
-        200.0f, /* DWRITE_FONT_STRETCH_ULTRA_EXPANDED */
-    };
     BOOL has_wght = FALSE, has_wdth = FALSE, has_slnt = FALSE, has_ital = FALSE;
     const struct var_axis_record *records;
     const struct fvar_header *header;
@@ -6744,7 +6802,7 @@ HRESULT opentype_get_font_var_axis(const struct file_stream_desc *stream_desc, s
         (*axis)[i].default_value = GET_BE_FIXED(records[i].default_value);
         (*axis)[i].min_value = GET_BE_FIXED(records[i].min_value);
         (*axis)[i].max_value = GET_BE_FIXED(records[i].max_value);
-        if (GET_BE_WORD(records[i].flags & 0x1))
+        if (GET_BE_WORD(records[i].flags) & 0x1)
             (*axis)[i].attributes |= DWRITE_FONT_AXIS_ATTRIBUTES_HIDDEN;
         /* FIXME: set DWRITE_FONT_AXIS_ATTRIBUTES_VARIABLE */
 
@@ -6761,7 +6819,7 @@ HRESULT opentype_get_font_var_axis(const struct file_stream_desc *stream_desc, s
         if (!has_ital) opentype_font_var_add_static_axis(axis, &count, DWRITE_FONT_AXIS_TAG_ITALIC,
                 props.style == DWRITE_FONT_STYLE_ITALIC ? 1.0f : 0.0f);
         if (!has_wdth) opentype_font_var_add_static_axis(axis, &count, DWRITE_FONT_AXIS_TAG_WIDTH,
-                width_axis_values[props.stretch]);
+                opentype_get_width_axis_value(props.stretch));
         if (!has_slnt) opentype_font_var_add_static_axis(axis, &count, DWRITE_FONT_AXIS_TAG_SLANT, props.slant_angle);
     }
 

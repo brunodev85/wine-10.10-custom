@@ -303,7 +303,7 @@ static BOOL set_window_text( HWND hwnd, const void *text, BOOL ansi )
     }
     else str = NULL;
 
-    TRACE( "%s\n", debugstr_w(str) );
+    TRACE( "%p, %s\n", hwnd, debugstr_w(str) );
 
     if (!(win = get_win_ptr( hwnd )))
     {
@@ -375,7 +375,10 @@ static HICON get_window_icon( HWND hwnd, WPARAM type )
 
 static HICON set_window_icon( HWND hwnd, WPARAM type, HICON icon )
 {
-    HICON ret = 0;
+    HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
+    BOOL is_child = parent && parent != NtUserGetDesktopWindow();
+    HICON icon_small, ret = 0;
+    ICONINFO ii, ii_small;
     WND *win;
 
     if (!(win = get_win_ptr( hwnd ))) return 0;
@@ -414,9 +417,25 @@ static HICON set_window_icon( HWND hwnd, WPARAM type, HICON icon )
         win->hIcon = icon;
         break;
     }
+
+    icon = win->hIcon;
+    icon_small = win->hIconSmall2 ? win->hIconSmall2 : win->hIconSmall;
+    win->has_icons = !is_child;
     release_win_ptr( win );
 
-    user_driver->pSetWindowIcon( hwnd, type, icon );
+    if (!is_child && (icon = get_window_icon_info( hwnd, ICON_BIG, icon, &ii )))
+    {
+        icon_small = get_window_icon_info( hwnd, ICON_SMALL, icon_small, &ii_small );
+        user_driver->pSetWindowIcons( hwnd, icon, &ii, icon_small, &ii_small );
+        if (icon_small)
+        {
+            NtGdiDeleteObjectApp( ii_small.hbmColor );
+            NtGdiDeleteObjectApp( ii_small.hbmMask );
+        }
+        NtGdiDeleteObjectApp( ii.hbmColor );
+        NtGdiDeleteObjectApp( ii.hbmMask );
+    }
+
     return ret;
 }
 
@@ -662,7 +681,7 @@ static BOOL on_bottom_border( int hit )
  */
 static void sys_command_size_move( HWND hwnd, WPARAM wparam )
 {
-    DWORD msg_pos = NtUserGetThreadInfo()->message_pos;
+    DWORD msg_pos = NtUserGetMessagePos();
     BOOL thickframe, drag_full_windows = TRUE, moved = FALSE;
     RECT sizing_rect, mouse_rect, orig_rect;
     UINT hittest = wparam & 0x0f;
@@ -670,8 +689,8 @@ static void sys_command_size_move( HWND hwnd, WPARAM wparam )
     UINT style = get_window_long( hwnd, GWL_STYLE );
     POINT capture_point, pt;
     MINMAXINFO minmax;
-    HWND parent;
     UINT dpi;
+    HWND parent;
     HDC hdc;
     MSG msg;
 
@@ -788,7 +807,7 @@ static void sys_command_size_move( HWND hwnd, WPARAM wparam )
              * WM_LBUTTONUP. Detect that and terminate the loop as if we'd gotten it. */
             if (!(NtUserGetKeyState( VK_LBUTTON ) & 0x8000))
             {
-                DWORD last_pos = NtUserGetThreadInfo()->message_pos;
+                DWORD last_pos = NtUserGetMessagePos();
                 pt.x = ((int)(short)LOWORD( last_pos ));
                 pt.y = ((int)(short)HIWORD( last_pos ));
                 break;
@@ -947,6 +966,7 @@ static void track_nc_scroll_bar( HWND hwnd, WPARAM wparam, POINT pt )
 
 static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
 {
+    DWORD msgpos;
     POINT pos;
     RECT rect;
 
@@ -957,8 +977,9 @@ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
     if (call_hooks( WH_CBT, HCBT_SYSCOMMAND, wparam, lparam, 0 ))
         return 0;
 
-    pos.x = (short)LOWORD( NtUserGetThreadInfo()->message_pos );
-    pos.y = (short)HIWORD( NtUserGetThreadInfo()->message_pos );
+    msgpos = NtUserGetMessagePos();
+    pos.x = (short)LOWORD( msgpos );
+    pos.y = (short)HIWORD( msgpos );
     NtUserLogicalToPerMonitorDPIPhysicalPoint( hwnd, &pos );
     SetRect( &rect, pos.x, pos.y, pos.x, pos.y );
     rect = map_rect_virt_to_raw( rect, 0 );
@@ -976,8 +997,8 @@ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
         break;
 
     case SC_MINIMIZE:
-        NtUserShowOwnedPopups( hwnd, FALSE );
         NtUserShowWindow( hwnd, SW_MINIMIZE );
+        NtUserShowOwnedPopups( hwnd, FALSE );
         break;
 
     case SC_MAXIMIZE:
@@ -1463,7 +1484,7 @@ static void draw_close_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
     {
         /* Windows does not use SM_CXSMSIZE and SM_CYSMSIZE
          * it uses 11x11 for  the close button in tool window */
-        int bmp_height = muldiv( 11, get_dpi_for_window( hwnd ), 96 );
+        int bmp_height = map_user_dpi( 11, get_dpi_for_window( hwnd ) );
         int bmp_width = bmp_height;
         int caption_height = get_system_metrics( SM_CYSMCAPTION );
 
@@ -2194,7 +2215,7 @@ static LRESULT handle_nc_lbutton_down( HWND hwnd, WPARAM wparam, LPARAM lparam )
                 top = parent;
             }
 
-            if (set_foreground_window( top, TRUE ) || (get_active_window() == top))
+            if (set_foreground_window( top, TRUE, FALSE ) || (get_active_window() == top))
                 send_message( hwnd, WM_SYSCOMMAND, SC_MOVE + HTCAPTION, lparam );
             break;
         }
@@ -2805,7 +2826,7 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
             HELPINFO hi;
 
             hi.cbSize = sizeof(HELPINFO);
-            get_cursor_pos( &hi.MousePos );
+            NtUserGetCursorPos( &hi.MousePos );
             if (is_menu_active())
             {
                 MENUINFO info = { .cbSize = sizeof(info), .fMask = MIM_HELPID };
@@ -2829,12 +2850,55 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
 
     case WM_PRINT:
         if ((lparam & PRF_CHECKVISIBLE) && !is_window_visible ( hwnd )) break;
+        result = 1;
 
-        if (lparam & (PRF_CHILDREN | PRF_OWNED | PRF_NONCLIENT))
+        if (lparam & (PRF_OWNED | PRF_NONCLIENT))
             WARN( "WM_PRINT message with unsupported lparam %lx\n", lparam );
 
         if (lparam & PRF_ERASEBKGND) send_message( hwnd, WM_ERASEBKGND, wparam, 0 );
-        if (lparam & PRF_CLIENT) send_message(hwnd, WM_PRINTCLIENT, wparam, lparam );
+        if (lparam & PRF_CLIENT)
+        {
+            send_message( hwnd, WM_PRINTCLIENT, wparam, lparam );
+
+            if (lparam & PRF_CHILDREN)
+            {
+                HDC hdc = (HDC)wparam;
+                HWND *list, *child;
+                HRGN clip_rgn;
+                int old_clip;
+                POINT org;
+                RECT rect;
+                UINT dpi;
+
+                if ((list = list_window_children( hwnd )))
+                {
+                    clip_rgn = NtGdiCreateRectRgn( 0, 0, 0, 0 );
+
+                    for (child = list; *child; child++)
+                    {
+                        if (!(get_window_long( *child, GWL_STYLE ) & WS_VISIBLE))
+                            continue;
+
+                        dpi = NtUserGetDpiForWindow( *child );
+                        NtUserGetWindowRect( *child, &rect, dpi );
+                        NtUserMapWindowPoints( NULL, hwnd, (POINT *)&rect, 2, dpi );
+
+                        old_clip = NtGdiGetRandomRgn( hdc, clip_rgn, NTGDI_RGN_MIRROR_RTL | 1 );
+                        NtGdiIntersectClipRect( hdc, rect.left, rect.top, rect.right, rect.bottom );
+                        offset_viewport_org( hdc, rect.left, rect.top, &org );
+                        send_message( *child, WM_PRINT, wparam, PRF_NONCLIENT | PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN );
+                        set_viewport_org( hdc, org.x, org.y, NULL );
+                        if (old_clip == 0)
+                            NtGdiExtSelectClipRgn( hdc, NULL, RGN_COPY );
+                        else if (old_clip == 1)
+                            NtGdiExtSelectClipRgn( hdc, clip_rgn, RGN_COPY );
+                    }
+
+                    NtGdiDeleteObjectApp( clip_rgn );
+                    free( list );
+                }
+            }
+        }
         break;
 
     case WM_APPCOMMAND:
@@ -2904,7 +2968,7 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
         break;
 
     case WM_STYLECHANGED:
-        if (wparam == GWL_STYLE && (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED))
+        if ((LONG)wparam == GWL_STYLE && (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED))
         {
             STYLESTRUCT *style = (STYLESTRUCT *)lparam;
             if ((style->styleOld ^ style->styleNew) & (WS_CAPTION|WS_THICKFRAME|WS_VSCROLL|WS_HSCROLL))
@@ -2949,16 +3013,6 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
     return result;
 }
 
-static void update_children_window_state( HWND hwnd )
-{
-    HWND *children;
-    int i;
-
-    if (!(children = list_window_children( hwnd ))) return;
-    for (i = 0; children[i]; i++) update_window_state( children[i] );
-    free( children );
-}
-
 LRESULT desktop_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, BOOL ansi )
 {
     static const WCHAR wine_display_device_guidW[] =
@@ -2994,6 +3048,7 @@ LRESULT desktop_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
     case WM_DISPLAYCHANGE:
     {
         static RECT virtual_rect = {INT_MIN,INT_MIN,INT_MAX,INT_MAX};
+        HWND *children;
 
         RECT new_rect = get_virtual_screen_rect( 0, MDT_DEFAULT ), old_rect = virtual_rect;
         UINT context, flags = 0;
@@ -3015,7 +3070,14 @@ LRESULT desktop_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
                             flags | SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE );
         NtUserSetThreadDpiAwarenessContext( context );
 
-        update_children_window_state( hwnd );
+        /* invalidate and update toplevel window positions for the new display settings */
+        children = list_window_children( hwnd );
+        for (int i = 0; children && children[i]; i++)
+        {
+            NtUserRedrawWindow( children[i], NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN );
+            update_window_state( children[i] );
+        }
+        free( children );
 
         return 0;
     }

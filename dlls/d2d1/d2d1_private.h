@@ -381,7 +381,8 @@ HRESULT d2d_image_brush_create(ID2D1Factory *factory, ID2D1Image *image,
         struct d2d_brush **brush);
 void d2d_brush_bind_resources(struct d2d_brush *brush, struct d2d_device_context *context,
         unsigned int brush_idx);
-BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_brush_cb *cb);
+BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_device_context *context,
+        struct d2d_brush_cb *cb);
 struct d2d_brush *unsafe_impl_from_ID2D1Brush(ID2D1Brush *iface);
 
 struct d2d_stroke_style
@@ -410,12 +411,25 @@ struct d2d_layer
 
 HRESULT d2d_layer_create(ID2D1Factory *factory, const D2D1_SIZE_F *size, struct d2d_layer **layer);
 
+enum d2d_mesh_state
+{
+    D2D_MESH_STATE_INITIAL = 0,
+    D2D_MESH_STATE_OPEN,
+    D2D_MESH_STATE_CLOSED,
+};
+
 struct d2d_mesh
 {
     ID2D1Mesh ID2D1Mesh_iface;
+    ID2D1TessellationSink ID2D1TessellationSink_iface;
     LONG refcount;
 
     ID2D1Factory *factory;
+    enum d2d_mesh_state state;
+
+    D2D1_TRIANGLE *triangles;
+    size_t count;
+    size_t size;
 };
 
 HRESULT d2d_mesh_create(ID2D1Factory *factory, struct d2d_mesh **mesh);
@@ -446,6 +460,40 @@ HRESULT d2d_bitmap_create_from_wic_bitmap(struct d2d_device_context *context, IW
         const D2D1_BITMAP_PROPERTIES1 *desc, struct d2d_bitmap **bitmap);
 unsigned int d2d_get_bitmap_options_for_surface(IDXGISurface *surface);
 struct d2d_bitmap *unsafe_impl_from_ID2D1Bitmap(ID2D1Bitmap *iface);
+
+struct d2d_sprite
+{
+    D2D1_RECT_F dest;
+    D2D1_RECT_U source;
+    D2D1_COLOR_F color;
+    D2D1_MATRIX_3X2_F transform;
+};
+
+struct d2d_sprite_batch
+{
+    ID2D1SpriteBatch ID2D1SpriteBatch_iface;
+    LONG refcount;
+
+    ID2D1Factory *factory;
+    size_t sprites_size;
+    size_t sprite_count;
+    struct d2d_sprite *sprites;
+};
+
+HRESULT d2d_sprite_batch_create(ID2D1Factory *factory, struct d2d_sprite_batch **batch);
+struct d2d_sprite_batch *unsafe_impl_from_ID2D1SpriteBatch(ID2D1SpriteBatch *iface);
+
+struct d2d_svg_doc
+{
+    ID2D1SvgDocument ID2D1SvgDocument_iface;
+    LONG refcount;
+
+    ID2D1Factory *factory;
+    D2D1_SIZE_F viewport_size;
+};
+
+HRESULT d2d_svg_doc_create(struct d2d_device_context *context, IStream *input_xml_stream,
+        D2D1_SIZE_F viewport_size, struct d2d_svg_doc **svg);
 
 struct d2d_state_block
 {
@@ -498,10 +546,20 @@ struct d2d_curve_outline_vertex
     D2D1_POINT_2F prev, next;
 };
 
+struct d2d_geometry;
+
+struct d2d_geometry_ops
+{
+    void (*stream)(struct d2d_geometry *geometry, const D2D_MATRIX_3X2_F *transform,
+            ID2D1GeometrySink *sink);
+};
+
 struct d2d_geometry
 {
     ID2D1Geometry ID2D1Geometry_iface;
     LONG refcount;
+
+    const struct d2d_geometry_ops *ops;
 
     ID2D1Factory *factory;
 
@@ -567,7 +625,9 @@ struct d2d_geometry
             size_t figure_count;
 
             enum d2d_geometry_state state;
+            HRESULT code;
             D2D1_FILL_MODE fill_mode;
+            UINT32 segment_flags;
             UINT32 segment_count;
 
             D2D1_RECT_F bounds;
@@ -590,6 +650,7 @@ struct d2d_geometry
             ID2D1Geometry **src_geometries;
             UINT32 geometry_count;
             D2D1_FILL_MODE fill_mode;
+            ID2D1PathGeometry *path;
         } group;
     } u;
 };
@@ -606,6 +667,23 @@ void d2d_transformed_geometry_init(struct d2d_geometry *geometry, ID2D1Factory *
 HRESULT d2d_geometry_group_init(struct d2d_geometry *geometry, ID2D1Factory *factory,
         D2D1_FILL_MODE fill_mode, ID2D1Geometry **src_geometries, unsigned int geometry_count);
 struct d2d_geometry *unsafe_impl_from_ID2D1Geometry(ID2D1Geometry *iface);
+
+struct d2d_geometry_realization
+{
+    ID2D1GeometryRealization ID2D1GeometryRealization_iface;
+    LONG refcount;
+
+    ID2D1Factory *factory;
+    ID2D1Geometry *geometry;
+    bool filled;
+
+    ID2D1StrokeStyle *stroke_style;
+    float stroke_width;
+};
+
+HRESULT d2d_geometry_realization_init(struct d2d_geometry_realization *realization,
+        ID2D1Factory *factory, ID2D1Geometry *geometry);
+struct d2d_geometry_realization *unsafe_impl_from_ID2D1GeometryRealization(ID2D1GeometryRealization *iface);
 
 struct d2d_device
 {
@@ -886,6 +964,9 @@ void d2d_command_list_draw_glyph_run(struct d2d_command_list *command_list,
 void d2d_command_list_draw_bitmap(struct d2d_command_list *command_list, ID2D1Bitmap *bitmap,
         const D2D1_RECT_F *dst_rect, float opacity, D2D1_INTERPOLATION_MODE interpolation_mode,
         const D2D1_RECT_F *src_rect, const D2D1_MATRIX_4X4_F *perspective_transform);
+void d2d_command_list_draw_sprite_batch(struct d2d_command_list *command_list, ID2D1SpriteBatch *sprite_batch,
+        UINT32 start_index, UINT32 sprite_count, ID2D1Bitmap *bitmap, D2D1_BITMAP_INTERPOLATION_MODE interpolation_mode,
+        D2D1_SPRITE_OPTIONS sprite_options);
 void d2d_command_list_draw_image(struct d2d_command_list *command_list, ID2D1Image *image,
         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
         D2D1_COMPOSITE_MODE composite_mode);
@@ -894,7 +975,7 @@ void d2d_command_list_fill_mesh(struct d2d_command_list *command_list, const str
 void d2d_command_list_fill_opacity_mask(struct d2d_command_list *command_list, const struct d2d_device_context *context,
         ID2D1Bitmap *bitmap, ID2D1Brush *orig_brush, const D2D1_RECT_F *dst_rect, const D2D1_RECT_F *src_rect);
 void d2d_command_list_push_layer(struct d2d_command_list *command_list, const struct d2d_device_context *context,
-        const D2D1_LAYER_PARAMETERS1 *params, ID2D1Layer *layer);
+        const D2D1_LAYER_PARAMETERS1 *params);
 void d2d_command_list_pop_layer(struct d2d_command_list *command_list);
 
 static inline BOOL d2d_array_reserve(void **elements, size_t *capacity, size_t count, size_t size)
@@ -969,6 +1050,13 @@ static inline void d2d_point_transform(D2D1_POINT_2F *dst, const D2D1_MATRIX_3X2
     dst->y = x * matrix->_12 + y * matrix->_22 + matrix->_32;
 }
 
+static inline void d2d_bezier_segment_transform(D2D1_BEZIER_SEGMENT *segment, const D2D1_MATRIX_3X2_F *matrix)
+{
+    d2d_point_transform(&segment->point1, matrix, segment->point1.x, segment->point1.y);
+    d2d_point_transform(&segment->point2, matrix, segment->point2.x, segment->point2.y);
+    d2d_point_transform(&segment->point3, matrix, segment->point3.x, segment->point3.y);
+}
+
 static inline void d2d_rect_expand(D2D1_RECT_F *dst, const D2D1_POINT_2F *point)
 {
     if (point->x < dst->left)
@@ -1007,6 +1095,13 @@ static inline const char *debug_d2d_point_2l(const D2D1_POINT_2L *point)
     return wine_dbg_sprintf("{%ld, %ld}", point->x, point->y);
 }
 
+static inline const char *debug_d2d_point_2u(const D2D1_POINT_2U *point)
+{
+    if (!point)
+        return "(null)";
+    return wine_dbg_sprintf("{%u, %u}", point->x, point->y);
+}
+
 static inline const char *debug_d2d_rect_f(const D2D1_RECT_F *rect)
 {
     if (!rect)
@@ -1019,6 +1114,13 @@ static inline const char *debug_d2d_rect_l(const D2D1_RECT_L *rect)
     if (!rect)
         return "(null)";
     return wine_dbg_sprintf("(%ld, %ld)-(%ld, %ld)", rect->left, rect->top, rect->right, rect->bottom);
+}
+
+static inline const char *debug_d2d_rect_u(const D2D1_RECT_U *rect)
+{
+    if (!rect)
+        return "(null)";
+    return wine_dbg_sprintf("(%u, %u)-(%u, %u)", rect->left, rect->top, rect->right, rect->bottom);
 }
 
 static inline const char *debug_d2d_rounded_rect(const D2D1_ROUNDED_RECT *rounded_rect)

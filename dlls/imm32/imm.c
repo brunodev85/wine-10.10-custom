@@ -680,6 +680,12 @@ static BOOL CALLBACK enum_activate_layout( HIMC himc, LPARAM lparam )
     return TRUE;
 }
 
+static BOOL CALLBACK enum_deactivate_layout( HIMC himc, LPARAM lparam )
+{
+    ImmNotifyIME( himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0 );
+    return TRUE;
+}
+
 BOOL WINAPI ImmActivateLayout( HKL hkl )
 {
     TRACE( "hkl %p\n", hkl );
@@ -760,8 +766,9 @@ static void input_context_init( INPUTCONTEXT *ctx )
 static void IMM_FreeThreadData(void)
 {
     struct coinit_spy *spy;
+    HIMC default_imc = (HIMC)NtUserGetThreadState( UserThreadStateDefaultInputContext );
 
-    free_input_context_data( UlongToHandle( NtUserGetThreadInfo()->default_imc ) );
+    free_input_context_data( default_imc );
     if ((spy = get_thread_coinit_spy())) IInitializeSpy_Release( &spy->IInitializeSpy_iface );
 }
 
@@ -932,9 +939,8 @@ static struct imc *get_imc_data( HIMC handle )
 
 static struct imc *default_input_context(void)
 {
-    UINT *himc = &NtUserGetThreadInfo()->default_imc;
-    if (!*himc) *himc = (UINT_PTR)NtUserCreateInputContext( 0 );
-    return get_imc_data( (HIMC)(UINT_PTR)*himc );
+    HIMC himc = (HIMC)NtUserGetThreadState( UserThreadStateDefaultInputContext );
+    return get_imc_data( himc );
 }
 
 static HWND get_ime_ui_window(void)
@@ -984,7 +990,9 @@ static BOOL IMM_DestroyContext(HIMC hIMC)
  */
 BOOL WINAPI ImmDestroyContext(HIMC hIMC)
 {
-    if ((UINT_PTR)hIMC == NtUserGetThreadInfo()->default_imc) return FALSE;
+    HIMC default_imc = (HIMC)NtUserGetThreadState( UserThreadStateDefaultInputContext );
+
+    if (hIMC == default_imc) return FALSE;
     if (NtUserQueryInputContext( hIMC, NtUserInputContextThreadId ) != GetCurrentThreadId()) return FALSE;
     return IMM_DestroyContext(hIMC);
 }
@@ -3073,13 +3081,18 @@ BOOL WINAPI ImmGenerateMessage( HIMC himc )
     while (ctx->dwNumMsgBuf--)
     {
         TRANSMSG *msgs, msg;
-        if (!(msgs = ImmLockIMCC( ctx->hMsgBuf ))) return FALSE;
+        if (!(msgs = ImmLockIMCC( ctx->hMsgBuf )))
+        {
+            ImmUnlockIMC( himc );
+            return FALSE;
+        }
         msg = msgs[0];
         memmove( msgs, msgs + 1, ctx->dwNumMsgBuf * sizeof(*msgs) );
         ImmUnlockIMCC( ctx->hMsgBuf );
         SendMessageW( ctx->hWnd, msg.message, msg.wParam, msg.lParam );
     }
     ctx->dwNumMsgBuf++;
+    ImmUnlockIMC( himc );
 
     return TRUE;
 }
@@ -3263,6 +3276,7 @@ static LRESULT ime_internal_msg( WPARAM wparam, LPARAM lparam)
         SendMessageW( hwnd, WM_IME_SELECT, TRUE, lparam );
         break;
    case IME_INTERNAL_HKL_DEACTIVATE:
+        ImmEnumInputContext( 0, enum_deactivate_layout, 0 );
         if (!(hwnd = get_ime_ui_window())) break;
         SendMessageW( hwnd, WM_IME_SELECT, FALSE, lparam );
         break;

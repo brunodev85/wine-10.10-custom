@@ -28,6 +28,7 @@
 #include <initguid.h>
 #include <d3d9on12.h>
 #include <dxgi1_4.h>
+#include <psapi.h>
 
 static HMODULE d3d9_handle = 0;
 static HMODULE d3d12_handle = 0;
@@ -2549,12 +2550,9 @@ static void test_reset(void)
     d3dpp.EnableAutoDepthStencil = FALSE;
     d3dpp.AutoDepthStencilFormat = D3DFMT_D24S8;
 
-    if (FAILED(hr = IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL,
-            hwnd, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &d3dpp, &device2)))
-    {
-        skip("Failed to create device, hr %#lx.\n", hr);
-        goto cleanup;
-    }
+    hr = IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL,
+            hwnd, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &d3dpp, &device2);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
 
     hr = IDirect3DDevice9_TestCooperativeLevel(device2);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
@@ -2569,12 +2567,10 @@ static void test_reset(void)
     hr = IDirect3DDevice9_Reset(device2, &d3dpp);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
 
-    if (FAILED(hr)) goto cleanup;
-
     hr = IDirect3DDevice9_GetDepthStencilSurface(device2, &surface);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
     ok(surface != NULL, "Depth stencil should not be NULL\n");
-    if (surface) IDirect3DSurface9_Release(surface);
+    IDirect3DSurface9_Release(surface);
 
 cleanup:
     free(modes);
@@ -3095,6 +3091,8 @@ static void test_draw_primitive(void)
         {{-1.0f, -1.0f, 0.0f}, 0xffff0000},
         {{-1.0f,  1.0f, 0.0f}, 0xffff0000},
         {{ 1.0f,  1.0f, 0.0f}, 0xffff0000},
+        {{ 1.0f, -1.0f, 0.0f}, 0xffff0000},
+        {{ 1.0f, -1.0f, 0.0f}, 0xffff0000},
         {{ 1.0f, -1.0f, 0.0f}, 0xffff0000},
     };
     static const WORD indices[] = {0, 1, 2, 3, 0, 2};
@@ -13049,6 +13047,7 @@ static void test_lockable_backbuffer(void)
 {
     D3DPRESENT_PARAMETERS present_parameters = {0};
     struct device_desc device_desc;
+    IDirect3DSwapChain9 *swapchain;
     IDirect3DSurface9 *surface;
     IDirect3DDevice9 *device;
     D3DLOCKED_RECT lockrect;
@@ -13127,8 +13126,20 @@ static void test_lockable_backbuffer(void)
     ok(SUCCEEDED(hr), "Failed to unlock rect, hr %#lx.\n", hr);
 
     IDirect3DSurface9_Release(surface);
+
+    present_parameters.hDeviceWindow = NULL;
+    present_parameters.MultiSampleType = D3DMULTISAMPLE_4_SAMPLES;
+    hr = IDirect3DDevice9_CreateAdditionalSwapChain(device, &present_parameters, &swapchain);
+    ok(hr == D3DERR_INVALIDCALL, "Unexpected hr %#lx.\n", hr);
+
     refcount = IDirect3DDevice9_Release(device);
     ok(!refcount, "Device has %lu references left.\n", refcount);
+
+    present_parameters.hDeviceWindow = window;
+    hr = IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &present_parameters, &device);
+    ok(hr == D3DERR_INVALIDCALL, "Unexpected hr %#lx.\n", hr);
+
     IDirect3D9_Release(d3d);
     DestroyWindow(window);
 }
@@ -13270,6 +13281,13 @@ static void test_swapchain_multisample_reset(void)
 
     hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xffffffff, 1.0f, 0);
     ok(hr == D3D_OK, "Failed to clear, hr %#lx.\n", hr);
+
+    /* Lockable back buffer flag is not allowed. */
+    d3dpp.Flags = D3DPRESENTFLAG_LOCKABLE_BACKBUFFER;
+    hr = IDirect3DDevice9_Reset(device, &d3dpp);
+    ok(hr == D3DERR_INVALIDCALL, "Unexpected hr %#lx.\n", hr);
+    hr = IDirect3DDevice9_TestCooperativeLevel(device);
+    ok(hr == D3DERR_DEVICENOTRESET, "TestCooperativeLevel returned hr %#lx.\n", hr);
 
     refcount = IDirect3DDevice9_Release(device);
     ok(!refcount, "Device has %lu references left.\n", refcount);
@@ -13986,7 +14004,7 @@ static void test_resource_access(void)
         {
             if (!skip_ati2n_once)
             {
-                skip("ATI2N texture not supported.\n");
+                skip("ATI2N volume texture not supported.\n");
                 skip_ati2n_once = TRUE;
             }
             continue;
@@ -14942,6 +14960,48 @@ static void test_cursor_clipping(void)
     DestroyWindow(window);
 }
 
+static void test_present_destroyed_window(void)
+{
+    IDirect3DDevice9 *device;
+    unsigned int i;
+    IDirect3D9 *d3d;
+    ULONG refcount;
+    HWND window;
+    HRESULT hr;
+
+    window = create_window();
+    d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    ok(!!d3d, "Failed to create a D3D object.\n");
+    if (!(device = create_device(d3d, window, NULL)))
+    {
+        skip("Failed to create a D3D device, skipping tests.\n");
+        IDirect3D9_Release(d3d);
+        DestroyWindow(window);
+        return;
+    }
+
+    hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xff00ff00, 0.0f, 0);
+    ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+    hr = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
+    ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+
+    SetWindowPos(window, NULL, 0, 0, 800, 600, SWP_NOMOVE | SWP_NOZORDER);
+    DestroyWindow(window);
+
+    for (i = 0; i < 3; ++i)
+    {
+        hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xffff0000, 0.0f, 0);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
+        /* Windows 10 1809+ returns S_PRESENT_OCCLUDED, earlier versions return D3D_OK. */
+        ok(hr == D3D_OK || hr == S_PRESENT_OCCLUDED, "Present %u: got hr %#lx.\n", i, hr);
+    }
+
+    refcount = IDirect3DDevice9_Release(device);
+    ok(!refcount, "Device has %lu references left.\n", refcount);
+    IDirect3D9_Release(d3d);
+}
+
 static void test_window_position(void)
 {
     unsigned int adapter_idx, adapter_count;
@@ -15292,9 +15352,65 @@ static void test_d3d9on12(void)
     ok(ref == 0, "Got refcount %lu.\n", ref);
     ref = IDirect3DDevice9_Release(device);
     ok(ref == 0, "Got refcount %lu.\n", ref);
-out:
     IDirect3D9_Release(d3d9);
+
+out:
     DestroyWindow(window);
+}
+
+/* BFME Online Arena hooks the IDirect3DDevice9 vtbl, getting its address by
+ * searching for this sequence. Test that this reliably works. */
+static void test_device_vtbl_initialization_assembly_hook(void)
+{
+#ifdef __i386__
+    const unsigned char *base, *p;
+    IDirect3DDevice9Vtbl *vtbl;
+    IDirect3DDevice9 *device;
+    BOOL found = FALSE;
+    IDirect3D9 *d3d;
+    ULONG refcount;
+    MODULEINFO mi;
+    HWND window;
+    BOOL ret;
+
+    window = create_window();
+    d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    ok(!!d3d, "Failed to create a D3D object.\n");
+    if (!(device = create_device(d3d, window, NULL)))
+    {
+        skip("Failed to create a D3D device, skipping tests.\n");
+        goto done;
+    }
+
+    ret = GetModuleInformation(GetCurrentProcess(), GetModuleHandleA("d3d9.dll"), &mi, sizeof(mi));
+    ok(ret, "Failed to get module information, error %lu.\n", GetLastError());
+    base = (const unsigned char *)mi.lpBaseOfDll;
+
+    for (p = base; p + 14 <= base + mi.SizeOfImage; ++p)
+    {
+        if (p[0] == 0xc7 && p[1] == 0x06
+                && p[6] == 0x89 && p[7] == 0x86
+                && p[12] == 0x89 && p[13] == 0x86)
+        {
+            found = TRUE;
+            break;
+        }
+    }
+    ok(found, "Could not find device vtbl initialization sequence.\n");
+
+    memcpy(&vtbl, p + 2, sizeof(vtbl));
+
+    /* On modern Windows this seems to be similarly decoy code.
+     * The vtbl pointer doesn't match, and neither do multiple of the functions.
+     * At least one of the functions actually hooked, Present, still matches. */
+    ok(vtbl->Present == device->lpVtbl->Present, "Got different Present() addresses.\n");
+
+    refcount = IDirect3DDevice9_Release(device);
+    ok(!refcount, "Device has %lu references left.\n", refcount);
+done:
+    IDirect3D9_Release(d3d);
+    DestroyWindow(window);
+#endif
 }
 
 START_TEST(device)
@@ -15433,7 +15549,9 @@ START_TEST(device)
     test_creation_parameters();
     test_cursor_clipping();
     test_window_position();
+    test_present_destroyed_window();
     test_d3d9on12();
+    test_device_vtbl_initialization_assembly_hook();
 
     UnregisterClassA("d3d9_test_wc", GetModuleHandleA(NULL));
 }

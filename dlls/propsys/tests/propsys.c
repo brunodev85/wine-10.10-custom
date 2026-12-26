@@ -27,14 +27,16 @@
 
 #include "windef.h"
 #include "winbase.h"
-#include "initguid.h"
 #include "objbase.h"
 #include "propsys.h"
 #include "propvarutil.h"
 #include "strsafe.h"
+#include "propkey.h"
 #include "wine/test.h"
 
-DEFINE_GUID(GUID_NULL,0,0,0,0,0,0,0,0,0,0,0);
+#include "cguid.h"
+
+#include "initguid.h"
 DEFINE_GUID(dummy_guid, 0xdeadbeef, 0xdead, 0xbeef, 0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe);
 DEFINE_GUID(expect_guid, 0x12345678, 0x1234, 0x1234, 0x12, 0x34, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12);
 DEFINE_GUID(PKEY_WineTest, 0x7b317433, 0xdfa3, 0x4c44, 0xad, 0x3e, 0x2f, 0x80, 0x4b, 0x90, 0xdb, 0xf4);
@@ -54,6 +56,13 @@ static void _expect_ref(IUnknown *obj, ULONG ref, int line)
     IUnknown_AddRef(obj);
     rc = IUnknown_Release(obj);
     ok_(__FILE__,line)(rc == ref, "expected refcount %ld, got %ld\n", ref, rc);
+}
+
+static inline const char *debugstr_propkey(const PROPERTYKEY *key)
+{
+    if (!key)
+        return "(null)";
+    return wine_dbg_sprintf("{%s,%04lx}", wine_dbgstr_guid(&key->fmtid), key->pid);
 }
 
 static void test_PSStringFromPropertyKey(void)
@@ -566,7 +575,10 @@ static void test_InitPropVariantFromBuffer(void)
 
 static void test_PropVariantToGUID(void)
 {
+    SAFEARRAYBOUND arrbounds;
     PROPVARIANT propvar;
+    SAFEARRAY *arr;
+    void *buf;
     VARIANT var;
     GUID guid;
     HRESULT hres;
@@ -635,6 +647,25 @@ static void test_PropVariantToGUID(void)
     ok(hres == S_OK, "PropVariantToGUID failed %lx\n", hres);
     ok(IsEqualGUID(&dummy_guid, &guid), "incorrect GUID created: %s\n", wine_dbgstr_guid(&guid));
     PropVariantClear(&propvar);
+
+    arrbounds.lLbound = 0;
+    arrbounds.cElements = sizeof(GUID);
+    arr = SafeArrayCreate(VT_UI1, 1, &arrbounds);
+    ok(!!arr, "SafeArrayCreate failed\n");
+    hres = SafeArrayAccessData(arr, &buf);
+    ok(hres == S_OK, "SafeArrayAccessData failed %lx\n", hres);
+    memcpy(buf, &dummy_guid, sizeof(GUID));
+    hres = SafeArrayUnaccessData(arr);
+    ok(hres == S_OK, "SafeArrayUnaccessData failed %lx\n", hres);
+    propvar.vt = VT_ARRAY | VT_UI1;
+    propvar.parray = arr;
+    memset(&guid, 0, sizeof(guid));
+    hres = PropVariantToGUID(&propvar, &guid);
+    todo_wine
+    ok(hres == S_OK, "PropVariantToGUID failed %lx\n", hres);
+    if (SUCCEEDED(hres))
+        ok(IsEqualGUID(&guid, &dummy_guid), "incorrect GUID created: %s\n", debugstr_guid(&guid));
+    PropVariantClear(&propvar);
 }
 
 static void test_PropVariantToStringAlloc(void)
@@ -692,6 +723,7 @@ static void test_PropVariantCompareEx(void)
     SAFEARRAY emptysafearray;
     unsigned char bytevector1[] = {1,2,3};
     unsigned char bytevector2[] = {4,5,6};
+    WCHAR buff[100];
 
     PropVariantInit(&empty);
     PropVariantInit(&null);
@@ -851,6 +883,12 @@ static void test_PropVariantCompareEx(void)
     res = PropVariantCompareEx(&clsid, &clsid_null, 0, PVCF_TREATEMPTYASGREATERTHAN);
     ok(res == -1, "res=%i\n", res);
 
+    var1.vt = VT_LPWSTR;
+    var1.pwszVal = buff;
+    wcscpy(buff, L"{deadbeef-dead-beef-dead-beefcafebabe}");
+    res = PropVariantCompareEx(&clsid, &var1, 0, 0);
+    ok(res == 0, "res=%i\n", res);
+
     /* VT_R4/VT_R8 */
     res = PropVariantCompareEx(&r4_0, &r8_0, 0, 0);
     todo_wine
@@ -945,6 +983,61 @@ static void test_PropVariantCompareEx(void)
     SysFreeString(str_2.bstrVal);
     SysFreeString(str_02.bstrVal);
     SysFreeString(str_b.bstrVal);
+}
+
+static void test_VariantCompare(void)
+{
+    static struct
+    {
+        DWORD len;
+        WCHAR string[8];
+    } bstr_66 = { 4, L"66" },
+        bstr_066 = { 6, L"066" };
+    static SAFEARRAY emptysafearray = {
+        .cDims = 1, .fFeatures = FADF_FIXEDSIZE, .cbElements = 4
+    };
+
+    static const struct
+    {
+        VARIANT v1;
+        VARIANT v2;
+        INT ret;
+    } test_data[] = {
+        /* matching variant type */
+        { {.vt = VT_EMPTY}, {.vt = VT_EMPTY}, 0 },
+        { {.vt = VT_I1, .cVal = 66}, {.vt = VT_I1, .cVal = 66}, 0 },
+        { {.vt = VT_I1, .cVal = 33}, {.vt = VT_I1, .cVal = 66}, -1 },
+        { {.vt = VT_I4, .lVal = 66}, {.vt = VT_I4, .lVal = 66}, 0 },
+        { {.vt = VT_I4, .lVal = 33}, {.vt = VT_I4, .lVal = 66}, -1 },
+        { {.vt = VT_UI4, .ulVal = 66}, {.vt = VT_UI4, .ulVal = 66}, 0 },
+        { {.vt = VT_UI4, .ulVal = 33}, {.vt = VT_UI4, .ulVal = 66}, -1 },
+        { {.vt = VT_BSTR, .bstrVal = bstr_66.string}, {.vt = VT_BSTR, .bstrVal = bstr_66.string}, 0 },
+        { {.vt = VT_BSTR, .bstrVal = bstr_66.string}, {.vt = VT_BSTR, .bstrVal = bstr_066.string}, 1 },
+        /* non-matching variant type */
+        { {.vt = VT_EMPTY}, {.vt = VT_NULL}, 0 },
+        { {.vt = VT_I4, .lVal = 66}, {.vt = VT_NULL}, 1 },
+        { {.vt = VT_I4 | VT_ARRAY, .parray = &emptysafearray}, {.vt = VT_NULL}, 1 },
+        { {.vt = VT_UI2, .uiVal = 66}, {.vt = VT_UI4, .ulVal = 99}, -1},
+        { {.vt = VT_UI8, .ullVal = 1}, {.vt = VT_I8, .llVal = -1}, 1 },
+        { {.vt = VT_UI4, .ulVal = 0}, {.vt = VT_I4, .lVal = -1}, 1},
+        /* not handled arguments */
+        { {.vt = VT_INT, .intVal = 1}, {.vt = VT_INT, .intVal = 0}, 0 },
+        { {.vt = VT_UINT, .uintVal = 1}, {.vt = VT_UINT, .uintVal = 0}, 0 },
+        { {.vt = VT_I1, .cVal = 66}, {.vt = VT_I2, .cVal = 99}, 0},
+        { {.vt = VT_UI8, .ullVal = 65}, {.vt = VT_BSTR, .bstrVal = bstr_66.string}, 0 },
+    };
+    int ret;
+
+    for (int i = 0; i < ARRAY_SIZE(test_data); i++)
+    {
+        winetest_push_context("%d) v1 = %s, v2 = %s", i,
+                debugstr_variant(&test_data[i].v1), debugstr_variant(&test_data[i].v2));
+        ret = VariantCompare(&test_data[i].v1, &test_data[i].v2);
+        ok(ret == test_data[i].ret, "got %d\n", ret);
+        ret = VariantCompare(&test_data[i].v2, &test_data[i].v1);
+        ok(ret == -test_data[i].ret, "got %d\n", ret);
+        winetest_pop_context();
+    }
 }
 
 static void test_intconversions(void)
@@ -1613,11 +1706,95 @@ static void test_PropVariantChangeType_R8(void)
        "Unexpected value %f.\n", dest.dblVal);
 }
 
+static void test_PropVariantChangeType_CLSID(void)
+{
+    static const struct {
+        const WCHAR *str;
+        const GUID *guid;
+        HRESULT hr;
+    } test_cases[] = {
+        {dummy_guid_str, &dummy_guid, S_OK},
+        {L"{deadbeef-dead-beef-dead-beefcafebabe}", &dummy_guid, S_OK},
+        {L"DEADBEEF-DEAD-BEEF-DEAD-BEEFCAFEBABE", NULL, E_INVALIDARG},
+        {L"foo", NULL, E_INVALIDARG},
+        {L"", NULL, E_INVALIDARG},
+    };
+    SAFEARRAYBOUND arrbounds;
+    PROPVARIANT src, dest;
+    SAFEARRAY *arr;
+    HRESULT hr;
+    void *buf;
+    SIZE_T i;
+
+    for (i = 0; i < ARRAY_SIZE(test_cases); i++)
+    {
+        winetest_push_context("test_cases[%Iu]", i);
+        PropVariantInit(&src);
+        src.vt = VT_LPWSTR;
+        src.pwszVal = CoTaskMemAlloc((wcslen(test_cases[i].str) + 1) * sizeof(WCHAR));
+        wcscpy(src.pwszVal, test_cases[i].str);
+        hr = PropVariantChangeType(&dest, &src, 0, VT_CLSID);
+        ok(hr == test_cases[i].hr, "Unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            ok(dest.vt == VT_CLSID, "Unexecpted type %d.\n", dest.vt);
+            ok(IsEqualGUID(dest.puuid, test_cases[i].guid), "Unexpected value %s.\n", debugstr_guid(dest.puuid));
+        }
+
+        PropVariantClear(&src);
+        PropVariantClear(&dest);
+        src.vt = VT_BSTR;
+        src.bstrVal = SysAllocString(test_cases[i].str);
+        hr = PropVariantChangeType(&dest, &src, 0, VT_CLSID);
+        ok(hr == test_cases[i].hr, "Unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            ok(dest.vt == VT_CLSID, "Unexpected type %d.\n", dest.vt);
+            ok(IsEqualGUID(dest.puuid, test_cases[i].guid), "Unexpected value %s.\n", debugstr_guid(dest.puuid));
+        }
+        PropVariantClear(&src);
+        PropVariantClear(&dest);
+        winetest_pop_context();
+    }
+
+    arrbounds.lLbound = 0;
+    arrbounds.cElements = sizeof(GUID);
+    arr = SafeArrayCreate(VT_UI1, 1, &arrbounds);
+    ok(!!arr, "SafeArrayCreate failed.\n");
+    hr = SafeArrayAccessData(arr, &buf);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    memcpy(buf, &dummy_guid, sizeof(GUID));
+    hr = SafeArrayUnaccessData(arr);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    src.vt = VT_ARRAY | VT_UI1;
+    src.parray = arr;
+    hr = PropVariantChangeType(&dest, &src, 0, VT_CLSID);
+    todo_wine
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        ok(dest.vt == VT_CLSID, "Unexpected type %d.\n", dest.vt);
+        ok(IsEqualGUID(dest.puuid, &dummy_guid), "Unexpected value %s.\n", debugstr_guid(dest.puuid));
+    }
+    PropVariantClear(&src);
+    PropVariantClear(&dest);
+
+    hr = InitPropVariantFromCLSID(&dummy_guid, &src);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = PropVariantChangeType(&dest, &src, 0, VT_CLSID);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(dest.vt == VT_CLSID, "Unexpected type %d.\n", dest.vt);
+    ok(IsEqualGUID(dest.puuid, &dummy_guid), "Unexpected value %s.\n", debugstr_guid(dest.puuid));
+    PropVariantClear(&src);
+    PropVariantClear(&dest);
+}
+
 static void test_PropVariantChangeType(void)
 {
     test_PropVariantChangeType_LPWSTR();
     test_PropVariantChangeType_UI4();
     test_PropVariantChangeType_R8();
+    test_PropVariantChangeType_CLSID();
 }
 
 static void test_InitPropVariantFromCLSID(void)
@@ -2361,6 +2538,42 @@ static void test_PSCreateMemoryPropertyStore(void)
     IPropertyStoreCache_Release(propstorecache);
 }
 
+static void test_marshalling(void)
+{
+    IPropertyStore *propstore;
+    IMarshal *marshal;
+    IGlobalInterfaceTable *pGIT;
+    DWORD cookie;
+    HRESULT hr;
+
+    CoInitialize(NULL);
+
+    hr = CoCreateInstance(&CLSID_StdGlobalInterfaceTable, NULL,
+                      CLSCTX_INPROC_SERVER, &IID_IGlobalInterfaceTable,
+                      (void**)&pGIT);
+
+    hr = PSCreateMemoryPropertyStore(&IID_IPropertyStore, (void **)&propstore);
+    ok(hr == S_OK, "PSCreateMemoryPropertyStore failed: 0x%08lx.\n", hr);
+
+    hr = IPropertyStore_QueryInterface(propstore, &IID_IMarshal, (void**)&marshal);
+    todo_wine
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (hr == S_OK)
+        IMarshal_Release(marshal);
+
+    hr = IGlobalInterfaceTable_RegisterInterfaceInGlobal(pGIT, (IUnknown*)propstore, &IID_IPropertyStore, &cookie);
+    ok(hr == S_OK, "RegisterInterfaceInGlobal failed: 0x%08lx.\n", hr);
+
+    hr = IGlobalInterfaceTable_RevokeInterfaceFromGlobal(pGIT, cookie);
+    ok(hr == S_OK, "_RevokeInterfaceFromGlobal failed: 0x%08lx.\n", hr);
+
+    IGlobalInterfaceTable_Release(pGIT);
+
+    IPropertyStore_Release(propstore);
+
+    CoUninitialize();
+}
+
 static void  test_propertystore(void)
 {
     IPropertyStore *propstore;
@@ -2457,7 +2670,7 @@ static void test_InitVariantFromFileTime(void)
     SYSTEMTIME st;
     VARIANT var;
     HRESULT hr;
-    double d;
+    DOUBLE d;
 
     VariantInit(&var);
     if (0) /* crash on Windows */
@@ -2949,6 +3162,161 @@ void test_PropVariantGetStringElem(void)
     PropVariantClear(&propvar);
 }
 
+static void test_PropertyDescription_(int line, const PROPERTYKEY *expect_key, const WCHAR *expect_name, VARTYPE expect_type,
+                                      IPropertyDescription *desc)
+{
+    HRESULT hr;
+    PROPERTYKEY key;
+    VARTYPE type;
+    WCHAR *name;
+
+    hr = IPropertyDescription_GetPropertyKey(desc, &key);
+    ok_(__FILE__, line)(hr == S_OK, "got %#lx\n", hr);
+    ok_(__FILE__, line)(IsEqualPropertyKey(key, *expect_key), "%s != %s\n", debugstr_propkey(&key),
+                        debugstr_propkey(expect_key));
+    hr = IPropertyDescription_GetCanonicalName(desc, &name);
+    ok_(__FILE__, line)(hr == S_OK, "got %#lx\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        ok_(__FILE__, line)(!wcscmp(name, expect_name), "%s != %s\n", debugstr_w(name), debugstr_w(expect_name));
+        CoTaskMemFree(name);
+    }
+    hr = IPropertyDescription_GetPropertyType(desc, &type);
+    ok_(__FILE__, line)(hr == S_OK, "got %#lx\n", hr);
+    if (SUCCEEDED(hr))
+        ok_(__FILE__, line)(type == expect_type, "%s != !%s\n", debugstr_vt(type), debugstr_vt(expect_type));
+}
+#define test_PropertyDescription(k,n,t,d) test_PropertyDescription_(__LINE__, k, n, t, d)
+
+static void test_PropertySystem(void)
+{
+    const static struct
+    {
+        const PROPERTYKEY *key;
+        const WCHAR *name;
+        VARTYPE type;
+        HRESULT hr_broken;
+    } system_props[] = {
+        {&PKEY_ItemNameDisplay, L"System.ItemNameDisplay", VT_LPWSTR},
+        {&PKEY_Devices_ContainerId, L"System.Devices.ContainerId", VT_CLSID},
+        {&PKEY_Devices_InterfaceClassGuid, L"System.Devices.InterfaceClassGuid", VT_CLSID, TYPE_E_ELEMENTNOTFOUND /* Win7 */},
+        {&PKEY_Devices_HardwareIds, L"System.Devices.HardwareIds", VT_VECTOR | VT_LPWSTR, TYPE_E_ELEMENTNOTFOUND /* Win7 */},
+        {&PKEY_Devices_ClassGuid, L"System.Devices.ClassGuid", VT_CLSID, TYPE_E_ELEMENTNOTFOUND /* <= Win8 */},
+        {&PKEY_Devices_ModelName, L"System.Devices.ModelName", VT_LPWSTR},
+        {&PKEY_Devices_Manufacturer, L"System.Devices.Manufacturer", VT_LPWSTR},
+    };
+    IPropertySystem *system;
+    HRESULT hr;
+    IPropertyDescription *desc;
+    SIZE_T i;
+
+    CoInitialize(NULL);
+    hr = CoCreateInstance(&CLSID_PropertySystem, NULL, CLSCTX_INPROC_SERVER, &IID_IPropertySystem, (void **)&system);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    if (FAILED(hr))
+    {
+        CoUninitialize();
+        return;
+    }
+
+    for(i = 0; i < ARRAY_SIZE(system_props); i++)
+    {
+        IPropertyDescription *desc;
+        LPWSTR name;
+        PROPERTYKEY key;
+
+        winetest_push_context("system_props %d", (int)i);
+
+        hr = IPropertySystem_GetPropertyDescription(system, system_props[i].key, &IID_IPropertyDescription, (void **)&desc);
+        if (!SUCCEEDED(hr) && broken(hr == system_props[i].hr_broken))
+        {
+            win_skip("Property not supported, skipping.\n");
+            winetest_pop_context();
+            continue;
+        }
+        ok(hr == S_OK, "got %#lx\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            test_PropertyDescription(system_props[i].key, system_props[i].name, system_props[i].type, desc);
+            IPropertyDescription_Release(desc);
+        }
+        hr = PSGetPropertyDescription(system_props[i].key, &IID_IPropertyDescription, (void **)&desc);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            test_PropertyDescription(system_props[i].key, system_props[i].name, system_props[i].type, desc);
+            IPropertyDescription_Release(desc);
+        }
+
+        hr = PSGetPropertyKeyFromName(system_props[i].name, &key);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        if (SUCCEEDED(hr))
+            ok(!memcmp(&key, system_props[i].key, sizeof(key)), "%s != %s\n", debugstr_propkey(&key),
+               debugstr_propkey(system_props[i].key));
+
+        hr = PSGetNameFromPropertyKey(system_props[i].key, &name);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            ok(!wcscmp(name, system_props[i].name), "%s != %s\n", debugstr_w(name), debugstr_w(system_props[i].name));
+            CoTaskMemFree(name);
+        }
+
+        hr = IPropertySystem_GetPropertyDescriptionByName(system, system_props[i].name, &IID_IPropertyDescription, (void **)&desc);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            test_PropertyDescription(system_props[i].key, system_props[i].name, system_props[i].type, desc);
+            IPropertyDescription_Release(desc);
+        }
+        hr = PSGetPropertyDescription(system_props[i].key, &IID_IPropertyDescription, (void **)&desc);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            test_PropertyDescription(system_props[i].key, system_props[i].name, system_props[i].type, desc);
+            IPropertyDescription_Release(desc);
+        }
+
+        winetest_pop_context();
+    }
+
+    hr = IPropertySystem_GetPropertyDescriptionByName(system, L"Non.Existent.Property.Name", &IID_IPropertyDescription, (void **)&desc);
+    ok(hr == TYPE_E_ELEMENTNOTFOUND, "%#lx != %#lx\n", hr, TYPE_E_ELEMENTNOTFOUND);
+
+    IPropertySystem_Release(system);
+    CoUninitialize();
+}
+
+static void test_PropVariantToFileTime(void)
+{
+    PROPVARIANT propvar;
+    FILETIME timestamp;
+    HRESULT hr;
+
+    PropVariantInit(&propvar);
+    timestamp.dwLowDateTime = 12;
+    timestamp.dwHighDateTime = 34;
+    hr = PropVariantToFileTime(&propvar, PSTF_LOCAL, &timestamp);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    ok(timestamp.dwLowDateTime == 12 && timestamp.dwHighDateTime == 34,
+            "Unexpected timestamp %#lx.%#lx.\n", timestamp.dwHighDateTime, timestamp.dwLowDateTime);
+}
+
+static void test_PropVariantToUInt32Vector(void)
+{
+    ULONG buffer[16], count;
+    PROPVARIANT propvar;
+    HRESULT hr;
+
+    PropVariantInit(&propvar);
+    buffer[0] = 1;
+    count = 0xabc;
+    hr = PropVariantToUInt32Vector(&propvar, buffer, ARRAY_SIZE(buffer), &count);
+    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
+    ok(buffer[0] == 1, "Unexpected contents %#lx.\n", buffer[0]);
+    ok(!count, "Unexpected count %#lx.\n", count);
+}
+
 START_TEST(propsys)
 {
     test_InitPropVariantFromGUIDAsString();
@@ -2979,6 +3347,12 @@ START_TEST(propsys)
     test_VariantToStringWithDefault();
     test_VariantToString();
     test_VariantToPropVariant();
+    test_VariantCompare();
     test_PropVariantToVariant();
     test_PropVariantGetStringElem();
+    test_PropVariantToFileTime();
+    test_PropVariantToUInt32Vector();
+
+    test_PropertySystem();
+    test_marshalling();
 }

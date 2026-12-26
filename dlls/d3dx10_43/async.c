@@ -45,7 +45,7 @@ struct asyncdataloader
         } resource;
     } u;
     void *data;
-    DWORD size;
+    uint32_t size;
 };
 
 static inline struct asyncdataloader *impl_from_ID3DX10DataLoader(ID3DX10DataLoader *iface)
@@ -90,32 +90,13 @@ static const ID3DX10DataLoaderVtbl memorydataloadervtbl =
 
 HRESULT load_file(const WCHAR *path, void **data, DWORD *size)
 {
-    DWORD read_len;
-    HANDLE file;
-    BOOL ret;
+    uint32_t file_size;
+    HRESULT hr;
 
-    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE)
+    if ((hr = d3dx_load_file(path, data, &file_size)) == ERROR_FILE_NOT_FOUND)
         return D3D10_ERROR_FILE_NOT_FOUND;
-
-    *size = GetFileSize(file, NULL);
-    *data = malloc(*size);
-    if (!*data)
-    {
-        CloseHandle(file);
-        return E_OUTOFMEMORY;
-    }
-
-    ret = ReadFile(file, *data, *size, &read_len, NULL);
-    CloseHandle(file);
-    if (!ret || read_len != *size)
-    {
-        WARN("Failed to read file contents.\n");
-        free(*data);
-        return E_FAIL;
-    }
-    return S_OK;
+    *size = file_size;
+    return hr;
 }
 
 static HRESULT WINAPI filedataloader_Load(ID3DX10DataLoader *iface)
@@ -173,63 +154,6 @@ static const ID3DX10DataLoaderVtbl filedataloadervtbl =
     filedataloader_Destroy
 };
 
-static HRESULT load_resource_initA(HMODULE module, const char *resource, HRSRC *rsrc)
-{
-    if (!(*rsrc = FindResourceA(module, resource, (const char *)RT_RCDATA)))
-        *rsrc = FindResourceA(module, resource, (const char *)RT_BITMAP);
-    if (!*rsrc)
-    {
-        WARN("Failed to find resource.\n");
-        return D3DX10_ERR_INVALID_DATA;
-    }
-    return S_OK;
-}
-
-static HRESULT load_resource_initW(HMODULE module, const WCHAR *resource, HRSRC *rsrc)
-{
-    if (!(*rsrc = FindResourceW(module, resource, (const WCHAR *)RT_RCDATA)))
-        *rsrc = FindResourceW(module, resource, (const WCHAR *)RT_BITMAP);
-    if (!*rsrc)
-    {
-        WARN("Failed to find resource.\n");
-        return D3DX10_ERR_INVALID_DATA;
-    }
-    return S_OK;
-}
-
-static HRESULT load_resource(HMODULE module, HRSRC rsrc, void **data, DWORD *size)
-{
-    HGLOBAL hglobal;
-
-    if (!(*size = SizeofResource(module, rsrc)))
-        return D3DX10_ERR_INVALID_DATA;
-    if (!(hglobal = LoadResource(module, rsrc)))
-        return D3DX10_ERR_INVALID_DATA;
-    if (!(*data = LockResource(hglobal)))
-        return D3DX10_ERR_INVALID_DATA;
-    return S_OK;
-}
-
-HRESULT load_resourceA(HMODULE module, const char *resource, void **data, DWORD *size)
-{
-    HRESULT hr;
-    HRSRC rsrc;
-
-    if (FAILED((hr = load_resource_initA(module, resource, &rsrc))))
-        return hr;
-    return load_resource(module, rsrc, data, size);
-}
-
-HRESULT load_resourceW(HMODULE module, const WCHAR *resource, void **data, DWORD *size)
-{
-    HRESULT hr;
-    HRSRC rsrc;
-
-    if ((FAILED(hr = load_resource_initW(module, resource, &rsrc))))
-        return hr;
-    return load_resource(module, rsrc, data, size);
-}
-
 static HRESULT WINAPI resourcedataloader_Load(ID3DX10DataLoader *iface)
 {
     struct asyncdataloader *loader = impl_from_ID3DX10DataLoader(iface);
@@ -239,7 +163,7 @@ static HRESULT WINAPI resourcedataloader_Load(ID3DX10DataLoader *iface)
     if (loader->data)
         return S_OK;
 
-    return load_resource(loader->u.resource.module, loader->u.resource.rsrc,
+    return d3dx_load_resource(loader->u.resource.module, loader->u.resource.rsrc,
             &loader->data, &loader->size);
 }
 
@@ -322,6 +246,8 @@ struct texture_processor
 {
     ID3DX10DataProcessor ID3DX10DataProcessor_iface;
     ID3D10Device *device;
+    D3DX10_IMAGE_INFO img_info;
+    D3DX10_IMAGE_INFO *img_info_out;
     D3DX10_IMAGE_LOAD_INFO load_info;
     D3D10_SUBRESOURCE_DATA *resource_data;
 };
@@ -334,6 +260,7 @@ static inline struct texture_processor *texture_processor_from_ID3DX10DataProces
 static HRESULT WINAPI texture_processor_Process(ID3DX10DataProcessor *iface, void *data, SIZE_T size)
 {
     struct texture_processor *processor = texture_processor_from_ID3DX10DataProcessor(iface);
+    HRESULT hr;
 
     TRACE("iface %p, data %p, size %Iu.\n", iface, data, size);
 
@@ -343,7 +270,10 @@ static HRESULT WINAPI texture_processor_Process(ID3DX10DataProcessor *iface, voi
         free(processor->resource_data);
         processor->resource_data = NULL;
     }
-    return load_texture_data(data, size, &processor->load_info, &processor->resource_data);
+    hr = load_texture_data(data, size, &processor->load_info, &processor->resource_data);
+    if (SUCCEEDED(hr) && processor->img_info_out)
+        *processor->img_info_out = processor->img_info;
+    return hr;
 }
 
 static HRESULT WINAPI texture_processor_CreateDeviceObject(ID3DX10DataProcessor *iface, void **object)
@@ -377,24 +307,6 @@ static ID3DX10DataProcessorVtbl texture_processor_vtbl =
     texture_processor_CreateDeviceObject,
     texture_processor_Destroy
 };
-
-HRESULT WINAPI D3DX10CompileFromMemory(const char *data, SIZE_T data_size, const char *filename,
-        const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point,
-        const char *target, UINT sflags, UINT eflags, ID3DX10ThreadPump *pump, ID3D10Blob **shader,
-        ID3D10Blob **error_messages, HRESULT *hresult)
-{
-    TRACE("data %s, data_size %Iu, filename %s, defines %p, include %p, entry_point %s, target %s, "
-            "sflags %#x, eflags %#x, pump %p, shader %p, error_messages %p, hresult %p.\n",
-            debugstr_an(data, data_size), data_size, debugstr_a(filename), defines, include,
-            debugstr_a(entry_point), debugstr_a(target), sflags, eflags, pump, shader,
-            error_messages, hresult);
-
-    if (pump)
-        FIXME("Unimplemented ID3DX10ThreadPump handling.\n");
-
-    return D3DCompile(data, data_size, filename, defines, include, entry_point, target,
-            sflags, eflags, shader, error_messages);
-}
 
 HRESULT WINAPI D3DX10CreateEffectPoolFromFileA(const char *filename, const D3D10_SHADER_MACRO *defines,
         ID3D10Include *include, const char *profile, UINT hlslflags, UINT fxflags, ID3D10Device *device,
@@ -455,6 +367,9 @@ HRESULT WINAPI D3DX10CreateAsyncFileLoaderA(const char *filename, ID3DX10DataLoa
 
     len = MultiByteToWideChar(CP_ACP, 0, filename, -1, NULL, 0);
     filename_w = malloc(len * sizeof(*filename_w));
+    if (!filename_w)
+        return E_OUTOFMEMORY;
+
     MultiByteToWideChar(CP_ACP, 0, filename, -1, filename_w, len);
 
     hr = D3DX10CreateAsyncFileLoaderW(filename_w, loader);
@@ -508,7 +423,7 @@ HRESULT WINAPI D3DX10CreateAsyncResourceLoaderA(HMODULE module, const char *reso
     if (!object)
         return E_OUTOFMEMORY;
 
-    if (FAILED((hr = load_resource_initA(module, resource, &rsrc))))
+    if (FAILED((hr = d3dx_load_resource_init_a(module, resource, &rsrc))))
     {
         free(object);
         return hr;
@@ -540,7 +455,7 @@ HRESULT WINAPI D3DX10CreateAsyncResourceLoaderW(HMODULE module, const WCHAR *res
     if (!object)
         return E_OUTOFMEMORY;
 
-    if (FAILED((hr = load_resource_initW(module, resource, &rsrc))))
+    if (FAILED((hr = d3dx_load_resource_init_w(module, resource, &rsrc))))
     {
         free(object);
         return hr;
@@ -594,7 +509,10 @@ HRESULT WINAPI D3DX10CreateAsyncTextureProcessor(ID3D10Device *device,
     object->ID3DX10DataProcessor_iface.lpVtbl = &texture_processor_vtbl;
     object->device = device;
     ID3D10Device_AddRef(device);
+    if (load_info)
+        object->img_info_out = load_info->pSrcInfo;
     init_load_info(load_info, &object->load_info);
+    object->load_info.pSrcInfo = &object->img_info;
 
     *processor = &object->ID3DX10DataProcessor_iface;
     return S_OK;

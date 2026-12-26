@@ -29,6 +29,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #ifdef HAVE_SYS_STATFS_H
 #include <sys/statfs.h>
@@ -36,23 +37,19 @@
 #ifdef HAVE_SYS_STATVFS_H
 # include <sys/statvfs.h>
 #endif
-#include <termios.h>
+#ifdef MAJOR_IN_MKDEV
+#include <sys/mkdev.h>
+#elif defined(MAJOR_IN_SYSMACROS)
+#include <sys/sysmacros.h>
+#endif
+#ifdef HAVE_LINUX_MAJOR_H
+# include <linux/major.h>
+#endif
+#ifdef __APPLE__
+# include <CoreFoundation/CoreFoundation.h>
+# include <sys/param.h>
+#endif
 #include <unistd.h>
-#ifdef HAVE_SYS_STATFS_H
-# include <sys/statfs.h>
-#endif
-#ifdef HAVE_SYS_SYSCALL_H
-# include <sys/syscall.h>
-#endif
-#ifdef HAVE_SYS_VFS_H
-# include <sys/vfs.h>
-#endif
-#ifdef HAVE_SYS_PARAM_H
-#include <sys/param.h>
-#endif
-#ifdef HAVE_SYS_MOUNT_H
-#include <sys/mount.h>
-#endif
 
 #include "unixlib.h"
 #include "wine/debug.h"
@@ -61,7 +58,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
 
 static struct run_loop_params run_loop_params;
 
-static NTSTATUS errno_to_status( int err )
+NTSTATUS errno_to_status( int err )
 {
     TRACE( "errno = %d\n", err );
     switch (err)
@@ -314,27 +311,6 @@ static NTSTATUS set_dosdev_symlink( void *args )
     char *path;
     NTSTATUS status = STATUS_SUCCESS;
 
-#ifdef linux
-    /* Serial port device files almost always exist on Linux even if the corresponding serial
-     * ports don't exist. Do a basic functionality check before advertising a serial port. */
-    if (params->serial)
-    {
-        struct termios tios;
-        int fd;
-
-        if ((fd = open( params->dest, O_RDONLY )) == -1)
-            return FALSE;
-
-        if (tcgetattr( fd, &tios ) == -1)
-        {
-            close( fd );
-            return FALSE;
-        }
-
-        close( fd );
-    }
-#endif
-
     if (!(path = get_dosdevices_path( params->dev ))) return STATUS_NO_MEMORY;
 
     if (params->dest && params->dest[0])
@@ -347,6 +323,35 @@ static NTSTATUS set_dosdev_symlink( void *args )
     free( path );
     return status;
 }
+
+#ifdef __APPLE__
+static LONGLONG get_free_bytes_for_important_data(int fd)
+{
+    CFURLRef url = NULL;
+    CFNumberRef num = NULL;
+    char *path = NULL;
+    LONGLONG space = -1;
+
+    if (!(path = malloc( MAXPATHLEN ))) goto done;
+    if (fcntl( fd, F_GETPATH, path ) == -1) goto done;
+    if (!(url = CFURLCreateFromFileSystemRepresentation( NULL, (UInt8 *)path, strlen( path ), false ))) goto done;
+    if (!CFURLCopyResourcePropertyForKey( url, kCFURLVolumeAvailableCapacityForImportantUsageKey, &num, NULL )) goto done;
+    CFNumberGetValue( num, kCFNumberLongLongType, &space );
+    if (space == 0)
+    {
+        /* It's unlikely that a writeable disk has exactly 0 free bytes. This
+         * probably means the disk is read-only, or is not APFS. Fall back to
+         * statfs. */
+        space = -1;
+    }
+
+done:
+    free( path );
+    if (url) CFRelease( url );
+    if (num) CFRelease( num );
+    return space;
+}
+#endif
 
 static NTSTATUS get_volume_size_info( void *args )
 {
@@ -363,6 +368,10 @@ static NTSTATUS get_volume_size_info( void *args )
     struct statvfs stfs;
 #else
     struct statfs stfs;
+#endif
+
+#ifdef __APPLE__
+    LONGLONG important_free_bytes;
 #endif
 
     if (!unix_mount) return STATUS_NO_SUCH_DEVICE;
@@ -402,6 +411,12 @@ static NTSTATUS get_volume_size_info( void *args )
     }
     bsize = stfs.f_bsize;
 #endif
+
+#ifdef __APPLE__
+    important_free_bytes = get_free_bytes_for_important_data( fd );
+    if (important_free_bytes != -1) stfs.f_bavail = stfs.f_bfree = important_free_bytes / bsize;
+#endif
+
     if (bsize == 2048)  /* assume CD-ROM */
     {
         info->bytes_per_sector = 2048;
@@ -472,87 +487,6 @@ static NTSTATUS read_volume_file( void *args )
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS get_volume_filesystem( void *args )
-{
-#if defined(__NR_renameat2) || defined(RENAME_SWAP)
-    const struct get_volume_filesystem_params *params = args;
-#if defined(HAVE_FSTATFS)
-    struct statfs stfs;
-#elif defined(HAVE_FSTATVFS)
-    struct statvfs stfs;
-#endif
-    const char *fstypename = "unknown";
-    int fd = -1;
-
-    if (params->volume[0] != '/')
-    {
-        char *path = get_dosdevices_path( params->volume );
-        if (path) fd = open( path, O_RDONLY );
-        free( path );
-    }
-    else fd = open( params->volume, O_RDONLY );
-    if (fd == -1) return STATUS_NO_SUCH_FILE;
-
-#if defined(HAVE_FSTATFS)
-    if (fstatfs(fd, &stfs))
-        return STATUS_NO_SUCH_FILE;
-#elif defined(HAVE_FSTATVFS)
-    if (fstatvfs(fd, &stfs))
-        return STATUS_NO_SUCH_FILE;
-#endif
-    close( fd );
-#if defined(HAVE_FSTATFS) && defined(linux)
-    switch (stfs.f_type)
-    {
-    case 0x6969:      /* nfs */
-        fstypename = "nfs";
-        break;
-    case 0xff534d42:  /* cifs */
-        fstypename = "cifs";
-        break;
-    case 0x564c:      /* ncpfs */
-        fstypename = "ncpfs";
-        break;
-    case 0x01021994:  /* tmpfs */
-        fstypename = "tmpfs";
-        break;
-    case 0x28cd3d45:  /* cramfs */
-        fstypename = "cramfs";
-        break;
-    case 0x1373:      /* devfs */
-        fstypename = "devfs";
-        break;
-    case 0x9fa0:      /* procfs */
-        fstypename = "procfs";
-        break;
-    case 0xef51:      /* old ext2 */
-        fstypename = "ext2";
-        break;
-    case 0xef53:      /* ext2/3/4 */
-        fstypename = "ext2";
-        break;
-    case 0x4244:      /* hfs */
-        fstypename = "hfs";
-        break;
-    case 0xf995e849:  /* hpfs */
-        fstypename = "hpfs";
-        break;
-    case 0x5346544e:  /* ntfs */
-        fstypename = "ntfs";
-        break;
-    default:
-        break;
-    }
-#elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__) || defined(__NetBSD__)
-    fstypename = stfs.f_fstypename;
-#endif
-    lstrcpynA( params->fstypename, fstypename, *params->size );
-    return STATUS_SUCCESS;
-#else
-    return STATUS_NOT_IMPLEMENTED;
-#endif
-}
-
 static NTSTATUS match_unixdev( void *args )
 {
     const struct match_unixdev_params *params = args;
@@ -568,6 +502,21 @@ static NTSTATUS check_device_access( void *args )
     if (access( unix_device, R_OK )) return STATUS_ACCESS_DENIED;
 #endif
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS dismount( void *args )
+{
+    const struct dismount_params *params = args;
+    NTSTATUS status;
+    int fd;
+
+    if ((fd = open( params->unix_device, O_RDONLY )) < 0)
+        return errno_to_status( errno );
+
+    status = ntdll_unmount_device( fd, params->unix_mount );
+
+    close( fd );
+    return status;
 }
 
 static NTSTATUS detect_serial_ports( void *args )
@@ -609,12 +558,10 @@ static NTSTATUS detect_parallel_ports( void *args )
 static NTSTATUS set_shell_folder( void *args )
 {
     const struct set_shell_folder_params *params = args;
-    const char *folder = params->folder;
-    const char *backup = params->backup;
     const char *link = params->link;
     struct stat st;
     const char *home;
-    char *homelink = NULL;
+    char *folder = NULL, *backup = NULL, *homelink = NULL;
     NTSTATUS status = STATUS_SUCCESS;
 
     if (link && (!strcmp( link, "$HOME" ) || !strncmp( link, "$HOME/", 6 )) && (home = getenv( "HOME" )))
@@ -630,6 +577,12 @@ static NTSTATUS set_shell_folder( void *args )
         status = STATUS_OBJECT_NAME_NOT_FOUND;
         goto done;
     }
+
+    status = ntdll_get_unix_file_name( params->folder, &folder, FILE_OPEN_IF );
+    if (status == STATUS_NO_SUCH_FILE) status = STATUS_SUCCESS;
+    if (status) goto done;
+
+    if (params->create_backup) asprintf( &backup, "%s.backup", folder );
 
     if (!lstat( folder, &st )) /* move old folder/link out of the way */
     {
@@ -659,6 +612,8 @@ static NTSTATUS set_shell_folder( void *args )
     }
 
 done:
+    free( backup );
+    free( folder );
     free( homelink );
     return status;
 }
@@ -666,11 +621,17 @@ done:
 static NTSTATUS get_shell_folder( void *args )
 {
     const struct get_shell_folder_params *params = args;
-    int ret = readlink( params->folder, params->buffer, params->size - 1 );
+    char *folder = NULL;
+    NTSTATUS status = ntdll_get_unix_file_name( params->folder, &folder, FILE_OPEN );
 
-    if (ret < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
-    params->buffer[ret] = 0;
-    return STATUS_SUCCESS;
+    if (!status)
+    {
+        int ret = readlink( folder, params->buffer, params->size - 1 );
+        free( folder );
+        if (ret < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
+        params->buffer[ret] = 0;
+    }
+    return status;
 }
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
@@ -685,6 +646,11 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     read_volume_file,
     match_unixdev,
     check_device_access,
+    cdrom_open,
+    cdrom_close,
+    cdrom_read,
+    cdrom_ioctl,
+    dismount,
     detect_serial_ports,
     detect_parallel_ports,
     set_shell_folder,
@@ -695,7 +661,6 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     write_credential,
     delete_credential,
     enumerate_credentials,
-    get_volume_filesystem,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );

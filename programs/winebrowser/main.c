@@ -27,7 +27,6 @@
 #include <string.h>
 
 #include <ntstatus.h>
-#define WIN32_NO_STATUS
 #include <windows.h>
 #include <winternl.h>
 #include <shlwapi.h>
@@ -41,34 +40,34 @@ WINE_DEFAULT_DEBUG_CHANNEL(winebrowser);
 
 /* try to launch a win32 app from a comma separated string of app names */
 static int launch_app( const WCHAR *candidates, const WCHAR *argv1 )
-{   
+{
     int i, j, k, size, num_args;
     WCHAR *parameters;
-    
+
     while (*candidates)
     {
         WCHAR **args = CommandLineToArgvW( candidates, &num_args );
-        
+
         TRACE( "Trying %s\n", debugstr_w( candidates ) );
-        
+
         parameters = NULL;
         if (num_args > 1) {
             size = 0;
             for (i = 1; i < num_args; i++) size += lstrlenW( args[i] );
             parameters = malloc(sizeof(WCHAR) * size + 2 * sizeof(WCHAR));
-            
+
             for (i = 1, j = 0, k = 0; i < num_args; i++) {
                 for (k = 0; k < lstrlenW( args[i] ); k++) parameters[j++] = args[i][k];
                 parameters[j++] = L' ';
             }
-            
+
             for (i = 0; i < lstrlenW( argv1 ); i++) parameters[j++] = argv1[i];
             parameters[j++] = L'\0';
         }
 
         if (ShellExecuteW( NULL, L"open", args[0], num_args > 1 ? parameters : argv1, NULL, SW_SHOWNORMAL ) > (HINSTANCE)32)
             ExitProcess(EXIT_SUCCESS);
-        
+
         if (parameters) free( parameters );
         candidates += lstrlenW( candidates ) + 1;  /* grab the next app */
     }
@@ -324,10 +323,6 @@ static WCHAR *encode_unix_path(const char *src)
 
 static WCHAR *convert_file_uri(IUri *uri)
 {
-    UNICODE_STRING nt_name;
-    OBJECT_ATTRIBUTES attr;
-    NTSTATUS status;
-    ULONG size = 256;
     char *buffer;
     WCHAR *new_path = NULL;
     BSTR filename;
@@ -339,23 +334,9 @@ static WCHAR *convert_file_uri(IUri *uri)
 
     WINE_TRACE("Windows path: %s\n", wine_dbgstr_w(filename));
 
-    if (!RtlDosPathNameToNtPathName_U( filename, &nt_name, NULL, NULL )) return NULL;
-    InitializeObjectAttributes( &attr, &nt_name, 0, 0, NULL );
-    for (;;)
-    {
-        if (!(buffer = malloc( size )))
-        {
-            RtlFreeUnicodeString( &nt_name );
-            return NULL;
-        }
-        status = wine_nt_to_unix_file_name( &attr, buffer, &size, FILE_OPEN );
-        if (status != STATUS_BUFFER_TOO_SMALL) break;
-        free( buffer );
-    }
-
-    if (!status) new_path = encode_unix_path( buffer );
-    SysFreeString(filename);
-    free( buffer );
+    if (GetFileAttributesW( filename ) == INVALID_FILE_ATTRIBUTES) return NULL;
+    if (!(buffer = wine_get_unix_file_name( filename ))) return NULL;
+    new_path = encode_unix_path( buffer );
 
     WINE_TRACE("New path: %s\n", wine_dbgstr_w(new_path));
 

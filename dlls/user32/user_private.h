@@ -29,7 +29,6 @@
 #include "shlobj.h"
 #include "winreg.h"
 #include "winnls.h"
-#include "wine/heap.h"
 
 #define GET_WORD(ptr)  (*(const WORD *)(ptr))
 #define GET_DWORD(ptr) (*(const DWORD *)(ptr))
@@ -81,15 +80,18 @@ extern INT_PTR WINPROC_CallDlgProcW( HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 extern void winproc_init(void);
 extern LRESULT dispatch_win_proc_params( struct win_proc_params *params );
 
-extern ATOM get_class_info( HINSTANCE instance, const WCHAR *name, WNDCLASSEXW *info,
-                            UNICODE_STRING *name_str, BOOL ansi );
+extern DWORD get_app_version(void);
+
+extern void init_class_name( UNICODE_STRING *str, const WCHAR *name );
+extern void init_class_name_ansi( UNICODE_STRING *str, const char *name );
+extern void get_class_version( UNICODE_STRING *name, UNICODE_STRING *version, BOOL load );
 
 /* kernel callbacks */
 
 NTSTATUS WINAPI User32CallEnumDisplayMonitor( void *args, ULONG size );
 NTSTATUS WINAPI User32CallSendAsyncCallback( void *args, ULONG size );
 NTSTATUS WINAPI User32CallWinEventHook( void *args, ULONG size );
-NTSTATUS WINAPI User32CallWindowProc( void *args, ULONG size );
+NTSTATUS WINAPI User32CallWinProc( void *args, ULONG size );
 NTSTATUS WINAPI User32CallWindowsHook( void *args, ULONG size );
 NTSTATUS WINAPI User32InitBuiltinClasses( void *args, ULONG size );
 
@@ -169,7 +171,6 @@ void WINAPI USER_ScrollBarDraw(HWND, HDC, INT, enum SCROLL_HITTEST,
 struct scroll_info *SCROLL_GetInternalInfo( HWND hwnd, INT nBar, BOOL alloc );
 
 /* Window functions */
-BOOL is_desktop_window( HWND hwnd );
 HWND WIN_GetFullHandle( HWND hwnd );
 HWND WIN_IsCurrentProcess( HWND hwnd );
 HWND WIN_IsCurrentThread( HWND hwnd );

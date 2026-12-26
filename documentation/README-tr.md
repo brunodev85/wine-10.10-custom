@@ -1,6 +1,6 @@
 ## GİRİŞ
 
-Wine Microsoft Windows uygulamalarını (DOS, Windows 3.x ve Win32
+Wine Microsoft Windows uygulamalarını (Windows 3.x ve Win32
 uygulamaları dahil) Unix uyumlu sistemler üzerinde çalıştırmanıza izin
 veren bir programdır. Microsoft Windows çalıştırılabilir dosyalarını
 yükleyip çalıştıran bir program yükleyici ve Windows API çağrılarını Unix
@@ -36,7 +36,7 @@ olmanız gerekir:
 - FreeBSD 12.4 veya sonrası
 - Solaris x86 9 veya sonrası
 - NetBSD-current
-- macOS 10.12 veya sonrası
+- macOS 10.15 veya sonrası
 
 Wine çalışmak için çekirdek düzeyinde iş parçacığı desteğine ihtiyaç
 duyduğundan sadece yukarıda söz edilen işletim sistemleri

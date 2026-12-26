@@ -61,6 +61,7 @@ typedef struct tagDC
     UINT         bounds_enabled:1; /* bounds tracking is enabled */
     UINT         path_open:1;      /* path is currently open (only for saved DCs) */
     UINT         is_display:1;     /* DC is for display device */
+    struct opengl_drawable *opengl_drawable; /* GL driver drawable for the DC */
 
     RECT         device_rect;      /* rectangle for the whole device */
     int          pixel_format;     /* pixel format (for memory DCs) */
@@ -72,6 +73,7 @@ typedef struct tagDC
     HRGN          hMetaRgn;      /* Meta region */
     HRGN          hVisRgn;       /* Visible region */
     HRGN          region;        /* Total DC region (intersection of clip and visible) */
+    HRGN          monitor_region;/* region in raw monitor DPI */
     HPEN          hPen;
     HBRUSH        hBrush;
     HFONT         hFont;
@@ -89,6 +91,8 @@ typedef struct tagDC
     XFORM         xformVport2World;  /* Inverse of the above transformation */
     BOOL          vport2WorldValid;  /* Is xformVport2World valid? */
     RECT          bounds;            /* Current bounding rect */
+    UINT          dpi;               /* DPI of the underlying window, if any */
+    struct ratio  scale;             /* target window monitor scale, if any */
 } DC;
 
 /* dce flags */
@@ -162,8 +166,8 @@ extern void free_brush_pattern( struct brush_pattern *pattern );
 /* clipping.c */
 extern BOOL clip_device_rect( DC *dc, RECT *dst, const RECT *src );
 extern BOOL clip_visrect( DC *dc, RECT *dst, const RECT *src );
-extern void set_visible_region( HDC hdc, HRGN hrgn, const RECT *vis_rect,
-                                const RECT *device_rect, struct window_surface *surface );
+extern void set_visible_region( HDC hdc, HRGN hrgn, const RECT *vis_rect, const RECT *device_rect,
+                                struct window_surface *surface, UINT dpi_from, struct ratio dpi_to );
 extern void update_dc_clipping( DC * dc );
 
 /* Return the total DC region (if any) */
@@ -180,10 +184,13 @@ extern DC *alloc_dc_ptr( DWORD magic );
 extern void free_dc_ptr( DC *dc );
 extern DC *get_dc_ptr( HDC hdc );
 extern void release_dc_ptr( DC *dc );
+extern BOOL is_dc_display( HDC hdc );
+extern int get_dc_pixel_format( HDC hdc );
 extern struct dce *get_dc_dce( HDC hdc );
 extern void set_dc_dce( HDC hdc, struct dce *dce );
 extern WORD set_dce_flags( HDC hdc, WORD flags );
 extern DWORD set_stretch_blt_mode( HDC hdc, DWORD mode );
+extern BOOL offset_viewport_org( HDC hdc, INT x, INT y, POINT *point );
 extern BOOL set_viewport_org( HDC hdc, INT x, INT y, POINT *point );
 extern void DC_InitDC( DC * dc );
 extern void DC_UpdateXforms( DC * dc );

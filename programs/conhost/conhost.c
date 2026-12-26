@@ -24,8 +24,8 @@
 
 #include "conhost.h"
 
-#include "wine/server.h"
 #include "wine/debug.h"
+#include "mmsystem.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(console);
 
@@ -40,11 +40,16 @@ static CRITICAL_SECTION_DEBUG critsect_debug =
 };
 static CRITICAL_SECTION console_section = { &critsect_debug, -1, 0, 0, 0, 0 };
 
-static void *ioctl_buffer;
+static union
+{
+    struct condrv_ioctl_complete req;
+    struct condrv_next_request reply;
+} *ioctl_buffer;
 static size_t ioctl_buffer_size;
 
 static void *alloc_ioctl_buffer( size_t size )
 {
+    size += sizeof(*ioctl_buffer);
     if (size > ioctl_buffer_size)
     {
         void *new_buffer;
@@ -52,7 +57,7 @@ static void *alloc_ioctl_buffer( size_t size )
         ioctl_buffer = new_buffer;
         ioctl_buffer_size = size;
     }
-    return ioctl_buffer;
+    return ioctl_buffer->req.data;
 }
 
 static int screen_buffer_compare_id( const void *key, const struct wine_rb_entry *entry )
@@ -462,19 +467,27 @@ static void write_char( struct screen_buffer *screen_buffer, WCHAR ch, RECT *upd
 
 static NTSTATUS read_complete( struct console *console, NTSTATUS status, const void *buf, size_t size, int signal )
 {
-    SERVER_START_REQ( get_next_console_request )
+    struct condrv_ioctl_complete *req;
+    size_t total = offsetof( struct condrv_ioctl_complete, data[size] );
+    IO_STATUS_BLOCK io;
+    char *ptr;
+
+    if (console->read_ioctl == IOCTL_CONDRV_READ_CONSOLE_CONTROL) total += sizeof(console->key_state);
+
+    if (!(req = malloc( total ))) return STATUS_NO_MEMORY;
+    req->signal = signal;
+    req->status = status;
+    ptr = req->data;
+    if (console->read_ioctl == IOCTL_CONDRV_READ_CONSOLE_CONTROL)
     {
-        req->handle = wine_server_obj_handle( console->server );
-        req->signal = signal;
-        req->read   = 1;
-        req->status = status;
-        if (console->read_ioctl == IOCTL_CONDRV_READ_CONSOLE_CONTROL)
-            wine_server_add_data( req, &console->key_state, sizeof(console->key_state) );
-        wine_server_add_data( req, buf, size );
-        status = wine_server_call( req );
+        memcpy( ptr, &console->key_state, sizeof(console->key_state) );
+        ptr += sizeof(console->key_state);
     }
-    SERVER_END_REQ;
-    if (status && (console->read_ioctl || status != STATUS_INVALID_HANDLE)) ERR( "failed: %#lx\n", status );
+    memcpy( ptr, buf, size );
+    status = NtDeviceIoControlFile( console->server, NULL, NULL, NULL, &io,
+                                    IOCTL_CONDRV_READ_COMPLETE, req, total, NULL, 0 );
+    free( req );
+
     console->signaled = signal;
     console->read_ioctl = 0;
     console->pending_read = 0;
@@ -490,10 +503,13 @@ static NTSTATUS read_console_input( struct console *console, size_t out_size )
     read_complete( console, STATUS_SUCCESS, console->records, count * sizeof(*console->records),
                    console->record_count > count );
 
-    if (count < console->record_count)
-        memmove( console->records, console->records + count,
-                 (console->record_count - count) * sizeof(*console->records) );
-    console->record_count -= count;
+    if (!(console->read_flags & CONSOLE_READ_NOREMOVE))
+    {
+        if (count < console->record_count)
+            memmove( console->records, console->records + count,
+                     (console->record_count - count) * sizeof(*console->records) );
+        console->record_count -= count;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -772,6 +788,45 @@ static void edit_line_find_in_history( struct console *console )
         free(line);
     }
     while (ctx->history_index != start_pos);
+}
+
+static void edit_line_copy_from_history( struct console *console, int copycount )
+{
+    if (console->edit_line.history_index)
+    {
+        struct edit_line *ctx = &console->edit_line;
+        unsigned int index = ctx->history_index - 1;
+        WCHAR *line = console->history[index]->text;
+        unsigned int len = console->history[index]->len / sizeof(WCHAR);
+
+        if (len > ctx->cursor)
+        {
+            unsigned int ccount = (copycount > 0) ? copycount : len - ctx->cursor;
+
+            if (ctx->cursor == ctx->len)
+            {
+                /* Insert new string. */
+                if (edit_line_grow(console, ccount))
+                {
+                    edit_line_insert( console, &line[ctx->cursor], ccount );
+                }
+            }
+            else
+            {
+                ctx->cursor += ccount;
+            }
+        }
+    }
+}
+
+static void edit_line_copy_one_from_history( struct console *console )
+{
+    edit_line_copy_from_history(console, 1);
+}
+
+static void edit_line_copy_all_from_history( struct console *console )
+{
+    edit_line_copy_from_history(console, -1);
 }
 
 static void edit_line_move_left( struct console *console )
@@ -1137,15 +1192,17 @@ static const struct edit_line_key_map emacs_key_map[] =
 
 static const struct edit_line_key_entry win32_std_key_map[] =
 {
-    { VK_LEFT,   edit_line_move_left         },
-    { VK_RIGHT,  edit_line_move_right        },
-    { VK_HOME,   edit_line_move_home         },
-    { VK_END,    edit_line_move_end          },
-    { VK_UP,     edit_line_move_to_prev_hist },
-    { VK_DOWN,   edit_line_move_to_next_hist },
-    { VK_INSERT, edit_line_toggle_insert     },
-    { VK_F8,     edit_line_find_in_history   },
-    { VK_ESCAPE, edit_line_clear             },
+    { VK_LEFT,   edit_line_move_left             },
+    { VK_RIGHT,  edit_line_move_right            },
+    { VK_HOME,   edit_line_move_home             },
+    { VK_END,    edit_line_move_end              },
+    { VK_UP,     edit_line_move_to_prev_hist     },
+    { VK_DOWN,   edit_line_move_to_next_hist     },
+    { VK_INSERT, edit_line_toggle_insert         },
+    { VK_F8,     edit_line_find_in_history       },
+    { VK_ESCAPE, edit_line_clear                 },
+    { VK_F1,     edit_line_copy_one_from_history },
+    { VK_F3,     edit_line_copy_all_from_history },
     { 0 }
 };
 
@@ -2062,6 +2119,20 @@ static NTSTATUS set_output_info( struct screen_buffer *screen_buffer,
     return STATUS_SUCCESS;
 }
 
+static void play_console_beep( struct console *console )
+{
+    if (console->is_unix)
+    {
+        tty_write( console, "\a", 1 );
+        tty_flush( console );
+    }
+    else
+    {
+        if (!PlaySoundW( L"console_beep", GetModuleHandleW( NULL ), SND_RESOURCE | SND_ASYNC ))
+            ERR( "Failed to play console beep using PlaySoundW\n" );
+    }
+}
+
 static NTSTATUS write_console( struct screen_buffer *screen_buffer, const WCHAR *buffer, size_t len )
 {
     RECT update_rect;
@@ -2097,7 +2168,7 @@ static NTSTATUS write_console( struct screen_buffer *screen_buffer, const WCHAR 
                 }
                 continue;
             case '\a':
-                FIXME( "beep\n" );
+                play_console_beep( screen_buffer->console );
                 continue;
             case '\r':
                 screen_buffer->cursor_x = 0;
@@ -2659,8 +2730,19 @@ static NTSTATUS console_input_ioctl( struct console *console, unsigned int code,
 
     case IOCTL_CONDRV_READ_INPUT:
         {
-            if (in_size) return STATUS_INVALID_PARAMETER;
+            USHORT flags = 0;
+            console->read_flags = 0;
+            if (in_size)
+            {
+                if (in_size != sizeof(USHORT)) return STATUS_INVALID_PARAMETER;
+                flags = *(USHORT *)in_data;
+                if (flags & ~CONSOLE_READ_NOREMOVE) return STATUS_INVALID_PARAMETER;
+
+                console->read_flags = flags;
+            }
+
             ensure_tty_input_thread( console );
+
             if (!console->record_count && *out_size)
             {
                 TRACE( "pending read\n" );
@@ -2680,12 +2762,31 @@ static NTSTATUS console_input_ioctl( struct console *console, unsigned int code,
     case IOCTL_CONDRV_PEEK:
         {
             void *result;
+            DWORD flags = 0;
             TRACE( "peek\n" );
-            if (in_size) return STATUS_INVALID_PARAMETER;
+            if (in_size)
+            {
+                if (in_size != sizeof(USHORT)) return STATUS_INVALID_PARAMETER;
+                flags = *(USHORT *)in_data;
+                if (!(flags & CONSOLE_READ_NOWAIT) ||
+                    flags & ~(CONSOLE_READ_NOREMOVE | CONSOLE_READ_NOWAIT)) return STATUS_INVALID_PARAMETER;
+            }
+
             ensure_tty_input_thread( console );
             *out_size = min( *out_size, console->record_count * sizeof(INPUT_RECORD) );
             if (!(result = alloc_ioctl_buffer( *out_size ))) return STATUS_NO_MEMORY;
             if (*out_size) memcpy( result, console->records, *out_size );
+
+            if (!(flags & CONSOLE_READ_NOREMOVE))
+            {
+                if (*out_size)
+                {
+                    size_t count = *out_size / sizeof(INPUT_RECORD);
+                    memmove(console->records, console->records + count,
+                            (console->record_count - count) * sizeof(INPUT_RECORD));
+                    console->record_count -= count;
+                }
+            }
             return STATUS_SUCCESS;
         }
 
@@ -2765,11 +2866,7 @@ static NTSTATUS console_input_ioctl( struct console *console, unsigned int code,
 
     case IOCTL_CONDRV_BEEP:
         if (in_size || *out_size) return STATUS_INVALID_PARAMETER;
-        if (console->is_unix)
-        {
-            tty_write( console, "\a", 1 );
-            tty_sync( console );
-        }
+        play_console_beep( console );
         return STATUS_SUCCESS;
 
     case IOCTL_CONDRV_FLUSH:
@@ -2790,31 +2887,23 @@ static NTSTATUS process_console_ioctls( struct console *console )
     unsigned int code;
     int output;
     NTSTATUS status = STATUS_SUCCESS;
+    IO_STATUS_BLOCK io;
 
     for (;;)
     {
         if (status) out_size = 0;
 
         console->signaled = console->record_count != 0;
-        SERVER_START_REQ( get_next_console_request )
-        {
-            req->handle = wine_server_obj_handle( console->server );
-            req->status = status;
-            req->signal = console->signaled;
-            wine_server_add_data( req, ioctl_buffer, out_size );
-            wine_server_set_reply( req, ioctl_buffer, ioctl_buffer_size );
-            status = wine_server_call( req );
-            code     = reply->code;
-            output   = reply->output;
-            out_size = reply->out_size;
-            in_size  = wine_server_reply_size( reply );
-        }
-        SERVER_END_REQ;
-
-        if (status == STATUS_PENDING) return STATUS_SUCCESS;
+        ioctl_buffer->req.status = status;
+        ioctl_buffer->req.signal = console->signaled;
+        status = NtDeviceIoControlFile( console->server, NULL, NULL, NULL, &io,
+                                        IOCTL_CONDRV_GET_NEXT_REQUEST, ioctl_buffer,
+                                        offsetof( struct condrv_ioctl_complete, data[out_size] ),
+                                        ioctl_buffer, ioctl_buffer_size );
+        if (status == STATUS_NO_MORE_ENTRIES) return STATUS_SUCCESS;
         if (status == STATUS_BUFFER_OVERFLOW)
         {
-            if (!alloc_ioctl_buffer( out_size )) return STATUS_NO_MEMORY;
+            if (!alloc_ioctl_buffer( ioctl_buffer->reply.out_size )) return STATUS_NO_MEMORY;
             status = STATUS_SUCCESS;
             continue;
         }
@@ -2823,6 +2912,11 @@ static NTSTATUS process_console_ioctls( struct console *console )
             TRACE( "failed to get next request: %#lx\n", status );
             return status;
         }
+
+        code     = ioctl_buffer->reply.code;
+        output   = ioctl_buffer->reply.output;
+        in_size  = ioctl_buffer->reply.in_size;
+        out_size = ioctl_buffer->reply.out_size;
 
         if (code == IOCTL_CONDRV_INIT_OUTPUT)
         {
@@ -2835,7 +2929,7 @@ static NTSTATUS process_console_ioctls( struct console *console )
         }
         else if (!output)
         {
-            status = console_input_ioctl( console, code, ioctl_buffer, in_size, &out_size );
+            status = console_input_ioctl( console, code, ioctl_buffer->reply.data, in_size, &out_size );
         }
         else
         {
@@ -2848,7 +2942,7 @@ static NTSTATUS process_console_ioctls( struct console *console )
             else
             {
                 status = screen_buffer_ioctl( WINE_RB_ENTRY_VALUE( entry, struct screen_buffer, entry ), code,
-                                              ioctl_buffer, in_size, &out_size );
+                                              ioctl_buffer->reply.data, in_size, &out_size );
             }
         }
     }
@@ -2944,6 +3038,8 @@ static void teardown( struct console *console )
         set_tty_attr( console, empty_char_info.attr );
         tty_flush( console );
     }
+    if (console->win)
+        teardown_window( console );
 }
 
 int __cdecl wmain(int argc, WCHAR *argv[])

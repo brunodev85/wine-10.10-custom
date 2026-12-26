@@ -424,6 +424,7 @@ struct fullscreen_state
     RECT client_rect;
     HMONITOR monitor;
     RECT monitor_rect;
+    BOOL todo_style, todo_exstyle, todo_window_rect, todo_client_rect, todo_monitor_rect;
 };
 
 struct swapchain_fullscreen_state
@@ -457,36 +458,40 @@ static void capture_fullscreen_state_(unsigned int line, struct fullscreen_state
 }
 
 static void check_fullscreen_state_(unsigned int line, const struct fullscreen_state *state,
-        const struct fullscreen_state *expected_state, BOOL windowed)
+        const struct fullscreen_state *expected_state)
 {
-    todo_wine_if(!windowed)
+    todo_wine_if (expected_state->todo_style)
     ok_(__FILE__, line)((state->style & ~WS_VISIBLE) == (expected_state->style & ~WS_VISIBLE),
             "Got style %#lx, expected %#lx.\n",
             state->style & ~(DWORD)WS_VISIBLE, expected_state->style & ~(DWORD)WS_VISIBLE);
+    todo_wine_if (expected_state->todo_exstyle)
     ok_(__FILE__, line)((state->exstyle & ~WS_EX_TOPMOST) == (expected_state->exstyle & ~WS_EX_TOPMOST),
             "Got exstyle %#lx, expected %#lx.\n",
             state->exstyle & ~(DWORD)WS_EX_TOPMOST, expected_state->exstyle & ~(DWORD)WS_EX_TOPMOST);
+    todo_wine_if (expected_state->todo_window_rect)
     ok_(__FILE__, line)(EqualRect(&state->window_rect, &expected_state->window_rect),
             "Got window rect %s, expected %s.\n",
             wine_dbgstr_rect(&state->window_rect), wine_dbgstr_rect(&expected_state->window_rect));
+    todo_wine_if (expected_state->todo_client_rect)
     ok_(__FILE__, line)(EqualRect(&state->client_rect, &expected_state->client_rect),
             "Got client rect %s, expected %s.\n",
             wine_dbgstr_rect(&state->client_rect), wine_dbgstr_rect(&expected_state->client_rect));
     ok_(__FILE__, line)(state->monitor == expected_state->monitor,
             "Got monitor %p, expected %p.\n",
             state->monitor, expected_state->monitor);
+    todo_wine_if (expected_state->todo_monitor_rect)
     ok_(__FILE__, line)(EqualRect(&state->monitor_rect, &expected_state->monitor_rect),
             "Got monitor rect %s, expected %s.\n",
             wine_dbgstr_rect(&state->monitor_rect), wine_dbgstr_rect(&expected_state->monitor_rect));
 }
 
-#define check_window_fullscreen_state(a, b) check_window_fullscreen_state_(__LINE__, a, b, TRUE)
+#define check_window_fullscreen_state(a, b) check_window_fullscreen_state_(__LINE__, a, b)
 static void check_window_fullscreen_state_(unsigned int line, HWND window,
-        const struct fullscreen_state *expected_state, BOOL windowed)
+        const struct fullscreen_state *expected_state)
 {
     struct fullscreen_state current_state;
     capture_fullscreen_state_(line, &current_state, window);
-    check_fullscreen_state_(line, &current_state, expected_state, windowed);
+    check_fullscreen_state_(line, &current_state, expected_state);
 }
 
 #define check_swapchain_fullscreen_state(a, b) check_swapchain_fullscreen_state_(__LINE__, a, b)
@@ -501,7 +506,7 @@ static void check_swapchain_fullscreen_state_(unsigned int line, IDXGISwapChain 
     hr = IDXGISwapChain_GetDesc(swapchain, &swapchain_desc);
     ok_(__FILE__, line)(hr == S_OK, "Failed to get swapchain desc, hr %#lx.\n", hr);
     check_window_fullscreen_state_(line, swapchain_desc.OutputWindow,
-            &expected_state->fullscreen_state, swapchain_desc.Windowed);
+            &expected_state->fullscreen_state);
 
     ok_(__FILE__, line)(swapchain_desc.Windowed == !expected_state->fullscreen,
             "Got windowed %#x, expected %#x.\n",
@@ -875,6 +880,33 @@ static void get_factory_(unsigned int line, IUnknown *device, BOOL is_d3d12, IDX
     }
 }
 
+static BOOL dxgi_1_4_supported(IUnknown *device, BOOL is_d3d12)
+{
+    IDXGIFactory4 *factory4;
+    IDXGIFactory *factory;
+    HRESULT hr;
+
+    get_factory(device, is_d3d12, &factory);
+    if (SUCCEEDED(hr = IDXGIFactory_QueryInterface(factory, &IID_IDXGIFactory4, (void**)&factory4)))
+        IDXGIFactory4_Release(factory4);
+    IDXGIFactory_Release(factory);
+
+    return SUCCEEDED(hr);
+}
+
+static BOOL dxgi_1_5_supported(IUnknown *device, BOOL is_d3d12)
+{
+    IDXGIFactory5 *factory5;
+    IDXGIFactory *factory;
+    HRESULT hr;
+
+    get_factory(device, is_d3d12, &factory);
+    if (SUCCEEDED(hr = IDXGIFactory_QueryInterface(factory, &IID_IDXGIFactory5, (void **)&factory5)))
+        IDXGIFactory5_Release(factory5);
+    IDXGIFactory_Release(factory);
+    return SUCCEEDED(hr);
+}
+
 #define get_adapter(a, b) get_adapter_(__LINE__, a, b)
 static IDXGIAdapter *get_adapter_(unsigned int line, IUnknown *device, BOOL is_d3d12)
 {
@@ -907,8 +939,9 @@ static IDXGIAdapter *get_adapter_(unsigned int line, IUnknown *device, BOOL is_d
     return adapter;
 }
 
-#define create_swapchain(a, b, c, d) create_swapchain_(__LINE__, a, b, c, d)
-static IDXGISwapChain *create_swapchain_(unsigned int line, IUnknown *device, BOOL is_d3d12, HWND window, UINT flags)
+#define create_swapchain(a, b, c, d, e) create_swapchain_(__LINE__, a, b, c, d, e)
+static IDXGISwapChain *create_swapchain_(unsigned int line, IUnknown *device, BOOL is_d3d12,
+        HWND window, UINT flags, DXGI_SWAP_EFFECT swap_effect)
 {
     DXGI_SWAP_CHAIN_DESC desc;
     IDXGISwapChain *swapchain;
@@ -925,10 +958,10 @@ static IDXGISwapChain *create_swapchain_(unsigned int line, IUnknown *device, BO
     desc.SampleDesc.Count = 1;
     desc.SampleDesc.Quality = 0;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = is_d3d12 ? 2 : 1;
+    desc.BufferCount = 2;
     desc.OutputWindow = window;
     desc.Windowed = TRUE;
-    desc.SwapEffect = is_d3d12 ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_DISCARD;
+    desc.SwapEffect = swap_effect;
     desc.Flags = flags;
 
     get_factory(device, is_d3d12, &factory);
@@ -1127,6 +1160,40 @@ static void test_adapter_luid(void)
         skip("Our LUID is not unique.\n");
     }
 
+    refcount = IDXGIFactory4_Release(factory4);
+    ok(!refcount, "Factory has %lu references left.\n", refcount);
+}
+
+static void test_enum_warp_adapter(void)
+{
+    DXGI_ADAPTER_DESC1 desc;
+    IDXGIFactory4 *factory4;
+    IDXGIAdapter1 *adapter;
+    ULONG refcount;
+    HRESULT hr;
+
+    if (!pCreateDXGIFactory2
+            || FAILED(hr = pCreateDXGIFactory2(0, &IID_IDXGIFactory4, (void **)&factory4)))
+    {
+        skip("DXGI 1.4 is not available.\n");
+        return;
+    }
+
+    hr = IDXGIFactory4_EnumWarpAdapter(factory4, &IID_IDXGIAdapter1, NULL);
+    ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
+
+    hr = IDXGIFactory4_EnumWarpAdapter(factory4, &IID_IDXGIAdapter1, (void **)&adapter);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    todo_wine ok(desc.Flags == DXGI_ADAPTER_FLAG_SOFTWARE,
+            "Got unexpected flags %#x.\n", desc.Flags);
+    todo_wine ok(desc.VendorId == 0x1414, "Got unexpected vendor ID %#x.\n", desc.VendorId);
+    todo_wine ok(desc.DeviceId == 0x008c, "Got unexpected device ID %#x.\n", desc.DeviceId);
+
+    refcount = IDXGIAdapter1_Release(adapter);
+    ok(!refcount, "Adapter has %lu references left.\n", refcount);
     refcount = IDXGIFactory4_Release(factory4);
     ok(!refcount, "Factory has %lu references left.\n", refcount);
 }
@@ -1721,21 +1788,21 @@ struct refresh_rates
     BOOL denominator_should_pass;
 };
 
-static void test_create_swapchain(void)
+static void test_create_swapchain(IUnknown *device, BOOL is_d3d12)
 {
     struct swapchain_fullscreen_state initial_state, expected_state;
     unsigned int  i, expected_width, expected_height;
     DXGI_SWAP_CHAIN_DESC creation_desc, result_desc;
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc;
     DXGI_SWAP_CHAIN_DESC1 swapchain_desc;
-    IDXGIDevice *device, *bgra_device;
     ULONG refcount, expected_refcount;
     IUnknown *obj, *obj2, *parent;
+    IDXGIAdapter *adapter = NULL;
     IDXGISwapChain1 *swapchain1;
     RECT *expected_client_rect;
     IDXGISwapChain *swapchain;
+    IDXGIDevice *bgra_device;
     IDXGISurface1 *surface;
-    IDXGIAdapter *adapter;
     IDXGIFactory *factory;
     IDXGIOutput *target;
     BOOL fullscreen;
@@ -1751,11 +1818,7 @@ static void test_create_swapchain(void)
         { 0,  0,  TRUE, FALSE},
     };
 
-    if (!(device = create_device(0)))
-    {
-        skip("Failed to create device.\n");
-        return;
-    }
+    get_factory(device, is_d3d12, &factory);
 
     creation_desc.BufferDesc.Width = 800;
     creation_desc.BufferDesc.Height = 600;
@@ -1767,24 +1830,24 @@ static void test_create_swapchain(void)
     creation_desc.SampleDesc.Count = 1;
     creation_desc.SampleDesc.Quality = 0;
     creation_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    creation_desc.BufferCount = 1;
+    creation_desc.BufferCount = is_d3d12 ? 2 : 1;
     creation_desc.OutputWindow = NULL;
     creation_desc.Windowed = TRUE;
-    creation_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    creation_desc.SwapEffect = is_d3d12 ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_DISCARD;
     creation_desc.Flags = 0;
 
-    hr = IDXGIDevice_QueryInterface(device, &IID_IUnknown, (void **)&obj);
+    hr = IUnknown_QueryInterface(device, &IID_IUnknown, (void **)&obj);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
-    hr = IDXGIDevice_GetAdapter(device, &adapter);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (!is_d3d12)
+    {
+        hr = IDXGIDevice_GetAdapter((IDXGIDevice *)device, &adapter);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
-    hr = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory, (void **)&factory);
-    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-
-    expected_refcount = get_refcount(adapter);
+        expected_refcount = get_refcount(adapter);
+    }
     refcount = get_refcount(factory);
-    ok(refcount == 2, "Got unexpected refcount %lu.\n", refcount);
+    ok(refcount == (is_d3d12 ? 1 : 2), "Got unexpected refcount %lu.\n", refcount);
     refcount = get_refcount(device);
     ok(refcount == 2, "Got unexpected refcount %lu.\n", refcount);
 
@@ -1805,12 +1868,15 @@ static void test_create_swapchain(void)
     hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
-    refcount = get_refcount(adapter);
-    ok(refcount >= expected_refcount, "Got refcount %lu, expected >= %lu.\n", refcount, expected_refcount);
+    if (!is_d3d12)
+    {
+        refcount = get_refcount(adapter);
+        ok(refcount >= expected_refcount, "Got refcount %lu, expected >= %lu.\n", refcount, expected_refcount);
+    }
     refcount = get_refcount(factory);
-    todo_wine ok(refcount == 4, "Got unexpected refcount %lu.\n", refcount);
+    todo_wine ok(refcount == (is_d3d12 ? 5 : 4), "Got unexpected refcount %lu.\n", refcount);
     refcount = get_refcount(device);
-    ok(refcount == 3, "Got unexpected refcount %lu.\n", refcount);
+    todo_wine_if(is_d3d12) ok(refcount == (is_d3d12 ? 7 : 3), "Got unexpected refcount %lu.\n", refcount);
 
     hr = IDXGISwapChain_GetDesc(swapchain, NULL);
     ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
@@ -1819,13 +1885,13 @@ static void test_create_swapchain(void)
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     ok(parent == (IUnknown *)factory, "Got unexpected parent interface pointer %p.\n", parent);
     refcount = IUnknown_Release(parent);
-    todo_wine ok(refcount == 4, "Got unexpected refcount %lu.\n", refcount);
+    todo_wine ok(refcount == (is_d3d12 ? 5 : 4), "Got unexpected refcount %lu.\n", refcount);
 
     hr = IDXGISwapChain_GetParent(swapchain, &IID_IDXGIFactory, (void **)&parent);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     ok(parent == (IUnknown *)factory, "Got unexpected parent interface pointer %p.\n", parent);
     refcount = IUnknown_Release(parent);
-    todo_wine ok(refcount == 4, "Got unexpected refcount %lu.\n", refcount);
+    todo_wine ok(refcount == (is_d3d12 ? 5 : 4), "Got unexpected refcount %lu.\n", refcount);
 
     hr = IDXGISwapChain_QueryInterface(swapchain, &IID_IDXGISwapChain1, (void **)&swapchain1);
     ok(hr == S_OK || broken(hr == E_NOINTERFACE) /* Not available on all Windows versions. */,
@@ -1857,7 +1923,7 @@ static void test_create_swapchain(void)
     ok(!refcount, "Swapchain has %lu references left.\n", refcount);
 
     refcount = get_refcount(factory);
-    ok(refcount == 2, "Got unexpected refcount %lu.\n", refcount);
+    ok(refcount == (is_d3d12 ? 1 : 2), "Got unexpected refcount %lu.\n", refcount);
 
     for (i = 0; i < ARRAY_SIZE(refresh_list); ++i)
     {
@@ -1873,11 +1939,11 @@ static void test_create_swapchain(void)
         ok(result_desc.Windowed == creation_desc.Windowed, "Test %u: Got unexpected windowed %#x.\n",
                 i, result_desc.Windowed);
 
-        todo_wine_if (!refresh_list[i].numerator_should_pass)
+        todo_wine_if (!refresh_list[i].numerator_should_pass && !is_d3d12)
             ok(result_desc.BufferDesc.RefreshRate.Numerator == refresh_list[i].numerator,
                     "Numerator %u is %u.\n", i, result_desc.BufferDesc.RefreshRate.Numerator);
 
-        todo_wine_if (!refresh_list[i].denominator_should_pass)
+        todo_wine_if (!refresh_list[i].denominator_should_pass && !is_d3d12)
             ok(result_desc.BufferDesc.RefreshRate.Denominator == refresh_list[i].denominator,
                     "Denominator %u is %u.\n", i, result_desc.BufferDesc.RefreshRate.Denominator);
 
@@ -1971,11 +2037,11 @@ static void test_create_swapchain(void)
         if (result_desc.Windowed != creation_desc.Windowed)
             trace("Test %u: Failed to change fullscreen state.\n", i);
 
-        todo_wine_if (!refresh_list[i].numerator_should_pass)
+        todo_wine_if (!refresh_list[i].numerator_should_pass && !is_d3d12)
             ok(result_desc.BufferDesc.RefreshRate.Numerator == refresh_list[i].numerator,
                     "Numerator %u is %u.\n", i, result_desc.BufferDesc.RefreshRate.Numerator);
 
-        todo_wine_if (!refresh_list[i].denominator_should_pass)
+        todo_wine_if (!refresh_list[i].denominator_should_pass && !is_d3d12)
             ok(result_desc.BufferDesc.RefreshRate.Denominator == refresh_list[i].denominator,
                     "Denominator %u is %u.\n", i, result_desc.BufferDesc.RefreshRate.Denominator);
 
@@ -1995,9 +2061,10 @@ static void test_create_swapchain(void)
                     i, containing_output);
             IDXGIOutput_Release(containing_output);
 
-            ok(output_belongs_to_adapter(target, adapter),
-                    "Test %u: Output %p doesn't belong to adapter %p.\n",
-                    i, target, adapter);
+            if (adapter)
+                ok(output_belongs_to_adapter(target, adapter),
+                        "Test %u: Output %p doesn't belong to adapter %p.\n",
+                        i, target, adapter);
             IDXGIOutput_Release(target);
 
             hr = IDXGISwapChain_GetFullscreenState(swapchain, NULL, NULL);
@@ -2034,18 +2101,18 @@ static void test_create_swapchain(void)
     creation_desc.Windowed = TRUE;
     creation_desc.Flags = 0;
     hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
-    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(hr == (is_d3d12 ? DXGI_ERROR_INVALID_CALL : E_INVALIDARG), "Got unexpected hr %#lx.\n", hr);
 
     creation_desc.Windowed = FALSE;
     hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
-    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(hr == (is_d3d12 ? DXGI_ERROR_INVALID_CALL : E_INVALIDARG), "Got unexpected hr %#lx.\n", hr);
 
     creation_desc.BufferCount = 2;
     creation_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
     ok(hr == E_INVALIDARG || hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
-    creation_desc.BufferCount = 1;
-    creation_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    creation_desc.BufferCount = is_d3d12 ? 2 : 1;
+    creation_desc.SwapEffect = is_d3d12 ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_DISCARD;
 
     check_window_fullscreen_state(creation_desc.OutputWindow, &initial_state.fullscreen_state);
 
@@ -2125,6 +2192,11 @@ static void test_create_swapchain(void)
     check_window_fullscreen_state(creation_desc.OutputWindow, &initial_state.fullscreen_state);
 
     /* Fullscreen */
+    /* Call flush_events() to make sure that the previously destroyed output windows are disappeared
+     * from the screen. Otherwise, creating a fullscreen swapchain returns DXGI_STATUS_OCCLUDED and
+     * gets a windowed swapchain instead. It's still possible that there is another window on the screen
+     * in the test environment so the following DXGI_STATUS_OCCLUDED return code is kept accepted */
+    flush_events();
     creation_desc.Windowed = FALSE;
     hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
     ok(hr == S_OK || hr == DXGI_STATUS_OCCLUDED, "Got unexpected hr %#lx.\n", hr);
@@ -2155,6 +2227,7 @@ static void test_create_swapchain(void)
     creation_desc.Flags = 0;
     compute_expected_swapchain_fullscreen_state_after_fullscreen_change(&expected_state,
             &creation_desc, &initial_state.fullscreen_state.monitor_rect, 0, 0, expected_state.target);
+    expected_state.fullscreen_state.todo_style = TRUE;
     expected_width = expected_client_rect->right - expected_client_rect->left;
     expected_height = expected_client_rect->bottom - expected_client_rect->top;
 
@@ -2190,6 +2263,12 @@ static void test_create_swapchain(void)
             result_desc.BufferDesc.Width, expected_width);
     todo_wine ok(result_desc.BufferDesc.Height == expected_height, "Got height %u, expected %u.\n",
             result_desc.BufferDesc.Height, expected_height);
+    if (is_d3d12)
+    {
+        expected_state.fullscreen_state.todo_window_rect = TRUE;
+        expected_state.fullscreen_state.todo_client_rect = TRUE;
+        expected_state.fullscreen_state.todo_monitor_rect = TRUE;
+    }
     check_swapchain_fullscreen_state(swapchain, &expected_state);
     hr = IDXGISwapChain_SetFullscreenState(swapchain, FALSE, NULL);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -2198,14 +2277,145 @@ static void test_create_swapchain(void)
 
     IDXGIOutput_Release(expected_state.target);
 
+    /* Try to create a fullscreen swapchain with an invalid scanline order. Expect swapchain
+     * creation successful but entering fullscreen mode fails */
+    creation_desc.BufferDesc.Width = 1024;
+    creation_desc.BufferDesc.Height = 768;
+    creation_desc.BufferDesc.RefreshRate.Numerator = 60;
+    creation_desc.BufferDesc.RefreshRate.Denominator = 1;
+    creation_desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    creation_desc.BufferDesc.ScanlineOrdering = 0xdeadbeef;
+    creation_desc.BufferDesc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+    creation_desc.Windowed = FALSE;
+    creation_desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+    hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
+    ok(hr == DXGI_STATUS_OCCLUDED || hr == S_OK /* <= Win10 22H2 */, "Got unexpected hr %#lx.\n", hr);
+    hr = IDXGISwapChain_QueryInterface(swapchain, &IID_IDXGISwapChain1, (void **)&swapchain1);
+    ok(hr == S_OK || broken(hr == E_NOINTERFACE) /* Not available on all Windows versions. */,
+            "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IDXGISwapChain1_GetFullscreenDesc(swapchain1, &fullscreen_desc);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(fullscreen_desc.ScanlineOrdering == creation_desc.BufferDesc.ScanlineOrdering,
+                "Got unexpected scanline ordering %d.\n", fullscreen_desc.ScanlineOrdering);
+        ok(fullscreen_desc.Scaling == creation_desc.BufferDesc.Scaling,
+                "Got unexpected scanline ordering %d.\n", fullscreen_desc.ScanlineOrdering);
+        ok(fullscreen_desc.Windowed != creation_desc.Windowed,
+                "Got unexpected windowed %#x.\n", fullscreen_desc.Windowed);
+        IDXGISwapChain1_Release(swapchain1);
+    }
+    hr = IDXGISwapChain_GetDesc(swapchain, &result_desc);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(result_desc.Windowed, "Got unexpected fullscreen state.\n");
+    hr = IDXGISwapChain_GetFullscreenState(swapchain, &fullscreen, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!fullscreen, "Got unexpected fullscreen state.\n");
+    hr = IDXGISwapChain_SetFullscreenState(swapchain, TRUE, NULL);
+    ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
+    IDXGISwapChain_Release(swapchain);
+
+    /* Try to create a fullscreen swapchain with an invalid scanline order, zero width and height.
+     * Expect swapchain creation successful but entering fullscreen mode fails */
+    creation_desc.BufferDesc.Width = 0;
+    creation_desc.BufferDesc.Height = 0;
+    hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
+    ok(hr == DXGI_STATUS_OCCLUDED || hr == S_OK /* <= Win10 22H2 */, "Got unexpected hr %#lx.\n", hr);
+    hr = IDXGISwapChain_QueryInterface(swapchain, &IID_IDXGISwapChain1, (void **)&swapchain1);
+    ok(hr == S_OK || broken(hr == E_NOINTERFACE) /* Not available on all Windows versions. */,
+            "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IDXGISwapChain1_GetFullscreenDesc(swapchain1, &fullscreen_desc);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(fullscreen_desc.ScanlineOrdering == creation_desc.BufferDesc.ScanlineOrdering,
+                "Got unexpected scanline ordering %d.\n", fullscreen_desc.ScanlineOrdering);
+        ok(fullscreen_desc.Scaling == creation_desc.BufferDesc.Scaling,
+                "Got unexpected scanline ordering %d.\n", fullscreen_desc.ScanlineOrdering);
+        ok(fullscreen_desc.Windowed != creation_desc.Windowed,
+                "Got unexpected windowed %#x.\n", fullscreen_desc.Windowed);
+        IDXGISwapChain1_Release(swapchain1);
+    }
+    hr = IDXGISwapChain_GetDesc(swapchain, &result_desc);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(result_desc.Windowed, "Got unexpected fullscreen state.\n");
+    hr = IDXGISwapChain_GetFullscreenState(swapchain, &fullscreen, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!fullscreen, "Got unexpected fullscreen state.\n");
+    hr = IDXGISwapChain_SetFullscreenState(swapchain, TRUE, NULL);
+    ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
+    IDXGISwapChain_Release(swapchain);
+
+    /* Try to create a fullscreen swapchain with an invalid scaling. Expect swapchain creation
+     * successful but entering fullscreen mode fails */
+    creation_desc.BufferDesc.Width = 1024;
+    creation_desc.BufferDesc.Height = 768;
+    creation_desc.BufferDesc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
+    creation_desc.BufferDesc.Scaling = 0xdeadbeef;
+    hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
+    ok(hr == DXGI_STATUS_OCCLUDED || hr == S_OK /* <= Win10 22H2 */, "Got unexpected hr %#lx.\n", hr);
+    hr = IDXGISwapChain_QueryInterface(swapchain, &IID_IDXGISwapChain1, (void **)&swapchain1);
+    ok(hr == S_OK || broken(hr == E_NOINTERFACE) /* Not available on all Windows versions. */,
+            "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IDXGISwapChain1_GetFullscreenDesc(swapchain1, &fullscreen_desc);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(fullscreen_desc.ScanlineOrdering == creation_desc.BufferDesc.ScanlineOrdering,
+                "Got unexpected scanline ordering %d.\n", fullscreen_desc.ScanlineOrdering);
+        ok(fullscreen_desc.Scaling == creation_desc.BufferDesc.Scaling,
+                "Got unexpected scanline ordering %d.\n", fullscreen_desc.ScanlineOrdering);
+        ok(fullscreen_desc.Windowed != creation_desc.Windowed,
+                "Got unexpected windowed %#x.\n", fullscreen_desc.Windowed);
+        IDXGISwapChain1_Release(swapchain1);
+    }
+    hr = IDXGISwapChain_GetDesc(swapchain, &result_desc);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(result_desc.Windowed, "Got unexpected fullscreen state.\n");
+    hr = IDXGISwapChain_GetFullscreenState(swapchain, &fullscreen, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!fullscreen, "Got unexpected fullscreen state.\n");
+    hr = IDXGISwapChain_SetFullscreenState(swapchain, TRUE, NULL);
+    ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
+    IDXGISwapChain_Release(swapchain);
+
+    /* Try to create a fullscreen swapchain with an invalid scaling, zero width and height. Expect
+     * swapchain creation successful but entering fullscreen mode fails */
+    creation_desc.BufferDesc.Width = 0;
+    creation_desc.BufferDesc.Height = 0;
+    hr = IDXGIFactory_CreateSwapChain(factory, obj, &creation_desc, &swapchain);
+    ok(hr == DXGI_STATUS_OCCLUDED || hr == S_OK /* <= Win10 22H2 */, "Got unexpected hr %#lx.\n", hr);
+    hr = IDXGISwapChain_QueryInterface(swapchain, &IID_IDXGISwapChain1, (void **)&swapchain1);
+    ok(hr == S_OK || broken(hr == E_NOINTERFACE) /* Not available on all Windows versions. */,
+            "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IDXGISwapChain1_GetFullscreenDesc(swapchain1, &fullscreen_desc);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(fullscreen_desc.ScanlineOrdering == creation_desc.BufferDesc.ScanlineOrdering,
+                "Got unexpected scanline ordering %d.\n", fullscreen_desc.ScanlineOrdering);
+        ok(fullscreen_desc.Scaling == creation_desc.BufferDesc.Scaling,
+                "Got unexpected scanline ordering %d.\n", fullscreen_desc.ScanlineOrdering);
+        ok(fullscreen_desc.Windowed != creation_desc.Windowed,
+                "Got unexpected windowed %#x.\n", fullscreen_desc.Windowed);
+        IDXGISwapChain1_Release(swapchain1);
+    }
+    hr = IDXGISwapChain_GetDesc(swapchain, &result_desc);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(result_desc.Windowed, "Got unexpected fullscreen state.\n");
+    hr = IDXGISwapChain_GetFullscreenState(swapchain, &fullscreen, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!fullscreen, "Got unexpected fullscreen state.\n");
+    hr = IDXGISwapChain_SetFullscreenState(swapchain, TRUE, NULL);
+    ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
+    IDXGISwapChain_Release(swapchain);
+
 done:
     IUnknown_Release(obj);
-    refcount = IDXGIDevice_Release(device);
-    ok(!refcount, "Device has %lu references left.\n", refcount);
-    refcount = IDXGIAdapter_Release(adapter);
-    ok(!refcount, "Adapter has %lu references left.\n", refcount);
+    if (adapter)
+        IDXGIAdapter_Release(adapter);
     refcount = IDXGIFactory_Release(factory);
-    ok(!refcount, "Factory has %lu references left.\n", refcount);
+    ok(refcount == !is_d3d12, "Got unexpected refcount %lu.\n", refcount);
     check_window_fullscreen_state(creation_desc.OutputWindow, &initial_state.fullscreen_state);
     DestroyWindow(creation_desc.OutputWindow);
 }
@@ -2587,6 +2797,7 @@ static void test_swapchain_fullscreen_state(IDXGISwapChain *swapchain,
     check_swapchain_fullscreen_state(swapchain, initial_state);
 
     expected_state = *initial_state;
+    expected_state.fullscreen_state.todo_style = TRUE;
     compute_expected_swapchain_fullscreen_state_after_fullscreen_change(&expected_state,
             &swapchain_desc, &initial_state->fullscreen_state.monitor_rect, 800, 600, NULL);
     hr = IDXGISwapChain_GetContainingOutput(swapchain, &expected_state.target);
@@ -2658,6 +2869,7 @@ static void test_swapchain_fullscreen_state(IDXGISwapChain *swapchain,
         expected_state.fullscreen_state.monitor_rect = orig_monitor_rect;
         compute_expected_swapchain_fullscreen_state_after_fullscreen_change(&expected_state,
                 &swapchain_desc, &orig_monitor_rect, 800, 600, NULL);
+        expected_state.fullscreen_state.todo_style = TRUE;
 
         hr = IDXGISwapChain_SetFullscreenState(swapchain, TRUE, output);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -3056,6 +3268,189 @@ static void test_default_fullscreen_target_output(IUnknown *device, BOOL is_d3d1
     ok(refcount == !is_d3d12, "IDXGIFactory has %lu references left.\n", refcount);
 }
 
+static void test_resize_fullscreen_window(IUnknown *device, BOOL is_d3d12, BOOL change_style)
+{
+    struct swapchain_fullscreen_state initial_state, expected_state;
+    unsigned int desktop_width, desktop_height;
+    DXGI_SWAP_CHAIN_DESC swapchain_desc;
+    IDXGIAdapter *adapter = NULL;
+    DXGI_OUTPUT_DESC output_desc;
+    IDXGIOutput *output = NULL;
+    IDXGISwapChain *swapchain;
+    IDXGIFactory *factory;
+    BOOL fullscreen, ret;
+    DXGI_MODE_DESC mode;
+    ULONG refcount;
+    HRESULT hr;
+    RECT r;
+
+    winetest_push_context(change_style ? "Style change" : "No style change");
+
+    get_factory(device, is_d3d12, &factory);
+
+    swapchain_desc.BufferDesc.Width = 800;
+    swapchain_desc.BufferDesc.Height = 600;
+    swapchain_desc.BufferDesc.RefreshRate.Numerator = 60;
+    swapchain_desc.BufferDesc.RefreshRate.Denominator = 60;
+    swapchain_desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    swapchain_desc.BufferDesc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
+    swapchain_desc.BufferDesc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+    swapchain_desc.SampleDesc.Count = 1;
+    swapchain_desc.SampleDesc.Quality = 0;
+    swapchain_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    swapchain_desc.BufferCount = is_d3d12 ? 2 : 1;
+    swapchain_desc.OutputWindow = CreateWindowA("static", "dxgi_test", 0, 0, 0, 400, 200, 0, 0, 0, 0);
+    swapchain_desc.Windowed = TRUE;
+    swapchain_desc.SwapEffect = is_d3d12 ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_DISCARD;
+    swapchain_desc.Flags = 0;
+
+    memset(&initial_state, 0, sizeof(initial_state));
+    capture_fullscreen_state(&initial_state.fullscreen_state, swapchain_desc.OutputWindow);
+    hr = IDXGIFactory_CreateSwapChain(factory, device, &swapchain_desc, &swapchain);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IDXGISwapChain_GetContainingOutput(swapchain, &output);
+    ok(hr == S_OK || broken(hr == DXGI_ERROR_UNSUPPORTED), /* Win 7 testbot */
+            "Unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+    {
+        skip("Could not get output.\n");
+        goto done;
+    }
+    hr = IDXGIOutput_GetParent(output, &IID_IDXGIAdapter, (void **)&adapter);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    check_swapchain_fullscreen_state(swapchain, &initial_state);
+    flush_events();
+    hr = IDXGISwapChain_SetFullscreenState(swapchain, TRUE, NULL);
+    ok(hr == S_OK || hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            || broken(hr == DXGI_ERROR_UNSUPPORTED), /* Win 7 testbot */
+            "Unexpected hr %#lx.\n", hr);
+    if (FAILED(hr))
+    {
+        skip("Could not change fullscreen state.\n");
+        goto done;
+    }
+    hr = IDXGISwapChain_SetFullscreenState(swapchain, FALSE, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    refcount = IDXGISwapChain_Release(swapchain);
+    ok(!refcount, "IDXGISwapChain has %lu references left.\n", refcount);
+
+    DestroyWindow(swapchain_desc.OutputWindow);
+    swapchain_desc.OutputWindow = CreateWindowA("static", "dxgi_test", 0, 0, 0, 400, 200, 0, 0, 0, 0);
+    flush_events();
+    check_window_fullscreen_state(swapchain_desc.OutputWindow, &initial_state.fullscreen_state);
+    hr = IDXGIFactory_CreateSwapChain(factory, device, &swapchain_desc, &swapchain);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IDXGISwapChain_SetFullscreenState(swapchain, TRUE, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IDXGISwapChain_GetFullscreenState(swapchain, &fullscreen, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!!fullscreen, "Unexpected fullscreen %#x.\n", fullscreen);
+
+    hr = IDXGIOutput_GetDesc(output, &output_desc);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    if (change_style)
+        SetWindowLongPtrA(swapchain_desc.OutputWindow, GWL_STYLE, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX);
+
+    expected_state = initial_state;
+    SetRect(&expected_state.fullscreen_state.client_rect, 0, 0, 640, 480);
+    r = expected_state.fullscreen_state.client_rect;
+    ret = AdjustWindowRectEx(&r, GetWindowLongW(swapchain_desc.OutputWindow, GWL_STYLE),
+            FALSE, GetWindowLongW(swapchain_desc.OutputWindow, GWL_EXSTYLE));
+    ok(ret, "Unexpected ret %#x.\n", ret);
+    desktop_width = output_desc.DesktopCoordinates.right - output_desc.DesktopCoordinates.left;
+    desktop_height = output_desc.DesktopCoordinates.bottom - output_desc.DesktopCoordinates.top;
+    OffsetRect(&r, (desktop_width - 640) / 2, (desktop_height - 480) / 2);
+    expected_state.fullscreen_state.window_rect = r;
+
+    /* Center the window on the screen. */
+    ret = SetWindowPos(swapchain_desc.OutputWindow, HWND_NOTOPMOST, r.left,
+            r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+    ok(ret, "Unexpected ret %#x.\n", ret);
+    hr = IDXGISwapChain_GetFullscreenState(swapchain, &fullscreen, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!!fullscreen, "Unexpected fullscreen %#x.\n", fullscreen);
+    expected_state.fullscreen = TRUE;
+    expected_state.target = output;
+    if (change_style)
+    {
+        expected_state.fullscreen_state.style = WS_CLIPSIBLINGS | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    }
+    else
+    {
+        expected_state.fullscreen_state.style = WS_CLIPSIBLINGS;
+        expected_state.fullscreen_state.exstyle = 0;
+        expected_state.fullscreen_state.todo_style = TRUE;
+    }
+    check_swapchain_fullscreen_state(swapchain, &expected_state);
+
+    /* Update DXGI swapchain. */
+    memset(&mode, 0, sizeof(mode));
+    mode.Width = 640;
+    mode.Height = 480;
+    hr = IDXGISwapChain_ResizeTarget(swapchain, &mode);
+    ok(!hr, "Unexpected hr %#lx.\n", hr);
+    hr = IDXGISwapChain_GetFullscreenState(swapchain, &fullscreen, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!!fullscreen, "Unexpected fullscreen %#x.\n", fullscreen);
+    SetRect(&expected_state.fullscreen_state.window_rect, 0, 0, desktop_width, desktop_height);
+    expected_state.fullscreen_state.client_rect = expected_state.fullscreen_state.window_rect;
+    if (change_style)
+    {
+        expected_state.fullscreen_state.style = WS_CLIPSIBLINGS;
+        expected_state.fullscreen_state.exstyle = 0;
+        expected_state.fullscreen_state.todo_style = TRUE;
+        expected_state.fullscreen_state.todo_exstyle = TRUE;
+        expected_state.fullscreen_state.todo_client_rect = TRUE;
+    }
+    check_swapchain_fullscreen_state(swapchain, &expected_state);
+    hr = IDXGISwapChain_GetDesc(swapchain, &swapchain_desc);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(swapchain_desc.BufferDesc.Width == 800, "Unexpected width %u.\n", swapchain_desc.BufferDesc.Width);
+    ok(swapchain_desc.BufferDesc.Height == 600, "Unexpected height %u.\n", swapchain_desc.BufferDesc.Height);
+
+    /* Now actually leave fullscreen mode. */
+    hr = IDXGISwapChain_SetFullscreenState(swapchain, FALSE, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IDXGISwapChain_GetFullscreenState(swapchain, &fullscreen, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!fullscreen, "Unexpected fullscreen %#x.\n", fullscreen);
+    expected_state.fullscreen_state.window_rect = r;
+    SetRect(&expected_state.fullscreen_state.client_rect, 0, 0, 640, 480);
+    expected_state.fullscreen = FALSE;
+    expected_state.target = NULL;
+    expected_state.fullscreen_state.todo_style = !change_style;
+    expected_state.fullscreen_state.todo_exstyle = !change_style;
+    expected_state.fullscreen_state.todo_client_rect = !change_style;
+    if (change_style)
+    {
+        expected_state.fullscreen_state.style = WS_CLIPSIBLINGS | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        expected_state.fullscreen_state.exstyle = WS_EX_WINDOWEDGE;
+    }
+    check_swapchain_fullscreen_state(swapchain, &expected_state);
+
+done:
+    if (output)
+        IDXGIOutput_Release(output);
+    if (adapter)
+        IDXGIAdapter_Release(adapter);
+    refcount = IDXGISwapChain_Release(swapchain);
+    ok(!refcount, "IDXGISwapChain has %lu references left.\n", refcount);
+    DestroyWindow(swapchain_desc.OutputWindow);
+
+    refcount = IDXGIFactory_Release(factory);
+    ok(refcount == !is_d3d12, "Unexpected refcount %lu.\n", refcount);
+
+    winetest_pop_context();
+}
+
+static void test_resize_fullscreen(IUnknown *device, BOOL is_d3d12)
+{
+    test_resize_fullscreen_window(device, is_d3d12, FALSE);
+    test_resize_fullscreen_window(device, is_d3d12, TRUE);
+}
+
 static void test_windowed_resize_target(IDXGISwapChain *swapchain, HWND window,
         struct swapchain_fullscreen_state *state)
 {
@@ -3257,14 +3652,18 @@ static void test_resize_target(IUnknown *device, BOOL is_d3d12)
     for (adapter_idx = 0; SUCCEEDED(IDXGIFactory_EnumAdapters(factory, adapter_idx, &adapter));
             ++adapter_idx)
     {
+        winetest_push_context("Adapter %u", adapter_idx);
         for (output_idx = 0; SUCCEEDED(IDXGIAdapter_EnumOutputs(adapter, output_idx, &output));
                 ++output_idx)
         {
+            winetest_push_context("output %u", adapter_idx);
             hr = IDXGIOutput_GetDesc(output, &output_desc);
-            ok(hr == S_OK, "Adapter %u output %u: Got unexpected hr %#lx.\n", adapter_idx, output_idx, hr);
+            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 
             for (test_idx = 0; test_idx < ARRAY_SIZE(tests); ++test_idx)
             {
+                winetest_push_context("test %u", test_idx);
+
                 swapchain_desc.Flags = tests[test_idx].flags;
                 swapchain_desc.OutputWindow = CreateWindowA("static", "dxgi_test", 0,
                         output_desc.DesktopCoordinates.left + tests[test_idx].origin.x,
@@ -3282,48 +3681,45 @@ static void test_resize_target(IUnknown *device, BOOL is_d3d12)
                 capture_fullscreen_state(&initial_state.fullscreen_state, swapchain_desc.OutputWindow);
 
                 hr = IDXGIFactory_CreateSwapChain(factory, device, &swapchain_desc, &swapchain);
-                ok(hr == S_OK, "Adapter %u output %u test %u: Got unexpected hr %#lx.\n",
-                        adapter_idx, output_idx, test_idx, hr);
+                ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
                 check_swapchain_fullscreen_state(swapchain, &initial_state);
 
                 expected_state = initial_state;
                 if (tests[test_idx].fullscreen)
                 {
                     expected_state.fullscreen = TRUE;
+                    expected_state.fullscreen_state.todo_style = TRUE;
                     compute_expected_swapchain_fullscreen_state_after_fullscreen_change(&expected_state,
                             &swapchain_desc, &initial_state.fullscreen_state.monitor_rect, 800, 600, NULL);
                     hr = IDXGISwapChain_GetContainingOutput(swapchain, &expected_state.target);
                     ok(hr == S_OK || broken(hr == DXGI_ERROR_UNSUPPORTED) /* Win 7 testbot */,
-                            "Adapter %u output %u test %u: Got unexpected hr %#lx.\n",
-                            adapter_idx, output_idx, test_idx, hr);
+                            "Unexpected hr %#lx.\n", hr);
                     if (hr == DXGI_ERROR_UNSUPPORTED)
                     {
-                        win_skip("Adapter %u output %u test %u: GetContainingOutput() not supported.\n",
-                                adapter_idx, output_idx, test_idx);
+                        win_skip("GetContainingOutput() not supported.\n");
                         IDXGISwapChain_Release(swapchain);
                         DestroyWindow(swapchain_desc.OutputWindow);
+                        winetest_pop_context();
                         continue;
                     }
 
                     hr = IDXGISwapChain_SetFullscreenState(swapchain, TRUE, NULL);
                     ok(hr == S_OK || hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
-                            "Adapter %u output %u test %u: Got unexpected hr %#lx.\n",
-                            adapter_idx, output_idx, test_idx, hr);
+                            "Unexpected hr %#lx.\n", hr);
                     if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE)
                     {
-                        skip("Adapter %u output %u test %u: Could not change fullscreen state.\n",
-                                adapter_idx, output_idx, test_idx);
+                        skip("Could not change fullscreen state.\n");
                         IDXGIOutput_Release(expected_state.target);
                         IDXGISwapChain_Release(swapchain);
                         DestroyWindow(swapchain_desc.OutputWindow);
+                        winetest_pop_context();
                         continue;
                     }
                 }
                 check_swapchain_fullscreen_state(swapchain, &expected_state);
 
                 hr = IDXGISwapChain_ResizeTarget(swapchain, NULL);
-                ok(hr == DXGI_ERROR_INVALID_CALL, "Adapter %u output %u test %u: Got unexpected hr %#lx.\n",
-                        adapter_idx, output_idx, test_idx, hr);
+                ok(hr == DXGI_ERROR_INVALID_CALL, "Unexpected hr %#lx.\n", hr);
                 check_swapchain_fullscreen_state(swapchain, &expected_state);
 
                 if (tests[test_idx].fullscreen)
@@ -3331,8 +3727,7 @@ static void test_resize_target(IUnknown *device, BOOL is_d3d12)
                     test_fullscreen_resize_target(swapchain, &expected_state);
 
                     hr = IDXGISwapChain_SetFullscreenState(swapchain, FALSE, NULL);
-                    ok(hr == S_OK, "Adapter %u output %u test %u: Got unexpected hr %#lx.\n",
-                            adapter_idx, output_idx, test_idx, hr);
+                    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
                     check_swapchain_fullscreen_state(swapchain, &initial_state);
                     IDXGIOutput_Release(expected_state.target);
                     check_swapchain_fullscreen_state(swapchain, &initial_state);
@@ -3346,14 +3741,16 @@ static void test_resize_target(IUnknown *device, BOOL is_d3d12)
                 }
 
                 refcount = IDXGISwapChain_Release(swapchain);
-                ok(!refcount, "Adapter %u output %u test %u: IDXGISwapChain has %lu references left.\n",
-                        adapter_idx, output_idx, test_idx, refcount);
+                ok(!refcount, "IDXGISwapChain has %lu references left.\n", refcount);
                 check_window_fullscreen_state(swapchain_desc.OutputWindow, &expected_state.fullscreen_state);
                 DestroyWindow(swapchain_desc.OutputWindow);
+                winetest_pop_context();
             }
             IDXGIOutput_Release(output);
+            winetest_pop_context();
         }
         IDXGIAdapter_Release(adapter);
+        winetest_pop_context();
     }
     refcount = IDXGIFactory_Release(factory);
     ok(refcount == !is_d3d12, "Got unexpected refcount %lu.\n", refcount);
@@ -3630,6 +4027,7 @@ static void test_inexact_modes(void)
         compute_expected_swapchain_fullscreen_state_after_fullscreen_change(&expected_state,
                 &swapchain_desc, &initial_state.fullscreen_state.monitor_rect,
                 sizes[i].width, sizes[i].height, output);
+        expected_state.fullscreen_state.todo_style = TRUE;
 
         hr = IDXGIFactory_CreateSwapChain(factory, (IUnknown *)device, &swapchain_desc, &swapchain);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -4036,22 +4434,24 @@ static void check_resource_desc_(unsigned int line, ID3D12Resource *resource,
 
 static void test_swapchain_resize(IUnknown *device, BOOL is_d3d12)
 {
+    IDXGISwapChain3 *swapchain3 = NULL, *tmp_swapchain3;
+    IDXGISwapChain *swapchain, *tmp_swapchain;
     DXGI_SWAP_CHAIN_DESC swapchain_desc;
+    BOOL ret, is_dxgi_1_5_supported;
     DXGI_SWAP_EFFECT swap_effect;
     IDXGIResource *dxgi_resource;
-    IDXGISwapChain3 *swapchain3;
     IUnknown *present_queue[2];
-    IDXGISwapChain *swapchain;
     ID3D12Resource *resource;
     ID3D10Texture2D *texture;
     HRESULT hr, expected_hr;
+    IDXGISurface1 *surface1;
     IDXGISurface *surface;
     IDXGIFactory *factory;
     RECT client_rect, r;
     UINT node_mask[2];
     ULONG refcount;
     HWND window;
-    BOOL ret;
+    HDC hdc;
 
     get_factory(device, is_d3d12, &factory);
 
@@ -4338,7 +4738,6 @@ static void test_swapchain_resize(IUnknown *device, BOOL is_d3d12)
         hr = IDXGISwapChain3_ResizeBuffers1(swapchain3, 2, 320, 240,
                 DXGI_FORMAT_B8G8R8A8_UNORM, 0, node_mask, present_queue);
         todo_wine ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
-        IDXGISwapChain3_Release(swapchain3);
     }
     else
     {
@@ -4363,10 +4762,312 @@ static void test_swapchain_resize(IUnknown *device, BOOL is_d3d12)
         hr = IDXGISwapChain3_ResizeBuffers1(swapchain3, 0, 320, 240,
                 DXGI_FORMAT_B8G8R8A8_UNORM, 0, node_mask, present_queue);
         ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
+    }
+
+    /* Test ResizeBuffers() flags */
+    is_dxgi_1_5_supported = dxgi_1_5_supported(device, is_d3d12);
+    for (unsigned int flag = DXGI_SWAP_CHAIN_FLAG_NONPREROTATED;
+            flag <= DXGI_SWAP_CHAIN_FLAG_RESTRICTED_TO_ALL_HOLOGRAPHIC_DISPLAYS; flag <<= 1)
+    {
+        /* DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED can't be turned off. Test it in a separate test */
+        if (flag == DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED)
+            continue;
+
+        if (!is_dxgi_1_5_supported & (flag == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+                || flag == DXGI_SWAP_CHAIN_FLAG_RESTRICTED_TO_ALL_HOLOGRAPHIC_DISPLAYS))
+            continue;
+
+        winetest_push_context("flag %#x", flag);
+
+        hr = IDXGISwapChain_ResizeBuffers(swapchain, 2, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM, flag);
+        if (flag == DXGI_SWAP_CHAIN_FLAG_NONPREROTATED
+                || flag == DXGI_SWAP_CHAIN_FLAG_DISPLAY_ONLY
+                || flag == DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO)
+        {
+            todo_wine
+            ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
+        }
+        else if (flag == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+                || flag == DXGI_SWAP_CHAIN_FLAG_FOREGROUND_LAYER
+                || flag == DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO
+                || flag == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
+        {
+            todo_wine_if(flag != DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+            ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+        }
+        else
+        {
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = IDXGISwapChain_GetDesc(swapchain, &swapchain_desc);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            todo_wine_if(!is_d3d12 && !(flag == DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH
+                    || flag == DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE))
+            ok(swapchain_desc.Flags == flag, "Got unexpected Flags %#x.\n", swapchain_desc.Flags);
+        }
+
+        /* If a flag is allowed at swapchain creation, then it must be allowed in ResizeBuffers() */
+        swapchain_desc.Flags = flag;
+        swapchain_desc.OutputWindow = create_window();
+        if (flag == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+                || flag == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
+            swapchain_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        else
+            swapchain_desc.SwapEffect = swap_effect;
+        hr = IDXGIFactory_CreateSwapChain(factory, device, &swapchain_desc, &tmp_swapchain);
+        if ((is_d3d12 && (flag == DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE
+                || flag == DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT
+                || flag == DXGI_SWAP_CHAIN_FLAG_RESTRICT_SHARED_RESOURCE_DRIVER))
+                || flag == DXGI_SWAP_CHAIN_FLAG_NONPREROTATED
+                || flag == DXGI_SWAP_CHAIN_FLAG_DISPLAY_ONLY
+                || flag == DXGI_SWAP_CHAIN_FLAG_FOREGROUND_LAYER
+                || flag == DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO
+                || flag == DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO)
+        {
+            todo_wine
+            ok(hr == DXGI_ERROR_INVALID_CALL, "Creating a swapchain with flag %#x succeeded.\n", flag);
+            if (hr == S_OK)
+                IDXGISwapChain_Release(tmp_swapchain);
+            DestroyWindow(swapchain_desc.OutputWindow);
+            winetest_pop_context();
+            continue;
+        }
+        else
+        {
+            ok(hr == S_OK, "Failed to create swapchain, hr %#lx.\n", hr);
+        }
+
+        hr = IDXGISwapChain_GetDesc(tmp_swapchain, &swapchain_desc);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        todo_wine_if(!is_d3d12 && !(flag == DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE
+                || flag == DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH
+                || flag == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
+        ok(swapchain_desc.Flags == flag, "Got unexpected Flags %#x.\n", swapchain_desc.Flags);
+        /* Test turning on the flag used at swapchain creation */
+        hr = IDXGISwapChain_ResizeBuffers(tmp_swapchain, 2, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM, flag);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        /* Test turning off the flag used at swapchain creation */
+        hr = IDXGISwapChain_ResizeBuffers(tmp_swapchain, 2, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+        if ((!is_d3d12 && (flag == DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE
+                || flag == DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT
+                || flag == DXGI_SWAP_CHAIN_FLAG_RESTRICT_SHARED_RESOURCE_DRIVER))
+                || flag == DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH
+                || flag == DXGI_SWAP_CHAIN_FLAG_RESTRICTED_TO_ALL_HOLOGRAPHIC_DISPLAYS)
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        else
+            todo_wine_if(flag != DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+            ok(hr == DXGI_ERROR_INVALID_CALL || hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+        IDXGISwapChain_Release(tmp_swapchain);
+        DestroyWindow(swapchain_desc.OutputWindow);
+
+        winetest_pop_context();
+    }
+
+    hr = IDXGISwapChain_ResizeBuffers(swapchain, 2, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDXGISwapChain_GetDesc(swapchain, &swapchain_desc);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!swapchain_desc.Flags, "Got unexpected Flags %#x.\n", swapchain_desc.Flags);
+
+    /* Test ResizeBuffers1() flags */
+    if (swapchain3)
+    {
+        node_mask[0] = 1;
+        node_mask[1] = 1;
+        present_queue[0] = device;
+        present_queue[1] = device;
+
+        for (unsigned int flag = DXGI_SWAP_CHAIN_FLAG_NONPREROTATED;
+                flag <= DXGI_SWAP_CHAIN_FLAG_RESTRICTED_TO_ALL_HOLOGRAPHIC_DISPLAYS; flag <<= 1)
+        {
+            /* DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED can't be turned off. Test it in a separate test */
+            if (flag == DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED)
+                continue;
+
+            if (!is_dxgi_1_5_supported & (flag == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+                    || flag == DXGI_SWAP_CHAIN_FLAG_RESTRICTED_TO_ALL_HOLOGRAPHIC_DISPLAYS))
+                continue;
+
+            winetest_push_context("flag %#x", flag);
+
+            hr = IDXGISwapChain3_ResizeBuffers1(swapchain3, 2, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    flag, node_mask, present_queue);
+            if (is_d3d12)
+            {
+                if (flag == DXGI_SWAP_CHAIN_FLAG_NONPREROTATED
+                        || flag == DXGI_SWAP_CHAIN_FLAG_DISPLAY_ONLY
+                        || flag == DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO)
+                {
+                    todo_wine
+                    ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
+                }
+                else if (flag == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+                        || flag == DXGI_SWAP_CHAIN_FLAG_FOREGROUND_LAYER
+                        || flag == DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO
+                        || flag == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
+                {
+                    todo_wine_if(flag != DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+                    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+                }
+                else
+                {
+                    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+                    hr = IDXGISwapChain_GetDesc(swapchain, &swapchain_desc);
+                    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+                    ok(swapchain_desc.Flags == flag, "Got unexpected Flags %#x.\n", swapchain_desc.Flags);
+                }
+            }
+            else
+            {
+                if (flag == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+                        || flag == DXGI_SWAP_CHAIN_FLAG_FOREGROUND_LAYER
+                        || flag == DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO
+                        || flag == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
+                    todo_wine
+                    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+                else
+                    todo_wine
+                    ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
+            }
+
+            /* If a flag is allowed at swapchain creation, then it must be allowed in ResizeBuffers1() */
+            swapchain_desc.Flags = flag;
+            swapchain_desc.OutputWindow = create_window();
+            if (flag == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+                    || flag == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
+                swapchain_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            else
+                swapchain_desc.SwapEffect = swap_effect;
+            hr = IDXGIFactory_CreateSwapChain(factory, device, &swapchain_desc, &tmp_swapchain);
+            if ((is_d3d12 && (flag == DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE
+                    || flag == DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT
+                    || flag == DXGI_SWAP_CHAIN_FLAG_RESTRICT_SHARED_RESOURCE_DRIVER))
+                    || flag == DXGI_SWAP_CHAIN_FLAG_NONPREROTATED
+                    || flag == DXGI_SWAP_CHAIN_FLAG_DISPLAY_ONLY
+                    || flag == DXGI_SWAP_CHAIN_FLAG_FOREGROUND_LAYER
+                    || flag == DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO
+                    || flag == DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO)
+            {
+                todo_wine
+                ok(hr == DXGI_ERROR_INVALID_CALL, "Creating a swapchain with flag %#x succeeded.\n", flag);
+                if (hr == S_OK)
+                    IDXGISwapChain_Release(tmp_swapchain);
+                DestroyWindow(swapchain_desc.OutputWindow);
+                winetest_pop_context();
+                continue;
+            }
+            else
+            {
+                ok(hr == S_OK, "Failed to create swapchain, hr %#lx.\n", hr);
+            }
+
+            hr = IDXGISwapChain_QueryInterface(tmp_swapchain, &IID_IDXGISwapChain3, (void **)&tmp_swapchain3);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            hr = IDXGISwapChain_GetDesc(tmp_swapchain, &swapchain_desc);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            todo_wine_if(!is_d3d12 && !(flag == DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH
+                    || flag == DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE
+                    || flag == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
+            ok(swapchain_desc.Flags == flag, "Got unexpected Flags %#x.\n", swapchain_desc.Flags);
+            /* Test turning on the flag used at swapchain creation */
+            hr = IDXGISwapChain3_ResizeBuffers1(tmp_swapchain3, 2, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    flag, node_mask, present_queue);
+            todo_wine_if(!is_d3d12)
+            ok(hr == (is_d3d12 ? S_OK : DXGI_ERROR_INVALID_CALL), "Got unexpected hr %#lx.\n", hr);
+            /* Test turning off the flag used at swapchain creation */
+            hr = IDXGISwapChain3_ResizeBuffers1(tmp_swapchain3, 2, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    0, node_mask, present_queue);
+            if (is_d3d12 && (flag == DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH
+                    || flag == DXGI_SWAP_CHAIN_FLAG_RESTRICTED_TO_ALL_HOLOGRAPHIC_DISPLAYS))
+                ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            else
+                todo_wine_if(!(is_d3d12 && flag == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
+                ok(hr == DXGI_ERROR_INVALID_CALL || hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+            IDXGISwapChain3_Release(tmp_swapchain3);
+            IDXGISwapChain_Release(tmp_swapchain);
+            DestroyWindow(swapchain_desc.OutputWindow);
+
+            winetest_pop_context();
+        }
+
+        hr = IDXGISwapChain3_ResizeBuffers1(swapchain3, 2, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM, 0,
+                node_mask, present_queue);
+        todo_wine_if(!is_d3d12)
+        ok(hr == (is_d3d12 ? S_OK : DXGI_ERROR_INVALID_CALL), "Got unexpected hr %#lx.\n", hr);
+        hr = IDXGISwapChain_GetDesc(swapchain, &swapchain_desc);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(!swapchain_desc.Flags, "Got unexpected Flags %#x.\n", swapchain_desc.Flags);
+
         IDXGISwapChain3_Release(swapchain3);
     }
 
     IDXGISwapChain_Release(swapchain);
+
+    /* Test DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE */
+    swapchain = create_swapchain(device, is_d3d12, window, 0, swap_effect);
+
+    hr = IDXGISwapChain_ResizeBuffers(swapchain, 2, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDXGISwapChain_GetDesc(swapchain, &swapchain_desc);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(swapchain_desc.Flags == DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE, "Got unexpected Flags %#x.\n",
+            swapchain_desc.Flags);
+    hr = IDXGISwapChain_GetBuffer(swapchain, 0, &IID_IDXGISurface1, (void **)&surface1);
+    if (hr == S_OK)
+    {
+        hr = IDXGISurface1_GetDC(surface1, FALSE, &hdc);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        IDXGISurface1_ReleaseDC(surface1, NULL);
+        IDXGISurface1_Release(surface1);
+    }
+
+    hr = IDXGISwapChain_ResizeBuffers(swapchain, 2, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDXGISwapChain_GetDesc(swapchain, &swapchain_desc);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!swapchain_desc.Flags, "Got unexpected Flags %#x.\n", swapchain_desc.Flags);
+    hr = IDXGISwapChain_GetBuffer(swapchain, 0, &IID_IDXGISurface1, (void **)&surface1);
+    if (hr == S_OK)
+    {
+        hr = IDXGISurface1_GetDC(surface1, FALSE, &hdc);
+        todo_wine_if(hr == 0x8876086c)
+        ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
+        IDXGISurface1_Release(surface1);
+    }
+
+    IDXGISwapChain_Release(swapchain);
+
+    /* Test DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED */
+    if (dxgi_1_4_supported(device, is_d3d12))
+    {
+        swapchain = create_swapchain(device, is_d3d12, window, 0, swap_effect);
+
+        hr = IDXGISwapChain_ResizeBuffers(swapchain, 2, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDXGISwapChain_GetDesc(swapchain, &swapchain_desc);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        todo_wine_if(!is_d3d12)
+        ok(swapchain_desc.Flags == DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED, "Got unexpected Flags %#x.\n",
+                swapchain_desc.Flags);
+        /* Note that MSDN says that DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED can only be used with
+         * DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL. Apparently that is not the case */
+        ok(swapchain_desc.SwapEffect == swap_effect, "Got unexpected SwapEffect %#x.\n",
+                swapchain_desc.SwapEffect);
+
+        /* DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED can't be turned off once it's turned on */
+        hr = IDXGISwapChain_ResizeBuffers(swapchain, 2, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+        todo_wine
+        ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+        hr = IDXGISwapChain_GetDesc(swapchain, &swapchain_desc);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        todo_wine
+        ok(swapchain_desc.Flags == DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED, "Got unexpected Flags %#x.\n",
+                swapchain_desc.Flags);
+
+        IDXGISwapChain_Release(swapchain);
+    }
+
     DestroyWindow(window);
     refcount = IDXGIFactory_Release(factory);
     ok(refcount == !is_d3d12, "Got unexpected refcount %lu.\n", refcount);
@@ -4694,7 +5395,7 @@ static void test_swapchain_present(IUnknown *device, BOOL is_d3d12)
     IDXGIFactory *factory;
     IDXGIOutput *output;
     BOOL fullscreen;
-    unsigned int i;
+    unsigned int i, j;
     ULONG refcount;
     HRESULT hr;
 
@@ -4739,8 +5440,12 @@ static void test_swapchain_present(IUnknown *device, BOOL is_d3d12)
 
         /* Minimised window. */
         ShowWindow(swapchain_desc.OutputWindow, SW_MINIMIZE);
-        hr = IDXGISwapChain_Present(swapchain, 0, flags[i]);
-        ok(hr == (is_d3d12 ? S_OK : DXGI_STATUS_OCCLUDED), "Test %u: Got unexpected hr %#lx.\n", i, hr);
+        for (j = 0; j < 5; ++j)
+        {
+            hr = IDXGISwapChain_Present(swapchain, 0, flags[i]);
+            ok(hr == (is_d3d12 ? S_OK : DXGI_STATUS_OCCLUDED),
+                    "Test %u, present %u: Got unexpected hr %#lx.\n", i, j, hr);
+        }
         ShowWindow(swapchain_desc.OutputWindow, SW_NORMAL);
 
         /* Hidden window. */
@@ -6912,8 +7617,12 @@ static void test_cursor_clipping(IUnknown *device, BOOL is_d3d12)
                 if (modes[mode_idx].Width != width && modes[mode_idx].Height != height)
                     break;
             }
-            ok(modes[mode_idx].Width != width && modes[mode_idx].Height != height,
-                    "Failed to find a different mode than %ux%u.\n", width, height);
+            ok(mode_idx < mode_count, "Failed to find a different mode than %ux%u.\n", width, height);
+            if (mode_idx >= mode_count)
+            {
+                winetest_pop_context();
+                continue;
+            }
 
             ret = ClipCursor(NULL);
             ok(ret, "ClipCursor failed, error %#lx.\n", GetLastError());
@@ -7029,6 +7738,17 @@ static void test_factory_check_feature_support(void)
 
 static void test_frame_latency_event(IUnknown *device, BOOL is_d3d12)
 {
+    static const struct
+    {
+        DXGI_SWAP_EFFECT effect;
+        HRESULT expected;
+    } effects[] =
+    {
+        {DXGI_SWAP_EFFECT_DISCARD,         DXGI_ERROR_INVALID_CALL},
+        {DXGI_SWAP_EFFECT_SEQUENTIAL,      DXGI_ERROR_INVALID_CALL},
+        {DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, S_OK},
+        {DXGI_SWAP_EFFECT_FLIP_DISCARD,    S_OK},
+    };
     DXGI_SWAP_CHAIN_DESC1 swapchain_desc;
     HANDLE semaphore, semaphore2;
     IDXGISwapChain2 *swapchain2;
@@ -7046,15 +7766,18 @@ static void test_frame_latency_event(IUnknown *device, BOOL is_d3d12)
     HRESULT hr;
     BOOL ret;
 
+    /* DXGI_SWAP_EFFECT_FLIP_DISCARD requires DXGI 1.4. */
+    if (!dxgi_1_4_supported(device, is_d3d12))
+    {
+        win_skip("DXGI 1.4 is not supported, skipping tests.\n");
+        return;
+    }
+
     get_factory(device, is_d3d12, &factory);
 
     hr = IDXGIFactory_QueryInterface(factory, &IID_IDXGIFactory2, (void**)&factory2);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
     IDXGIFactory_Release(factory);
-    if (FAILED(hr))
-    {
-        win_skip("IDXGIFactory2 not available.\n");
-        return;
-    }
 
     window = create_window();
 
@@ -7088,9 +7811,11 @@ static void test_frame_latency_event(IUnknown *device, BOOL is_d3d12)
     /* test swap chain without waitable object */
     frame_latency = 0xdeadbeef;
     hr = IDXGISwapChain2_GetMaximumFrameLatency(swapchain2, &frame_latency);
+    todo_wine_if(!is_d3d12)
     ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
     ok(frame_latency == 0xdeadbeef, "Got unexpected frame latency %#x.\n", frame_latency);
     hr = IDXGISwapChain2_SetMaximumFrameLatency(swapchain2, 1);
+    todo_wine_if(!is_d3d12)
     ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
     semaphore = IDXGISwapChain2_GetFrameLatencyWaitableObject(swapchain2);
     ok(!semaphore, "Got unexpected semaphore %p.\n", semaphore);
@@ -7098,9 +7823,21 @@ static void test_frame_latency_event(IUnknown *device, BOOL is_d3d12)
     ref_count = IDXGISwapChain2_Release(swapchain2);
     ok(!ref_count, "Swap chain has %lu references left.\n", ref_count);
 
-    /* test swap chain with waitable object */
+    /* test waitable object compability with effects */
     swapchain_desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    for (i = 0; i < ARRAY_SIZE(effects); ++i)
+    {
+        swapchain_desc.SwapEffect = effects[i].effect;
+        hr = IDXGIFactory2_CreateSwapChainForHwnd(factory2, device,
+                window, &swapchain_desc, NULL, NULL, &swapchain1);
+        ok(hr == effects[i].expected, "Effect %#x: got hr %#lx, expected %#lx.\n",
+                effects[i].effect, hr, effects[i].expected);
+        if (SUCCEEDED(hr))
+            IDXGISwapChain1_Release(swapchain1);
+    }
 
+    /* test swap chain with waitable object */
+    swapchain_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     hr = IDXGIFactory2_CreateSwapChainForHwnd(factory2, device,
             window, &swapchain_desc, NULL, NULL, &swapchain1);
     ok(hr == S_OK, "Failed to create swap chain, hr %#lx.\n", hr);
@@ -7134,6 +7871,7 @@ static void test_frame_latency_event(IUnknown *device, BOOL is_d3d12)
     ok(frame_latency == 1, "Got unexpected frame latency %#x.\n", frame_latency);
 
     hr = IDXGISwapChain2_SetMaximumFrameLatency(swapchain2, 0);
+    todo_wine_if(!is_d3d12)
     ok(hr == DXGI_ERROR_INVALID_CALL, "Got unexpected hr %#lx.\n", hr);
     hr = IDXGISwapChain2_GetMaximumFrameLatency(swapchain2, &frame_latency);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -7194,6 +7932,31 @@ static void test_frame_latency_event(IUnknown *device, BOOL is_d3d12)
 
     wait_result = WaitForSingleObject(semaphore, 100);
     ok(wait_result == WAIT_TIMEOUT, "Got unexpected wait result %#lx.\n", wait_result);
+
+    /* occluded frames release the semaphore too */
+    ShowWindow(window, SW_MINIMIZE);
+
+    hr = IDXGISwapChain2_Present(swapchain2, 0, DXGI_PRESENT_TEST);
+    todo_wine_if(is_d3d12)
+    ok(hr == DXGI_STATUS_OCCLUDED || broken(hr == S_OK) /* <= Win10 22H2 */, "Got unexpected hr %#lx.\n", hr);
+    wait_result = WaitForSingleObject(semaphore, 100);
+    ok(wait_result == WAIT_TIMEOUT, "Got unexpected wait result %#lx.\n", wait_result);
+
+    for (i = 0; i < 5; i++)
+    {
+        hr = IDXGISwapChain2_Present(swapchain2, 0, 0);
+        todo_wine_if(is_d3d12)
+        ok(hr == DXGI_STATUS_OCCLUDED || broken(hr == S_OK) /* <= Win10 22H2 */,
+                "Present %u: got unexpected hr %#lx.\n", i, hr);
+
+        wait_result = WaitForSingleObject(semaphore, 100);
+        ok(!wait_result, "Present %u: got unexpected wait result %#lx.\n", i, wait_result);
+    }
+
+    wait_result = WaitForSingleObject(semaphore, 100);
+    ok(wait_result == WAIT_TIMEOUT, "Got unexpected wait result %#lx.\n", wait_result);
+
+    ShowWindow(window, SW_RESTORE);
 
     if (is_d3d12)
     {
@@ -7354,7 +8117,7 @@ static void test_colour_space_support(IUnknown *device, BOOL is_d3d12)
         }
 
         hr = IDXGISwapChain3_SetColorSpace1(swapchain3, colour_spaces[i]);
-        ok(hr == (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) ? S_OK : E_INVALIDARG,
+        ok(hr == ((support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) ? S_OK : E_INVALIDARG),
                 "Got unexpected hr %#lx for text %u.\n", hr, i);
     }
 
@@ -7721,10 +8484,15 @@ done:
 
 static void test_swapchain_present_count(IUnknown *device, BOOL is_d3d12)
 {
-    static const UINT test_flags[] =
+    static const struct
     {
-        0,
-        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+        UINT flags;
+        DXGI_SWAP_EFFECT swap_effect;
+    } tests[] =
+    {
+        {0,                                                  DXGI_SWAP_EFFECT_DISCARD},
+        {0,                                                  DXGI_SWAP_EFFECT_FLIP_DISCARD},
+        {DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD},
     };
 
     UINT present_count, expected;
@@ -7733,19 +8501,30 @@ static void test_swapchain_present_count(IUnknown *device, BOOL is_d3d12)
     IDXGISwapChain *swapchain;
     ID3D12Fence *fence;
     unsigned int i;
+    BOOL dxgi_1_4;
     HWND window;
     HRESULT hr;
 
     window = create_window();
 
-    for (i = 0; i < ARRAY_SIZE(test_flags); ++i)
-    {
-        UINT flags = test_flags[i];
+    /* DXGI_SWAP_EFFECT_FLIP_DISCARD requires DXGI 1.4. */
+    if (!(dxgi_1_4 = dxgi_1_4_supported(device, is_d3d12)))
+        win_skip("DXGI 1.4 is not supported, skipping DXGI_SWAP_EFFECT_FLIP_DISCARD tests.\n");
 
-        if (!is_d3d12 && (flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        DXGI_SWAP_EFFECT swap_effect = tests[i].swap_effect;
+        UINT flags = tests[i].flags;
+
+        /* D3D12 only supports flip swap effects. */
+        if (is_d3d12 && (swap_effect == DXGI_SWAP_EFFECT_DISCARD))
+            continue;
+        if (!dxgi_1_4 && swap_effect == DXGI_SWAP_EFFECT_FLIP_DISCARD)
             continue;
 
-        swapchain = create_swapchain(device, is_d3d12, window, flags);
+        winetest_push_context("test %u", i);
+
+        swapchain = create_swapchain(device, is_d3d12, window, flags, swap_effect);
 
         present_count = ~0u;
         hr = IDXGISwapChain_GetLastPresentCount(swapchain, &present_count);
@@ -7775,10 +8554,13 @@ static void test_swapchain_present_count(IUnknown *device, BOOL is_d3d12)
 
         ShowWindow(window, SW_MINIMIZE);
         hr = IDXGISwapChain_Present(swapchain, 0, 0);
-        ok(hr == (is_d3d12 ? S_OK : DXGI_STATUS_OCCLUDED), "Got unexpected hr %#lx.\n", hr);
-        expected = present_count + !!is_d3d12;
+        todo_wine_if(!is_d3d12 && is_flip_model(swap_effect))
+        ok(hr == (is_flip_model(swap_effect) ? S_OK : DXGI_STATUS_OCCLUDED),
+                "Got unexpected hr %#lx.\n", hr);
+        expected = present_count + !!is_flip_model(swap_effect);
         hr = IDXGISwapChain_GetLastPresentCount(swapchain, &present_count);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        todo_wine_if(!is_d3d12 && is_flip_model(swap_effect))
         ok(present_count == expected, "Got unexpected present count %u, expected %u.\n", present_count, expected);
 
         ShowWindow(window, SW_NORMAL);
@@ -7826,6 +8608,8 @@ static void test_swapchain_present_count(IUnknown *device, BOOL is_d3d12)
         }
 
         IDXGISwapChain_Release(swapchain);
+
+        winetest_pop_context();
     }
 
     DestroyWindow(window);
@@ -7961,6 +8745,8 @@ static void run_on_d3d10(void (*test_func)(IUnknown *device, BOOL is_d3d12))
     IDXGIDevice *device;
     ULONG refcount;
 
+    winetest_push_context("d3d10");
+
     if (!(device = create_device(0)))
     {
         skip("Failed to create Direct3D 10 device.\n");
@@ -7971,6 +8757,8 @@ static void run_on_d3d10(void (*test_func)(IUnknown *device, BOOL is_d3d12))
 
     refcount = IDXGIDevice_Release(device);
     ok(!refcount, "Device has %lu references left.\n", refcount);
+
+    winetest_pop_context();
 }
 
 static void run_on_d3d12(void (*test_func)(IUnknown *device, BOOL is_d3d12))
@@ -7979,9 +8767,12 @@ static void run_on_d3d12(void (*test_func)(IUnknown *device, BOOL is_d3d12))
     ID3D12Device *device;
     ULONG refcount;
 
+    winetest_push_context("d3d12");
+
     if (!(device = create_d3d12_device()))
     {
         skip("Failed to create Direct3D 12 device.\n");
+        winetest_pop_context();
         return;
     }
 
@@ -7995,6 +8786,8 @@ static void run_on_d3d12(void (*test_func)(IUnknown *device, BOOL is_d3d12))
     ok(!refcount, "Command queue has %lu references left.\n", refcount);
     refcount = ID3D12Device_Release(device);
     ok(!refcount, "Device has %lu references left.\n", refcount);
+
+    winetest_pop_context();
 }
 
 static void test_subresource_surface(void)
@@ -8232,6 +9025,7 @@ static void test_subresource_surface(void)
 
             /* IDXGISurface::Map() */
             hr = IDXGISurface2_Map(surface, &mapped_rect, DXGI_MAP_READ);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
             ok(mapped_rect.Pitch == expected_pitch, "Expected pitch %u, got %u.\n",
                     expected_pitch, mapped_rect.Pitch);
             hr = IDXGISurface2_Unmap(surface);
@@ -8308,6 +9102,7 @@ START_TEST(dxgi)
 
     queue_test(test_adapter_desc);
     queue_test(test_adapter_luid);
+    queue_test(test_enum_warp_adapter);
     queue_test(test_query_video_memory_info);
     queue_test(test_check_interface_support);
     queue_test(test_create_surface);
@@ -8326,20 +9121,22 @@ START_TEST(dxgi)
     run_queued_tests();
 
     /* These tests use full-screen swapchains, so shouldn't run in parallel. */
-    test_create_swapchain();
     test_inexact_modes();
     test_gamma_control();
     test_multi_adapter();
     test_swapchain_parameters();
     test_swapchain_window_styles();
+    run_on_d3d10(test_create_swapchain);
     run_on_d3d10(test_set_fullscreen);
     run_on_d3d10(test_resize_target);
+    run_on_d3d10(test_resize_fullscreen);
     run_on_d3d10(test_swapchain_resize);
     run_on_d3d10(test_swapchain_present);
     run_on_d3d10(test_swapchain_backbuffer_index);
     run_on_d3d10(test_swapchain_formats);
     run_on_d3d10(test_output_ownership);
     run_on_d3d10(test_cursor_clipping);
+    run_on_d3d10(test_frame_latency_event);
     run_on_d3d10(test_get_containing_output);
     run_on_d3d10(test_window_association);
     run_on_d3d10(test_default_fullscreen_target_output);
@@ -8364,8 +9161,10 @@ START_TEST(dxgi)
         ID3D12Debug_Release(debug);
     }
 
+    run_on_d3d12(test_create_swapchain);
     run_on_d3d12(test_set_fullscreen);
     run_on_d3d12(test_resize_target);
+    run_on_d3d12(test_resize_fullscreen);
     run_on_d3d12(test_swapchain_resize);
     run_on_d3d12(test_swapchain_present);
     run_on_d3d12(test_swapchain_backbuffer_index);

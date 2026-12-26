@@ -1,6 +1,6 @@
 ## はじめに
 
-Wineは（DOS、Windows 3.x、Win32 や Win64 実行可能ファイルを含む）Microsoft
+Wineは（Windows 3.x、Win32 や Win64 実行可能ファイルを含む）Microsoft
 WindowsプログラムをUnix上で実行できるようにするプログラムです。
 Microsoft Windowsバイナリを読み込んで実行するプログラムローダと、
 UnixやX11同等物を使ってWindows APIの呼び出しを実装する（Winelibと呼ばれる）
@@ -46,7 +46,7 @@ Wineをコンパイルし実行するには、以下のうち一つを持って�
 - FreeBSD 12.4以降
 - Solaris x86 9以降
 - NetBSD-current
-- macOS 10.12以降
+- macOS 10.15以降
 
 動作するためにWineにはカーネルレベルのスレッドのサポートが必要なので、
 以上で触れたオペレーティングシステムだけがサポートされます。

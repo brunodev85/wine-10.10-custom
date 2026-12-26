@@ -22,9 +22,10 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include "wcmd.h"
+#include <pathcch.h>
+#include <winioctl.h>
+#include <ddk/ntifs.h>
 #include "wine/debug.h"
-#include "winioctl.h"
-#include "ddk/ntifs.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(cmd);
 
@@ -234,6 +235,46 @@ static void WCMD_getfileowner(WCHAR *filename, WCHAR *owner, int ownerlen) {
     return;
 }
 
+static void output_reparse_target(const WCHAR *dir, const WCHAR *filename)
+{
+    char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    REPARSE_DATA_BUFFER *data = (void *)buffer;
+    HANDLE file;
+    WCHAR *path;
+    DWORD size;
+
+    PathAllocCombine(dir, filename, PATHCCH_ALLOW_LONG_PATHS, &path);
+    file = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        WARN("failed to open %s, error %lu\n", debugstr_w(path), GetLastError());
+        LocalFree(path);
+        return;
+    }
+
+    if (DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0, buffer, sizeof(buffer), &size, NULL))
+    {
+        if (data->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
+        {
+            size_t offset = data->MountPointReparseBuffer.PrintNameOffset / sizeof(WCHAR);
+            WCMD_output(L" [%1]", data->MountPointReparseBuffer.PathBuffer + offset);
+        }
+        else if (data->ReparseTag == IO_REPARSE_TAG_SYMLINK)
+        {
+            size_t offset = data->SymbolicLinkReparseBuffer.PrintNameOffset / sizeof(WCHAR);
+            WCMD_output(L" [%1]", data->SymbolicLinkReparseBuffer.PathBuffer + offset);
+        }
+    }
+    else
+    {
+        WARN("failed to get reparse point from %s, error %lu\n", debugstr_w(path), GetLastError());
+    }
+
+    LocalFree(path);
+    CloseHandle(file);
+}
+
 /*****************************************************************************
  * WCMD_list_directory
  *
@@ -271,6 +312,14 @@ static RETURN_CODE WCMD_list_directory (DIRECTORY_STACK *inputparms, int level, 
   parms = inputparms;
   fd = xalloc(sizeof(WIN32_FIND_DATAW));
   while (parms && lstrcmpW(inputparms->dirName, parms->dirName) == 0) {
+
+    if ((lstrlenW(parms->dirName) + lstrlenW(parms->fileName) + 1) > ARRAY_SIZE(real_path)) {
+      WINE_TRACE("Path gets too long: %s %s\n", wine_dbgstr_w(parms->dirName), wine_dbgstr_w(parms->fileName));
+      /* Move to next parm */
+      parms = parms->next;
+      continue;
+    }
+
     concurrentDirs++;
 
     /* Work out the full path + filename */
@@ -394,73 +443,23 @@ static RETURN_CODE WCMD_list_directory (DIRECTORY_STACK *inputparms, int level, 
             WCMD_output(L"%1!*s!", cur_width - tmp_width, L"");
         }
 
-      } else if (fd[i].dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-        if (!bare) {
-           const WCHAR *type;
-
-           switch(fd[i].dwReserved0) {
-           case IO_REPARSE_TAG_MOUNT_POINT:
-              type = L"<JUNCTION>";
-              break;
-           case IO_REPARSE_TAG_SYMLINK:
-           default:
-              type = (fd[i].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? L"<SYMLINKD>" : L"<SYMLINK>";
-              break;
-           }
-           WCMD_output (L"%1!10s!  %2!8s!  %3!-14s!", datestring, timestring, type);
-           if (shortname) WCMD_output (L"%1!-13s!", fd[i].cAlternateFileName);
-           if (usernames) WCMD_output (L"%1!-23s!", username);
-           WCMD_output(L"%1",fd[i].cFileName);
-           if (fd[i].dwReserved0) {
-              REPARSE_DATA_BUFFER *buffer = NULL;
-              WCHAR *target = NULL;
-              INT buffer_len;
-              HANDLE hlink;
-              DWORD dwret;
-              BOOL bret;
-
-              lstrcpyW(string, inputparms->dirName);
-              lstrcatW(string, fd[i].cFileName);
-              hlink = CreateFileW(string, GENERIC_READ | GENERIC_WRITE, 0, 0, OPEN_EXISTING,
-                                  FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0);
-              buffer_len = sizeof(*buffer) + 2*MAX_PATH*sizeof(WCHAR);
-              buffer = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, buffer_len);
-              bret = DeviceIoControl(hlink, FSCTL_GET_REPARSE_POINT, NULL, 0, (LPVOID)buffer,
-                                     buffer_len, &dwret, 0);
-              if (bret) {
-                 INT offset;
-                 switch(buffer->ReparseTag) {
-                 case IO_REPARSE_TAG_MOUNT_POINT:
-                    offset = buffer->MountPointReparseBuffer.PrintNameOffset/sizeof(WCHAR);
-                    target = &buffer->MountPointReparseBuffer.PathBuffer[offset];
-                    break;
-                 case IO_REPARSE_TAG_SYMLINK:
-                    offset = buffer->SymbolicLinkReparseBuffer.PrintNameOffset/sizeof(WCHAR);
-                    target = &buffer->SymbolicLinkReparseBuffer.PathBuffer[offset];
-                    break;
-                 }
-              }
-              CloseHandle(hlink);
-              if (target) WCMD_output(L" [%1]", target);
-              HeapFree(GetProcessHeap(), 0, buffer);
-           }
-        } else {
-           if (!((lstrcmpW(fd[i].cFileName, L".") == 0) ||
-                 (lstrcmpW(fd[i].cFileName, L"..") == 0))) {
-              WCMD_output (L"%1%2", recurse?inputparms->dirName : L"", fd[i].cFileName);
-           } else {
-              addNewLine = FALSE;
-           }
-        }
-
       } else if (fd[i].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         dir_count++;
 
         if (!bare) {
-           WCMD_output (L"%1  %2    <DIR>          ", datestring, timestring);
+           if ((fd[i].dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                    && (fd[i].dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT))
+                WCMD_output(L"%1  %2    <JUNCTION>     ", datestring, timestring);
+           else if ((fd[i].dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                    && (fd[i].dwReserved0 == IO_REPARSE_TAG_SYMLINK))
+                WCMD_output(L"%1  %2    <SYMLINKD>     ", datestring, timestring);
+           else
+                WCMD_output(L"%1  %2    <DIR>          ", datestring, timestring);
            if (shortname) WCMD_output(L"%1!-13s!", fd[i].cAlternateFileName);
            if (usernames) WCMD_output(L"%1!-23s!", username);
            WCMD_output(L"%1",fd[i].cFileName);
+           if (fd[i].dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                output_reparse_target(inputparms->dirName, fd[i].cFileName);
         } else {
            if (!((lstrcmpW(fd[i].cFileName, L".") == 0) ||
                  (lstrcmpW(fd[i].cFileName, L"..") == 0))) {
@@ -476,11 +475,17 @@ static RETURN_CODE WCMD_list_directory (DIRECTORY_STACK *inputparms, int level, 
         file_size.u.HighPart = fd[i].nFileSizeHigh;
         byte_count.QuadPart += file_size.QuadPart;
         if (!bare) {
-           WCMD_output (L"%1  %2    %3!14s! ", datestring, timestring,
-                        WCMD_filesize64(file_size.QuadPart));
+           if ((fd[i].dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                    && (fd[i].dwReserved0 == IO_REPARSE_TAG_SYMLINK))
+                WCMD_output(L"%1  %2    <SYMLINK>      ", datestring, timestring);
+           else
+                WCMD_output(L"%1  %2    %3!14s! ", datestring, timestring,
+                            WCMD_filesize64(file_size.QuadPart));
            if (shortname) WCMD_output(L"%1!-13s!", fd[i].cAlternateFileName);
            if (usernames) WCMD_output(L"%1!-23s!", username);
            WCMD_output(L"%1",fd[i].cFileName);
+           if (fd[i].dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                output_reparse_target(inputparms->dirName, fd[i].cFileName);
         } else {
            WCMD_output(L"%1%2", recurse ? inputparms->dirName : L"", fd[i].cFileName);
         }
@@ -715,6 +720,118 @@ static void init_time_format(void)
     TRACE("time format: %s\n", wine_dbgstr_w(time_format));
 }
 
+static BOOL parse_dir_options(struct word_iterator *iterator)
+{
+    WCHAR *p;
+
+    /* Handle args - Loop through so right most is the effective one
+     * Note: /- appears to be a negate rather than an off, eg. dir
+     * /-W is wide, or dir /w /-w /-w is also wide
+     */
+    while (WCMD_word_iterator_advance(iterator))
+    {
+        if (!iterator->is_an_option) continue;
+
+        WINE_TRACE("Processing option '%s'\n", wine_dbgstr_w(iterator->raw_argument));
+        if (!wcsicmp(iterator->raw_argument, L"/P"))       paged_mode = TRUE;
+        else if (!wcsicmp(iterator->raw_argument, L"/-P")) paged_mode = !paged_mode;
+        else if (!wcsicmp(iterator->raw_argument, L"/S"))  recurse = TRUE;
+        else if (!wcsicmp(iterator->raw_argument, L"/-S")) recurse = !recurse;
+        else if (!wcsicmp(iterator->raw_argument, L"/W"))  wide = TRUE;
+        else if (!wcsicmp(iterator->raw_argument, L"/-W")) wide = !wide;
+        else if (!wcsicmp(iterator->raw_argument, L"/B"))  bare = TRUE;
+        else if (!wcsicmp(iterator->raw_argument, L"/-B")) bare = !bare;
+        else if (!wcsicmp(iterator->raw_argument, L"/L"))  lower = TRUE;
+        else if (!wcsicmp(iterator->raw_argument, L"/-L")) lower = !lower;
+        else if (!wcsicmp(iterator->raw_argument, L"/X"))  shortname = TRUE;
+        else if (!wcsicmp(iterator->raw_argument, L"/-X")) shortname = !shortname;
+        else if (!wcsicmp(iterator->raw_argument, L"/Q"))  usernames = TRUE;
+        else if (!wcsicmp(iterator->raw_argument, L"/-Q")) usernames = !usernames;
+        else if (!wcsicmp(iterator->raw_argument, L"/D"))  orderByCol = TRUE;
+        else if (!wcsicmp(iterator->raw_argument, L"/-D")) orderByCol = !orderByCol;
+        else if (!wcsicmp(iterator->raw_argument, L"/C"))  separator = TRUE;
+        else if (!wcsicmp(iterator->raw_argument, L"/-C")) separator = !separator;
+        else if (WCMD_word_iterator_advance_if_option_arg(iterator, L"/T", TRUE, &p))
+        {
+            if (towupper(*p) == L'A') dirTime = Access;
+            else if (towupper(*p) == L'C') dirTime = Creation;
+            else if (towupper(*p) == L'W' || !*p) dirTime = Written;
+            else return FALSE;
+        }
+        else if (WCMD_word_iterator_advance_if_option_arg(iterator, L"/O", TRUE, &p))
+        {
+            /* Reset order state for each occurrence of /O, i.e. if DIRCMD contains /O and user
+               also specified /O on the command line. */
+            dirOrder = Unspecified;
+            orderGroupDirs = FALSE;
+            orderReverse = FALSE;
+            orderGroupDirsReverse = FALSE;
+            for (; *p; p++)
+            {
+                WINE_TRACE("Processing subparm '%lc' (in /O)\n", *p);
+                /* Options N,E,S,D are mutually-exclusive, first encountered takes precedence. */
+                switch (towupper(*p))
+                {
+                case 'N': if (dirOrder == Unspecified) dirOrder = Name;       break;
+                case 'E': if (dirOrder == Unspecified) dirOrder = Extension;  break;
+                case 'S': if (dirOrder == Unspecified) dirOrder = Size;       break;
+                case 'D': if (dirOrder == Unspecified) dirOrder = Date;       break;
+                case '-': if (dirOrder == Unspecified)
+                    {
+                        if (towupper(p[1]) == L'G') orderGroupDirsReverse = TRUE;
+                        else if (wcschr(L"NEDS", towupper(p[1]))) orderReverse = TRUE;
+                    }
+                    break;
+                case 'G': orderGroupDirs = TRUE; break;
+                default: return FALSE;
+                }
+            }
+            /* Handle default case of /O specified by itself, with no specific options.
+               This is equivalent to /O:GN. */
+            if (dirOrder == Unspecified && !orderGroupDirs)
+            {
+                orderGroupDirs = TRUE;
+                orderGroupDirsReverse = FALSE;
+                dirOrder = Name;
+            }
+        }
+        else if (WCMD_word_iterator_advance_if_option_arg(iterator, L"/A", TRUE, &p))
+        {
+            showattrs = 0;
+            attrsbits = 0;
+            for (; *p; p++)
+            {
+                BOOL anegate;
+                ULONG mask;
+
+                /* Note /A: - options are 'offs' not toggles */
+                if ((anegate = *p == L'-')) p++;
+
+                WINE_TRACE("Processing subparm '%c' (in /A)\n", *p);
+                switch (towupper(*p))
+                {
+                case 'D': mask = FILE_ATTRIBUTE_DIRECTORY; break;
+                case 'H': mask = FILE_ATTRIBUTE_HIDDEN;    break;
+                case 'S': mask = FILE_ATTRIBUTE_SYSTEM;    break;
+                case 'R': mask = FILE_ATTRIBUTE_READONLY;  break;
+                case 'A': mask = FILE_ATTRIBUTE_ARCHIVE;   break;
+                default: return FALSE;
+                }
+                /* Keep running list of bits we care about */
+                attrsbits |= mask;
+
+                /* Mask shows what MUST be in the bits we care about */
+                if (anegate) showattrs = showattrs & ~mask;
+                else showattrs |= mask;
+            }
+            WINE_TRACE("Result: showattrs %lx, bits %lx\n", showattrs, attrsbits);
+        }
+        else
+            return FALSE;
+    }
+    return TRUE;
+}
+
 /*****************************************************************************
  * WCMD_directory
  *
@@ -722,192 +839,63 @@ static void init_time_format(void)
  *
  */
 
-RETURN_CODE WCMD_directory(WCHAR *args)
+RETURN_CODE WCMD_directory(struct word_iterator *iterator)
 {
-  WCHAR path[MAX_PATH], cwd[MAX_PATH];
-  DWORD status;
-  CONSOLE_SCREEN_BUFFER_INFO consoleInfo;
-  WCHAR *p;
-  WCHAR string[MAXSTRING];
-  int   argno         = 0;
-  WCHAR *argN          = args;
-  WCHAR  lastDrive;
-  BOOL  trailerReqd = FALSE;
-  DIRECTORY_STACK *fullParms = NULL;
-  DIRECTORY_STACK *prevEntry = NULL;
-  DIRECTORY_STACK *thisEntry = NULL;
-  WCHAR drive[10];
-  WCHAR dir[MAX_PATH];
-  WCHAR fname[MAX_PATH];
-  WCHAR ext[MAX_PATH];
-  unsigned num_empty = 0, num_with_data = 0;
-  RETURN_CODE return_code = NO_ERROR;
+    WCHAR path[MAX_PATH];
+    DWORD status;
+    CONSOLE_SCREEN_BUFFER_INFO consoleInfo;
+    WCHAR string[MAXSTRING];
+    WCHAR  lastDrive;
+    BOOL  trailerReqd = FALSE;
+    DIRECTORY_STACK *fullParms = NULL;
+    DIRECTORY_STACK *prevEntry = NULL;
+    DIRECTORY_STACK *thisEntry = NULL;
+    WCHAR drive[10];
+    WCHAR dir[MAX_PATH];
+    WCHAR fname[MAX_PATH];
+    WCHAR ext[MAX_PATH];
+    unsigned num_empty = 0, num_with_data = 0;
+    RETURN_CODE return_code = NO_ERROR;
 
-  /* Prefill quals with (uppercased) DIRCMD env var */
-  if (GetEnvironmentVariableW(L"DIRCMD", string, ARRAY_SIZE(string))) {
-    wcsupr( string );
-    lstrcatW(string,quals);
-    lstrcpyW(quals, string);
-  }
+    byte_total = 0;
+    file_total = dir_total = 0;
 
-  byte_total = 0;
-  file_total = dir_total = 0;
+    /* Initialize all flags to their defaults as if no DIRCMD or quals */
+    paged_mode = FALSE;
+    recurse    = FALSE;
+    wide       = FALSE;
+    bare       = FALSE;
+    lower      = FALSE;
+    shortname  = FALSE;
+    usernames  = FALSE;
+    orderByCol = FALSE;
+    separator  = TRUE;
+    dirTime = Written;
+    dirOrder = Unspecified;
+    orderReverse = FALSE;
+    orderGroupDirs = FALSE;
+    orderGroupDirsReverse = FALSE;
+    showattrs  = 0;
+    attrsbits  = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
 
-  /* Initialize all flags to their defaults as if no DIRCMD or quals */
-  paged_mode = FALSE;
-  recurse    = FALSE;
-  wide       = FALSE;
-  bare       = FALSE;
-  lower      = FALSE;
-  shortname  = FALSE;
-  usernames  = FALSE;
-  orderByCol = FALSE;
-  separator  = TRUE;
-  dirTime = Written;
-  dirOrder = Unspecified;
-  orderReverse = FALSE;
-  orderGroupDirs = FALSE;
-  orderGroupDirsReverse = FALSE;
-  showattrs  = 0;
-  attrsbits  = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+    /* gather options from env (if any) */
+    if (GetEnvironmentVariableW(L"DIRCMD", string, ARRAY_SIZE(string)))
+    {
+        struct word_iterator env_iterator;
 
-  /* Handle args - Loop through so right most is the effective one */
-  /* Note: /- appears to be a negate rather than an off, eg. dir
-           /-W is wide, or dir /w /-w /-w is also wide             */
-  p = quals;
-  while (*p && (*p=='/' || *p==' ')) {
-    BOOL negate = FALSE;
-    if (*p++==' ') continue;  /* Skip / and blanks introduced through DIRCMD */
-
-    if (*p=='-') {
-      negate = TRUE;
-      p++;
+        WCMD_word_iterator_init(&env_iterator, string, STANDARD_DELIMS, WORD_WITH_OPT);
+        if (!parse_dir_options(&env_iterator))
+            return_code = ERROR_INVALID_FUNCTION;
+        WCMD_word_iterator_dispose(&env_iterator);
     }
-
-    WINE_TRACE("Processing arg '%c' (in %s)\n", *p, wine_dbgstr_w(quals));
-    switch (*p) {
-    case 'P': if (negate) paged_mode = !paged_mode;
-              else paged_mode = TRUE;
-              break;
-    case 'S': if (negate) recurse = !recurse;
-              else recurse = TRUE;
-              break;
-    case 'W': if (negate) wide = !wide;
-              else wide = TRUE;
-              break;
-    case 'B': if (negate) bare = !bare;
-              else bare = TRUE;
-              break;
-    case 'L': if (negate) lower = !lower;
-              else lower = TRUE;
-              break;
-    case 'X': if (negate) shortname = !shortname;
-              else shortname = TRUE;
-              break;
-    case 'Q': if (negate) usernames = !usernames;
-              else usernames = TRUE;
-              break;
-    case 'D': if (negate) orderByCol = !orderByCol;
-              else orderByCol = TRUE;
-              break;
-    case 'C': if (negate) separator = !separator;
-              else separator = TRUE;
-              break;
-    case 'T': p = p + 1;
-              if (*p==':') p++;  /* Skip optional : */
-
-              if (*p == 'A') dirTime = Access;
-              else if (*p == 'C') dirTime = Creation;
-              else if (*p == 'W') dirTime = Written;
-
-              /* Support /T and /T: with no parms, default to written */
-              else if (*p == 0x00 || *p == '/') {
-                dirTime = Written;
-                p = p - 1; /* So when step on, move to '/' */
-              } else {
-                SetLastError(return_code = ERROR_INVALID_PARAMETER);
-                WCMD_print_error();
-                goto exit;
-              }
-              break;
-    case 'O': p = p + 1;
-              if (*p==':') p++;  /* Skip optional : */
-              while (*p && *p != '/') {
-                WINE_TRACE("Processing subparm '%c' (in %s)\n", *p, wine_dbgstr_w(quals));
-                /* Options N,E,S,D are mutually-exclusive, first encountered takes precedence. */
-                switch (*p) {
-                case 'N': if (dirOrder == Unspecified) dirOrder = Name;       break;
-                case 'E': if (dirOrder == Unspecified) dirOrder = Extension;  break;
-                case 'S': if (dirOrder == Unspecified) dirOrder = Size;       break;
-                case 'D': if (dirOrder == Unspecified) dirOrder = Date;       break;
-                case '-': if (dirOrder == Unspecified) {
-                            if (*(p+1)=='G') orderGroupDirsReverse=TRUE;
-                            else if (*(p+1)=='N'||*(p+1)=='E'||*(p+1)=='S'||*(p+1)=='D') orderReverse = TRUE;
-                          }
-                          break;
-                case 'G': orderGroupDirs = TRUE; break;
-                default:
-                    SetLastError(return_code = ERROR_INVALID_PARAMETER);
-                    WCMD_print_error();
-                    goto exit;
-                }
-                p++;
-              }
-              /* Handle default case of /O specified by itself, with no specific options.
-                 This is equivalent to /O:GN. */
-              if (dirOrder == Unspecified && !orderGroupDirs) {
-                orderGroupDirs = TRUE;
-                orderGroupDirsReverse = FALSE;
-                dirOrder = Name;
-              }
-              p = p - 1; /* So when step on, move to '/' */
-              break;
-    case 'A': p = p + 1;
-              showattrs = 0;
-              attrsbits = 0;
-              if (*p==':') p++;  /* Skip optional : */
-              while (*p && *p != '/') {
-                BOOL anegate = FALSE;
-                ULONG mask;
-
-                /* Note /A: - options are 'offs' not toggles */
-                if (*p=='-') {
-                  anegate = TRUE;
-                  p++;
-                }
-
-                WINE_TRACE("Processing subparm '%c' (in %s)\n", *p, wine_dbgstr_w(quals));
-                switch (*p) {
-                case 'D': mask = FILE_ATTRIBUTE_DIRECTORY; break;
-                case 'H': mask = FILE_ATTRIBUTE_HIDDEN;    break;
-                case 'S': mask = FILE_ATTRIBUTE_SYSTEM;    break;
-                case 'R': mask = FILE_ATTRIBUTE_READONLY;  break;
-                case 'A': mask = FILE_ATTRIBUTE_ARCHIVE;   break;
-                default:
-                    SetLastError(return_code = ERROR_INVALID_PARAMETER);
-                    WCMD_print_error();
-                    goto exit;
-                }
-
-                /* Keep running list of bits we care about */
-                attrsbits |= mask;
-
-                /* Mask shows what MUST be in the bits we care about */
-                if (anegate) showattrs = showattrs & ~mask;
-                else showattrs |= mask;
-
-                p++;
-              }
-              p = p - 1; /* So when step on, move to '/' */
-              WINE_TRACE("Result: showattrs %lx, bits %lx\n", showattrs, attrsbits);
-              break;
-    default:
-              SetLastError(return_code = ERROR_INVALID_PARAMETER);
-              WCMD_print_error();
-              goto exit;
+    if (return_code == NO_ERROR && !parse_dir_options(iterator))
+        return_code = ERROR_INVALID_FUNCTION;
+    if (return_code != NO_ERROR)
+    {
+        /* native displays more detailed information here... */
+        WCMD_output_stderr(WCMD_LoadMessage(WCMD_SYNTAXERR));
+        goto exit;
     }
-    p = p + 1;
-  }
 
   /* Handle conflicting args and initialization */
   if (bare || shortname) wide = FALSE;
@@ -928,40 +916,17 @@ RETURN_CODE WCMD_directory(WCHAR *args)
   init_date_format();
   init_time_format();
 
-  argno         = 0;
-  argN          = args;
-  GetCurrentDirectoryW(MAX_PATH, cwd);
-  lstrcatW(cwd, L"\\");
-
   /* Loop through all args, calculating full effective directory */
   fullParms = NULL;
   prevEntry = NULL;
-  while (argN) {
-    WCHAR fullname[MAXSTRING];
-    WCHAR *thisArg = WCMD_parameter(args, argno++, &argN, FALSE, FALSE);
-    if (argN && argN[0] != '/') {
 
-      WINE_TRACE("Found parm '%s'\n", wine_dbgstr_w(thisArg));
-      if (thisArg[1] == ':' && thisArg[2] == '\\') {
-        lstrcpyW(fullname, thisArg);
-      } else if (thisArg[1] == ':' && thisArg[2] != '\\') {
-        WCHAR envvar[4];
-        wsprintfW(envvar, L"=%c:", thisArg[0]);
-        if (!GetEnvironmentVariableW(envvar, fullname, MAX_PATH)) {
-          wsprintfW(fullname, L"%c:", thisArg[0]);
-        }
-        lstrcatW(fullname, L"\\");
-        lstrcatW(fullname, &thisArg[2]);
-      } else if (thisArg[0] == '\\') {
-        memcpy(fullname, cwd, 2 * sizeof(WCHAR));
-        lstrcpyW(fullname+2, thisArg);
-      } else {
-        lstrcpyW(fullname, cwd);
-        lstrcatW(fullname, thisArg);
-      }
-      WINE_TRACE("Using location '%s'\n", wine_dbgstr_w(fullname));
+  WCMD_word_iterator_reset(iterator);
+  while (WCMD_word_iterator_advance(iterator))
+  {
+      if (iterator->is_an_option) continue;
+      WINE_TRACE("Found parm '%s'\n", wine_dbgstr_w(iterator->unquoted_argument));
 
-      if (!WCMD_get_fullpath(fullname, ARRAY_SIZE(path), path, NULL)) continue;
+      if (!WCMD_get_fullpath(iterator->unquoted_argument, ARRAY_SIZE(path), path, NULL)) continue;
 
       /*
        *  If the path supplied does not include a wildcard, and the endpoint of the
@@ -977,7 +942,8 @@ RETURN_CODE WCMD_directory(WCHAR *args)
       } else {
         /* Special case wildcard search with no extension (ie parameters ending in '.') as
            GetFullPathName strips off the additional '.'                                  */
-        if (fullname[lstrlenW(fullname)-1] == '.') lstrcatW(path, L".");
+        if (iterator->unquoted_argument[0] && iterator->unquoted_argument[wcslen(iterator->unquoted_argument) - 1] == L'.')
+            lstrcatW(path, L".");
       }
 
       WINE_TRACE("Using path '%s'\n", wine_dbgstr_w(path));
@@ -1001,11 +967,14 @@ RETURN_CODE WCMD_directory(WCHAR *args)
       lstrcpyW(thisEntry->fileName, fname);
       lstrcatW(thisEntry->fileName, ext);
 
-    }
   }
 
   /* If just 'dir' entered, a '*' parameter is assumed */
   if (fullParms == NULL) {
+    WCHAR cwd[MAX_PATH];
+    GetCurrentDirectoryW(MAX_PATH, cwd);
+    lstrcatW(cwd, L"\\");
+
     WINE_TRACE("Inserting default '*'\n");
     fullParms = xalloc(sizeof(DIRECTORY_STACK));
     fullParms->next = NULL;

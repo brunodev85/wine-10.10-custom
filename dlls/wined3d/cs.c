@@ -94,6 +94,7 @@ enum wined3d_cs_op
     WINED3D_CS_OP_NOP,
     WINED3D_CS_OP_PRESENT,
     WINED3D_CS_OP_CLEAR,
+    WINED3D_CS_OP_DISCARD_RESOURCE,
     WINED3D_CS_OP_DISPATCH,
     WINED3D_CS_OP_DRAW,
     WINED3D_CS_OP_FLUSH,
@@ -188,6 +189,13 @@ struct wined3d_cs_clear_sysmem_texture
     unsigned int sub_resource_idx;
     struct wined3d_color color;
     RECT rect;
+};
+
+struct wined3d_cs_discard_resource
+{
+    enum wined3d_cs_op opcode;
+    struct wined3d_resource *resource;
+    struct wined3d_view_desc desc;
 };
 
 struct wined3d_cs_dispatch
@@ -587,6 +595,7 @@ static const char *debug_cs_op(enum wined3d_cs_op op)
         WINED3D_TO_STR(WINED3D_CS_OP_NOP);
         WINED3D_TO_STR(WINED3D_CS_OP_PRESENT);
         WINED3D_TO_STR(WINED3D_CS_OP_CLEAR);
+        WINED3D_TO_STR(WINED3D_CS_OP_DISCARD_RESOURCE);
         WINED3D_TO_STR(WINED3D_CS_OP_DISPATCH);
         WINED3D_TO_STR(WINED3D_CS_OP_DRAW);
         WINED3D_TO_STR(WINED3D_CS_OP_FLUSH);
@@ -641,6 +650,13 @@ static const char *debug_cs_op(enum wined3d_cs_op op)
     return wine_dbg_sprintf("UNKNOWN_OP(%#x)", op);
 }
 
+static const char *debug_cs_packet(const struct wined3d_cs_packet *packet)
+{
+    if (!packet->size)
+        return wine_dbg_sprintf("padding at %p", packet);
+    return wine_dbg_sprintf("op %s at %p", debug_cs_op(*(const enum wined3d_cs_op *)packet->data), packet);
+}
+
 static struct wined3d_cs_packet *wined3d_next_cs_packet(const uint8_t *data, SIZE_T *offset, SIZE_T mask)
 {
     struct wined3d_cs_packet *packet = (struct wined3d_cs_packet *)&data[*offset & mask];
@@ -652,6 +668,23 @@ static struct wined3d_cs_packet *wined3d_next_cs_packet(const uint8_t *data, SIZ
 
 static void wined3d_cs_exec_nop(struct wined3d_cs *cs, const void *data)
 {
+}
+
+static void swapchain_signal_frame_latency(struct wined3d_swapchain *swapchain)
+{
+    if (swapchain->state.desc.flags & WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT)
+    {
+        ReleaseSemaphore(swapchain->frame_latency_semaphore, 1, NULL);
+    }
+    else
+    {
+        EnterCriticalSection(&swapchain->device->frame_latency_lock);
+        --swapchain->outstanding_frames;
+        LeaveCriticalSection(&swapchain->device->frame_latency_lock);
+        /* Yes, we could use one CV per swapchain, but there is unlikely to be
+         * much of a thundering herd here. */
+        WakeAllConditionVariable(&swapchain->device->frame_latency_cv);
+    }
 }
 
 static void wined3d_cs_exec_present(struct wined3d_cs *cs, const void *data)
@@ -748,20 +781,29 @@ static void wined3d_cs_exec_present(struct wined3d_cs *cs, const void *data)
         }
     }
 
-    InterlockedDecrement(&cs->pending_presents);
-    if (InterlockedCompareExchange(&cs->waiting_for_present, FALSE, TRUE))
-        SetEvent(cs->present_event);
+    swapchain_signal_frame_latency(swapchain);
 }
 
-void wined3d_cs_emit_present(struct wined3d_cs *cs, struct wined3d_swapchain *swapchain,
+static void wined3d_cs_release_frame_latency(void *object)
+{
+    swapchain_signal_frame_latency(object);
+}
+
+HRESULT wined3d_cs_emit_present(struct wined3d_cs *cs, struct wined3d_swapchain *swapchain,
         const RECT *src_rect, const RECT *dst_rect, HWND dst_window_override,
         unsigned int swap_interval, uint32_t flags)
 {
     struct wined3d_cs_present *op;
     unsigned int i;
-    LONG pending;
 
     wined3d_not_from_cs(cs);
+
+    if ((swapchain->state.desc.flags & WINED3D_SWAPCHAIN_REPORT_OCCLUSION) && IsIconic(swapchain->win_handle))
+    {
+        TRACE("Window %p is minimised, not presenting.\n", swapchain->win_handle);
+        wined3d_cs_destroy_object(cs, wined3d_cs_release_frame_latency, swapchain);
+        return WINED3DOK_PRESENT_OCCLUDED;
+    }
 
     op = wined3d_device_context_require_space(&cs->c, sizeof(*op), WINED3D_CS_QUEUE_DEFAULT);
     op->opcode = WINED3D_CS_OP_PRESENT;
@@ -772,8 +814,6 @@ void wined3d_cs_emit_present(struct wined3d_cs *cs, struct wined3d_swapchain *sw
     op->swap_interval = swap_interval;
     op->flags = flags;
 
-    pending = InterlockedIncrement(&cs->pending_presents);
-
     wined3d_resource_reference(&swapchain->front_buffer->resource);
     for (i = 0; i < swapchain->state.desc.backbuffer_count; ++i)
     {
@@ -782,22 +822,7 @@ void wined3d_cs_emit_present(struct wined3d_cs *cs, struct wined3d_swapchain *sw
 
     wined3d_device_context_submit(&cs->c, WINED3D_CS_QUEUE_DEFAULT);
 
-    /* Limit input latency by limiting the number of presents that we can get
-     * ahead of the worker thread. */
-    while (pending >= swapchain->max_frame_latency)
-    {
-        InterlockedExchange(&cs->waiting_for_present, TRUE);
-
-        pending = InterlockedCompareExchange(&cs->pending_presents, 0, 0);
-        if (pending >= swapchain->max_frame_latency || !InterlockedCompareExchange(&cs->waiting_for_present, FALSE, TRUE))
-        {
-            TRACE_(d3d_perf)("Reached latency limit (%u frames), blocking to wait.\n", swapchain->max_frame_latency);
-            wined3d_mutex_unlock();
-            WaitForSingleObject(cs->present_event, INFINITE);
-            wined3d_mutex_lock();
-            TRACE_(d3d_perf)("Woken up from the wait.\n");
-        }
-    }
+    return WINED3D_OK;
 }
 
 static void wined3d_cs_exec_clear(struct wined3d_cs *cs, const void *data)
@@ -949,6 +974,82 @@ HRESULT CDECL wined3d_device_context_clear_sysmem_texture(struct wined3d_device_
 
     wined3d_device_context_unlock(context);
     return S_OK;
+}
+
+static void wined3d_cs_exec_discard_resource(struct wined3d_cs *cs, const void *data)
+{
+    const struct wined3d_cs_discard_resource *op = data;
+    struct wined3d_resource *resource = op->resource;
+
+    if (resource->type == WINED3D_RTYPE_BUFFER)
+    {
+        struct wined3d_buffer *buffer = buffer_from_resource(resource);
+        unsigned int byte_size;
+
+        if (op->desc.format_id == WINED3DFMT_UNKNOWN)
+            byte_size = op->desc.u.buffer.count * max(buffer->structure_byte_stride, 1);
+        else
+            byte_size = op->desc.u.buffer.count
+                    * wined3d_get_format(cs->c.device->adapter, op->desc.format_id, 0)->byte_count;
+
+        if (!op->desc.u.buffer.start_idx && byte_size == buffer->resource.size)
+            wined3d_buffer_validate_location(buffer, WINED3D_LOCATION_DISCARDED);
+    }
+    else
+    {
+        struct wined3d_texture *texture = texture_from_resource(resource);
+
+        for (unsigned int i = 0; i < op->desc.u.texture.layer_count; ++i)
+        {
+            unsigned int layer = op->desc.u.texture.layer_idx + i;
+
+            for (unsigned int j = 0; j < op->desc.u.texture.level_count; ++j)
+            {
+                unsigned int level = op->desc.u.texture.level_idx + j;
+
+                wined3d_texture_validate_location(texture,
+                        layer * texture->level_count + level, WINED3D_LOCATION_DISCARDED);
+            }
+        }
+    }
+}
+
+void CDECL wined3d_device_context_discard_resource(struct wined3d_device_context *context,
+        struct wined3d_resource *resource, const struct wined3d_view_desc *desc)
+{
+    struct wined3d_cs_discard_resource *op;
+
+    wined3d_device_context_lock(context);
+    op = wined3d_device_context_require_space(context, sizeof(*op), WINED3D_CS_QUEUE_DEFAULT);
+    op->opcode = WINED3D_CS_OP_DISCARD_RESOURCE;
+    op->resource = resource;
+    if (desc)
+    {
+        op->desc = *desc;
+    }
+    else
+    {
+        op->desc.format_id = WINED3DFMT_UNKNOWN;
+        op->desc.flags = 0;
+        if (resource->type == WINED3D_RTYPE_BUFFER)
+        {
+            unsigned int stride = buffer_from_resource(resource)->structure_byte_stride;
+
+            op->desc.u.buffer.start_idx = 0;
+            op->desc.u.buffer.count = stride ? resource->size / stride : resource->size;
+        }
+        else
+        {
+            op->desc.u.texture.level_idx = 0;
+            op->desc.u.texture.level_count = texture_from_resource(resource)->level_count;
+            op->desc.u.texture.layer_idx = 0;
+            op->desc.u.texture.layer_count = texture_from_resource(resource)->layer_count;
+        }
+    }
+
+    wined3d_device_context_reference_resource(context, resource);
+    wined3d_device_context_submit(context, WINED3D_CS_QUEUE_DEFAULT);
+    wined3d_device_context_unlock(context);
 }
 
 static void reference_shader_resources(struct wined3d_device_context *context, unsigned int shader_mask)
@@ -1137,7 +1238,7 @@ static void wined3d_cs_exec_draw(struct wined3d_cs *cs, const void *data)
 }
 
 static void reference_graphics_pipeline_resources(struct wined3d_device_context *context,
-        BOOL indexed, const struct wined3d_d3d_info *d3d_info)
+        bool indexed, const struct wined3d_d3d_info *d3d_info)
 {
     const struct wined3d_state *state = context->state;
     unsigned int i;
@@ -1204,6 +1305,13 @@ void CDECL wined3d_device_context_draw_indirect(struct wined3d_device_context *c
     struct wined3d_cs_draw *op;
 
     wined3d_device_context_lock(context);
+
+    if (indexed && !state->index_buffer)
+    {
+        wined3d_device_context_unlock(context);
+        return;
+    }
+
     op = wined3d_device_context_require_space(context, sizeof(*op), WINED3D_CS_QUEUE_DEFAULT);
     op->opcode = WINED3D_CS_OP_DRAW;
     op->primitive_type = state->primitive_type;
@@ -1571,7 +1679,7 @@ void wined3d_device_context_emit_set_constant_buffers(struct wined3d_device_cont
 static bool texture_binding_might_invalidate_ps(struct wined3d_shader_resource_view *view,
         struct wined3d_shader_resource_view *prev, const struct wined3d_d3d_info *d3d_info)
 {
-    unsigned int old_usage, new_usage, old_caps, new_caps;
+    unsigned int old_usage, new_usage;
     const struct wined3d_format *old_format, *new_format;
 
     if (!prev)
@@ -1586,9 +1694,7 @@ static bool texture_binding_might_invalidate_ps(struct wined3d_shader_resource_v
 
     old_format = prev->resource->format;
     new_format = view->resource->format;
-    old_caps = prev->resource->format_caps;
-    new_caps = view->resource->format_caps;
-    if ((old_caps & WINED3D_FORMAT_CAP_SHADOW) != (new_caps & WINED3D_FORMAT_CAP_SHADOW))
+    if ((old_format->attrs & WINED3D_FORMAT_ATTR_SHADOW) != (new_format->attrs & WINED3D_FORMAT_ATTR_SHADOW))
         return true;
 
     if (is_same_fixup(old_format->color_fixup, new_format->color_fixup))
@@ -2787,13 +2893,12 @@ void wined3d_device_context_emit_update_sub_resource(struct wined3d_device_conte
         {
             unsigned int uv_height = format->uv_height;
             unsigned int uv_width = format->uv_width;
-            const struct wined3d_format *plane_format;
 
-            plane_format = wined3d_get_format(context->device->adapter, format->plane_formats[0], 0);
-            wined3d_format_copy_data(plane_format, data, row_pitch, slice_pitch, map_desc.data, map_desc.row_pitch,
-                    map_desc.slice_pitch, box->right - box->left, box->bottom - box->top, box->back - box->front);
-            plane_format = wined3d_get_format(context->device->adapter, format->plane_formats[1], 0);
-            wined3d_format_copy_data(plane_format, (const uint8_t *)data + (row_pitch * (box->bottom - box->top)),
+            wined3d_format_copy_data(format->plane_formats[0], data, row_pitch, slice_pitch,
+                    map_desc.data, map_desc.row_pitch, map_desc.slice_pitch,
+                    box->right - box->left, box->bottom - box->top, box->back - box->front);
+            wined3d_format_copy_data(format->plane_formats[1],
+                    (const uint8_t *)data + (row_pitch * (box->bottom - box->top)),
                     row_pitch * 2 / uv_width, slice_pitch * 2 / uv_width / uv_height,
                     (uint8_t *)map_desc.data + map_desc.slice_pitch,
                     map_desc.row_pitch * 2 / uv_width, map_desc.slice_pitch * 2 / uv_width / uv_height,
@@ -3002,6 +3107,7 @@ static void (* const wined3d_cs_op_handlers[])(struct wined3d_cs *cs, const void
     /* WINED3D_CS_OP_NOP                         */ wined3d_cs_exec_nop,
     /* WINED3D_CS_OP_PRESENT                     */ wined3d_cs_exec_present,
     /* WINED3D_CS_OP_CLEAR                       */ wined3d_cs_exec_clear,
+    /* WINED3D_CS_OP_DISCARD_RESOURCE            */ wined3d_cs_exec_discard_resource,
     /* WINED3D_CS_OP_DISPATCH                    */ wined3d_cs_exec_dispatch,
     /* WINED3D_CS_OP_DRAW                        */ wined3d_cs_exec_draw,
     /* WINED3D_CS_OP_FLUSH                       */ wined3d_cs_exec_flush,
@@ -3296,7 +3402,8 @@ static const struct wined3d_device_context_ops wined3d_cs_st_ops =
 static BOOL wined3d_cs_queue_is_empty(const struct wined3d_cs *cs, const struct wined3d_cs_queue *queue)
 {
     wined3d_from_cs(cs);
-    return *(volatile ULONG *)&queue->head == queue->tail;
+    /* See the WriteRelease() in wined3d_cs_queue_submit(). */
+    return ReadAcquire((LONG *)&queue->head) == queue->tail;
 }
 
 static void wined3d_cs_queue_submit(struct wined3d_cs_queue *queue, struct wined3d_cs *cs)
@@ -3305,9 +3412,12 @@ static void wined3d_cs_queue_submit(struct wined3d_cs_queue *queue, struct wined
     size_t packet_size;
 
     packet = (struct wined3d_cs_packet *)&queue->data[queue->head & WINED3D_CS_QUEUE_MASK];
-    TRACE("Queuing op %s at %p.\n", debug_cs_op(*(const enum wined3d_cs_op *)packet->data), packet);
+    TRACE("Queuing %s.\n", debug_cs_packet(packet));
     packet_size = FIELD_OFFSET(struct wined3d_cs_packet, data[packet->size]);
-    InterlockedExchange((LONG *)&queue->head, queue->head + packet_size);
+    /* We need the packet contents to be visible if the head has been changed,
+     * so this store needs release semantics, paired with the acquire in
+     * wined3d_cs_queue_is_empty(). */
+    WriteRelease((LONG *)&queue->head, queue->head + packet_size);
 
     if (InterlockedCompareExchange(&cs->waiting_for_event, FALSE, TRUE))
     {
@@ -3364,7 +3474,8 @@ static void *wined3d_cs_queue_require_space(struct wined3d_cs_queue *queue, size
 
     for (;;)
     {
-        ULONG tail = (*(volatile ULONG *)&queue->tail) & WINED3D_CS_QUEUE_MASK;
+        /* See the WriteRelease in wined3d_cs_execute_next(). */
+        ULONG tail = ReadAcquire((LONG *)&queue->tail) & WINED3D_CS_QUEUE_MASK;
         ULONG new_pos;
 
         /* Empty. */
@@ -3495,7 +3606,7 @@ static inline bool wined3d_cs_execute_next(struct wined3d_cs *cs, struct wined3d
     {
         opcode = *(const enum wined3d_cs_op *)packet->data;
 
-        TRACE("Executing %s at %p.\n", debug_cs_op(opcode), packet);
+        TRACE("Executing %s.\n", debug_cs_packet(packet));
         if (opcode >= WINED3D_CS_OP_STOP)
         {
             if (opcode > WINED3D_CS_OP_STOP)
@@ -3506,10 +3617,14 @@ static inline bool wined3d_cs_execute_next(struct wined3d_cs *cs, struct wined3d
         wined3d_cs_command_lock(cs);
         wined3d_cs_op_handlers[opcode](cs, packet->data);
         wined3d_cs_command_unlock(cs);
-        TRACE("%s at %p executed.\n", debug_cs_op(opcode), packet);
+        TRACE("%s executed.\n", debug_cs_packet(packet));
     }
 
-    InterlockedExchange((LONG *)&queue->tail, tail);
+    /* We need the read of the packet data to be complete if the tail has been
+     * changed (i.e. we will not write the tail early and allow the data to be
+     * overwritten before we read it). Therefore this write needs release
+     * semantics, paired with the acquire in wined3d_cs_queue_require_space(). */
+    WriteRelease((LONG *)&queue->tail, tail);
     return true;
 }
 
@@ -3682,18 +3797,11 @@ struct wined3d_cs *wined3d_cs_create(struct wined3d_device *device,
             free(cs->data);
             goto fail;
         }
-        if (!(cs->present_event = CreateEventW(NULL, FALSE, FALSE, NULL)))
-        {
-            ERR("Failed to create command stream present event.\n");
-            free(cs->data);
-            goto fail;
-        }
 
         if (!(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                 (const WCHAR *)wined3d_cs_run, &cs->wined3d_module)))
         {
             ERR("Failed to get wined3d module handle.\n");
-            CloseHandle(cs->present_event);
             if (cs->event)
                 CloseHandle(cs->event);
             free(cs->data);
@@ -3704,7 +3812,6 @@ struct wined3d_cs *wined3d_cs_create(struct wined3d_device *device,
         {
             ERR("Failed to create wined3d command stream thread.\n");
             FreeLibrary(cs->wined3d_module);
-            CloseHandle(cs->present_event);
             if (cs->event)
                 CloseHandle(cs->event);
             free(cs->data);
@@ -3728,8 +3835,6 @@ void wined3d_cs_destroy(struct wined3d_cs *cs)
     {
         wined3d_cs_emit_stop(cs);
         CloseHandle(cs->thread);
-        if (!CloseHandle(cs->present_event))
-            ERR("Closing present event failed.\n");
         if (cs->event && !CloseHandle(cs->event))
             ERR("Closing event failed.\n");
     }

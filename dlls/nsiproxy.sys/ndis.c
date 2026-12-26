@@ -29,6 +29,7 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <errno.h>
 #include <ifaddrs.h>
 #include <arpa/inet.h>
 
@@ -71,7 +72,6 @@
 #include <pthread.h>
 
 #include "ntstatus.h"
-#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "winternl.h"
@@ -181,7 +181,7 @@ struct ifaddrs *read_ifaddrs_from_file( void )
                 value = strtok( NULL, "," );
                 col++;
             }
-            
+
             if (!first) first = curr;
             if (last) last->ifa_next = curr;
             last = curr;
@@ -405,7 +405,7 @@ static unsigned int update_if_table( void )
     struct ifaddrs *addrs, *entry;
     unsigned int append_count = 0;
     char *last_name = NULL;
-    
+
     addrs = read_ifaddrs_from_file();
     if (!addrs) return 0;
 

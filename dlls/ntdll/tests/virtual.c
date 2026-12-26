@@ -37,8 +37,6 @@ static ULONG64 (WINAPI *pRtlGetEnabledExtendedFeatures)(ULONG64);
 static NTSTATUS (WINAPI *pRtlFreeUserStack)(void *);
 static void * (WINAPI *pRtlFindExportedRoutineByName)(HMODULE,const char*);
 static BOOL (WINAPI *pIsWow64Process)(HANDLE, PBOOL);
-static NTSTATUS (WINAPI *pRtlGetNativeSystemInformation)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
-static BOOLEAN (WINAPI *pRtlIsEcCode)(const void *);
 static NTSTATUS (WINAPI *pNtAllocateVirtualMemoryEx)(HANDLE, PVOID *, SIZE_T *, ULONG, ULONG,
                                                      MEM_EXTENDED_PARAMETER *, ULONG);
 static NTSTATUS (WINAPI *pNtMapViewOfSectionEx)(HANDLE, HANDLE, PVOID *, const LARGE_INTEGER *, SIZE_T *,
@@ -47,8 +45,17 @@ static NTSTATUS (WINAPI *pNtSetInformationVirtualMemory)(HANDLE, VIRTUAL_MEMORY_
                                                          ULONG_PTR, PMEMORY_RANGE_ENTRY,
                                                          PVOID, ULONG);
 
+#ifndef __aarch64__
+static NTSTATUS (WINAPI *pRtlGetNativeSystemInformation)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+#endif
+
+#ifdef __x86_64__
+static BOOLEAN (WINAPI *pRtlIsEcCode)(const void *);
+#endif
+
 static const BOOL is_win64 = sizeof(void*) != sizeof(int);
 static BOOL is_wow64;
+static BOOL old_wow64;
 
 static SYSTEM_BASIC_INFORMATION sbi;
 
@@ -103,9 +110,12 @@ static UINT_PTR get_zero_bits_mask(ULONG_PTR z)
 
 static void test_NtAllocateVirtualMemory(void)
 {
+    SYSTEM_INFO si;
     void *addr1, *addr2;
     NTSTATUS status;
+    ULONG_PTR max_address, granularity_mask;
     SIZE_T size;
+    NTSTATUS limit_status;
     ULONG_PTR zero_bits;
 
     /* simple allocation should success */
@@ -280,6 +290,49 @@ static void test_NtAllocateVirtualMemory(void)
     addr1 = NULL;
     status = NtAllocateVirtualMemory(NtCurrentProcess(), &addr1, 0, &size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS);
     ok(!!status, "Unexpected status %08lx.\n", status);
+
+    GetSystemInfo(&si);
+    max_address = (ULONG_PTR)si.lpMaximumApplicationAddress;
+    granularity_mask = si.dwAllocationGranularity - 1;
+    limit_status = is_win64 || old_wow64 ? STATUS_INVALID_PARAMETER : STATUS_CONFLICTING_ADDRESSES;
+
+    size = 0x1000;
+    addr1 = NULL;
+    status = NtAllocateVirtualMemory(NtCurrentProcess(), &addr1, 0, &size,
+                                     MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+    ok(status == STATUS_SUCCESS, "NtAllocateVirtualMemory returned %08lx\n", status);
+    if (status == STATUS_SUCCESS)
+    {
+        ok((char *)addr1 + size - 1 <= (char *)si.lpMaximumApplicationAddress,
+           "NtAllocateVirtualMemory returned address range %p-%p above maximum application address %p\n",
+           addr1, (char *)addr1 + size - 1, si.lpMaximumApplicationAddress);
+
+        size = 0;
+        status = NtFreeVirtualMemory(NtCurrentProcess(), &addr1, &size, MEM_RELEASE);
+        ok(status == STATUS_SUCCESS, "NtFreeVirtualMemory returned %08lx\n", status);
+    }
+
+    size = 0x1000;
+    addr1 = (void *)((max_address + si.dwAllocationGranularity) & ~granularity_mask);
+    status = NtAllocateVirtualMemory(NtCurrentProcess(), &addr1, 0, &size,
+                                     MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+    ok(status == limit_status, "NtAllocateVirtualMemory returned %08lx\n", status);
+    if (status == STATUS_SUCCESS)
+    {
+        size = 0;
+        NtFreeVirtualMemory(NtCurrentProcess(), &addr1, &size, MEM_RELEASE);
+    }
+
+    size = si.dwAllocationGranularity * 2;
+    addr1 = (void *)(max_address & ~granularity_mask);
+    status = NtAllocateVirtualMemory(NtCurrentProcess(), &addr1, 0, &size,
+                                     MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+    ok(status == limit_status, "NtAllocateVirtualMemory returned %08lx\n", status);
+    if (status == STATUS_SUCCESS)
+    {
+        size = 0;
+        NtFreeVirtualMemory(NtCurrentProcess(), &addr1, &size, MEM_RELEASE);
+    }
 }
 
 #define check_region_size(p, s) check_region_size_(p, s, __LINE__)
@@ -298,6 +351,7 @@ static void check_region_size_(void *p, SIZE_T s, unsigned int line)
 
 static void test_NtAllocateVirtualMemoryEx(void)
 {
+    MEMORY_REGION_INFORMATION mri;
     MEMORY_BASIC_INFORMATION mbi;
     MEM_EXTENDED_PARAMETER ext[2];
     char *p, *p1, *p2, *p3;
@@ -305,7 +359,10 @@ static void test_NtAllocateVirtualMemoryEx(void)
     SIZE_T size, size2;
     ULONG granularity;
     NTSTATUS status;
+    ULONG_PTR max_address, granularity_mask;
     ULONG_PTR count;
+    NTSTATUS limit_status;
+    SYSTEM_INFO si;
     void *addr1;
 
     if (!pNtAllocateVirtualMemoryEx)
@@ -615,6 +672,35 @@ static void test_NtAllocateVirtualMemoryEx(void)
     ok(p2 == p1 + size / 2, "Unexpected addr %p, expected %p.\n", p2, p1 + size / 2);
     check_region_size(p1, size / 2);
     check_region_size(p2, size / 2);
+
+    status = NtQueryVirtualMemory( NtCurrentProcess(), p1, MemoryBasicInformation, &mbi, sizeof(mbi), NULL );
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status );
+    ok( mbi.AllocationBase == p1, "got %p.\n", mbi.AllocationBase );
+    ok( mbi.Type == MEM_PRIVATE, "got %#lx.\n", mbi.Type );
+    ok( mbi.State == MEM_RESERVE, "got %#lx.\n", mbi.State );
+    ok( mbi.RegionSize == size / 2, "Unexpected size %Iu, expected %Iu.\n", mbi.RegionSize, size / 2 );
+    ok( mbi.AllocationProtect == PAGE_NOACCESS, "got %#lx.\n", mbi.AllocationProtect );
+    status = NtQueryVirtualMemory( NtCurrentProcess(), p1, MemoryRegionInformation, &mri, sizeof(mri), NULL );
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status );
+    ok( mri.AllocationBase == p1, "got %p.\n", mri.AllocationBase );
+    ok( mri.RegionSize == size / 2, "Unexpected size %Iu, expected %Iu.\n", mri.RegionSize, size / 2 );
+    ok( !mri.CommitSize, "Unexpected size %Iu.\n", mri.CommitSize );
+    ok( mri.AllocationProtect == PAGE_NOACCESS, "got %#lx.\n", mri.AllocationProtect );
+
+    status = NtQueryVirtualMemory( NtCurrentProcess(), p2, MemoryBasicInformation, &mbi, sizeof(mbi), NULL );
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status );
+    ok( mbi.AllocationBase == p2, "got %p.\n", mbi.AllocationBase );
+    ok( mbi.Type == MEM_PRIVATE, "got %#lx.\n", mbi.Type );
+    ok( mbi.State == MEM_RESERVE, "got %#lx.\n", mbi.State );
+    ok( mbi.RegionSize == size / 2, "Unexpected size %Iu, expected %Iu.\n", mbi.RegionSize, size / 2 );
+    ok( mbi.AllocationProtect == PAGE_NOACCESS, "got %#lx.\n", mbi.AllocationProtect );
+    status = NtQueryVirtualMemory( NtCurrentProcess(), p2, MemoryRegionInformation, &mri, sizeof(mri), NULL );
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status );
+    ok( mri.AllocationBase == p2, "got %p.\n", mri.AllocationBase );
+    ok( mri.RegionSize == size / 2, "Unexpected size %Iu, expected %Iu.\n", mri.RegionSize, size / 2 );
+    ok( !mri.CommitSize, "Unexpected size %Iu.\n", mri.CommitSize );
+    ok( mri.AllocationProtect == PAGE_NOACCESS, "got %#lx.\n", mri.AllocationProtect );
+
     status = NtFreeVirtualMemory(NtCurrentProcess(), (void **)&p1, &size2, MEM_RELEASE);
     ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
     ok(size2 == 0x8000, "Unexpected size %#Ix.\n", size2);
@@ -638,6 +724,52 @@ static void test_NtAllocateVirtualMemoryEx(void)
     status = pNtAllocateVirtualMemoryEx( NtCurrentProcess(), &addr1, &size, MEM_RESERVE,
                                          PAGE_EXECUTE_READWRITE, ext, 2 );
     ok(status == STATUS_INVALID_PARAMETER, "Unexpected status %08lx.\n", status);
+
+    GetSystemInfo(&si);
+    max_address = (ULONG_PTR)si.lpMaximumApplicationAddress;
+    granularity_mask = si.dwAllocationGranularity - 1;
+    limit_status = is_win64 || old_wow64 ? STATUS_INVALID_PARAMETER : STATUS_CONFLICTING_ADDRESSES;
+
+    size = 0x1000;
+    addr1 = NULL;
+    status = pNtAllocateVirtualMemoryEx(NtCurrentProcess(), &addr1, &size,
+                                        MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
+                                        PAGE_READWRITE, NULL, 0);
+    ok(status == STATUS_SUCCESS, "NtAllocateVirtualMemoryEx returned %08lx\n", status);
+    if (status == STATUS_SUCCESS)
+    {
+        ok((char *)addr1 + size - 1 <= (char *)si.lpMaximumApplicationAddress,
+           "NtAllocateVirtualMemoryEx returned address range %p-%p above maximum application address %p\n",
+           addr1, (char *)addr1 + size - 1, si.lpMaximumApplicationAddress);
+
+        size = 0;
+        status = NtFreeVirtualMemory(NtCurrentProcess(), &addr1, &size, MEM_RELEASE);
+        ok(status == STATUS_SUCCESS, "NtFreeVirtualMemory returned %08lx\n", status);
+    }
+
+    size = 0x1000;
+    addr1 = (void *)((max_address + si.dwAllocationGranularity) & ~granularity_mask);
+    status = pNtAllocateVirtualMemoryEx(NtCurrentProcess(), &addr1, &size,
+                                        MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
+                                        PAGE_READWRITE, NULL, 0);
+    ok(status == limit_status, "NtAllocateVirtualMemoryEx returned %08lx\n", status);
+    if (status == STATUS_SUCCESS)
+    {
+        size = 0;
+        NtFreeVirtualMemory(NtCurrentProcess(), &addr1, &size, MEM_RELEASE);
+    }
+
+    size = si.dwAllocationGranularity * 2;
+    addr1 = (void *)(max_address & ~granularity_mask);
+    status = pNtAllocateVirtualMemoryEx(NtCurrentProcess(), &addr1, &size,
+                                        MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
+                                        PAGE_READWRITE, NULL, 0);
+    ok(status == limit_status, "NtAllocateVirtualMemoryEx returned %08lx\n", status);
+    if (status == STATUS_SUCCESS)
+    {
+        size = 0;
+        NtFreeVirtualMemory(NtCurrentProcess(), &addr1, &size, MEM_RELEASE);
+    }
 
     memset( ext, 0, sizeof(ext) );
     ext[0].Type = MemExtendedParameterAttributeFlags;
@@ -1409,14 +1541,15 @@ static void test_NtMapViewOfSection(void)
     static const char data[] = "test data for NtMapViewOfSection";
     char buffer[sizeof(data)];
     HANDLE file, mapping, process;
-    void *ptr, *ptr2;
+    void *ptr, *ptr2, *mem, *mem2;
     BOOL ret;
     DWORD status, written;
-    SIZE_T size, result;
+    SIZE_T size, size2, result;
     LARGE_INTEGER offset;
+    ULONG_PTR max_address, granularity_mask;
     ULONG_PTR zero_bits;
-
-    if (!pIsWow64Process || !pIsWow64Process(NtCurrentProcess(), &is_wow64)) is_wow64 = FALSE;
+    NTSTATUS limit_status;
+    SYSTEM_INFO si;
 
     file = CreateFileA(testfile, GENERIC_READ|GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0);
     ok(file != INVALID_HANDLE_VALUE, "Failed to create test file\n");
@@ -1668,6 +1801,105 @@ static void test_NtMapViewOfSection(void)
         CloseHandle(file);
     }
 
+    /* image offset */
+
+    GetSystemInfo(&si);
+
+    file = CreateFileA("c:\\windows\\system32\\ntdll.dll", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0);
+    ok(file != INVALID_HANDLE_VALUE, "Failed to open ntdll.dll\n");
+
+    mapping = CreateFileMappingA(file, NULL, PAGE_READONLY|SEC_IMAGE, 0, 0, NULL);
+    ok(mapping != 0, "CreateFileMapping failed\n");
+
+    ptr = NULL;
+    size = 0;
+    offset.QuadPart = 0;
+    status = NtMapViewOfSection(mapping, process, &ptr, 0, 0, &offset, &size, 1, 0, PAGE_READONLY);
+    ok(status == STATUS_IMAGE_NOT_AT_BASE, "NtMapViewOfSection returned %08lx\n", status);
+
+    ptr2 = NULL;
+    size2 = 0;
+    offset.QuadPart = si.dwAllocationGranularity;
+    status = NtMapViewOfSection(mapping, process, &ptr2, 0, 0, &offset, &size2, 1, 0, PAGE_READONLY);
+    ok(status == STATUS_IMAGE_NOT_AT_BASE, "NtMapViewOfSection returned %08lx\n", status);
+
+    ok(size2 == size - si.dwAllocationGranularity, "got unexpected sizes %Ix, %Ix\n", size, size2);
+    size2 = size - si.dwAllocationGranularity;
+
+    mem = malloc(size2);
+    ret = ReadProcessMemory(process, (char*)ptr + si.dwAllocationGranularity, mem, size2, &result);
+    ok(ret, "ReadProcessMemory failed\n");
+    ok(size2 == result, "ReadProcessMemory didn't read all data (%Ix)\n", result);
+
+    mem2 = malloc(size2);
+    ret = ReadProcessMemory(process, ptr2, mem2, size2, &result);
+    ok(ret, "ReadProcessMemory failed\n");
+    ok(size2 == result, "ReadProcessMemory didn't read all data (%Ix)\n", result);
+
+    ok(memcmp(mem, mem2, size2) == 0, "memory does not match\n");
+
+    free(mem);
+    free(mem2);
+
+    status = NtUnmapViewOfSection(process, ptr);
+    ok(status == STATUS_SUCCESS, "NtUnmapViewOfSection returned %08lx\n", status);
+
+    status = NtUnmapViewOfSection(process, ptr2);
+    ok(status == STATUS_SUCCESS, "NtUnmapViewOfSection returned %08lx\n", status);
+
+    NtClose(mapping);
+    CloseHandle(file);
+
+    GetSystemInfo(&si);
+    max_address = (ULONG_PTR)si.lpMaximumApplicationAddress;
+    granularity_mask = si.dwAllocationGranularity - 1;
+    limit_status = is_win64 || old_wow64 ? STATUS_INVALID_PARAMETER : STATUS_CONFLICTING_ADDRESSES;
+
+    mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x40000, NULL);
+    ok(mapping != 0, "CreateFileMapping failed, error %lu\n", GetLastError());
+    if (!mapping)
+    {
+        TerminateProcess(process, 0);
+        CloseHandle(process);
+        return;
+    }
+
+    offset.QuadPart = 0;
+    size = 0x1000;
+    ptr = NULL;
+    status = NtMapViewOfSection(mapping, NtCurrentProcess(), &ptr, 0, 0, &offset, &size,
+                                1, MEM_TOP_DOWN, PAGE_READWRITE);
+    ok(status == STATUS_SUCCESS, "NtMapViewOfSection returned %08lx\n", status);
+    if (status == STATUS_SUCCESS)
+    {
+        ok((char *)ptr + size - 1 <= (char *)si.lpMaximumApplicationAddress,
+           "NtMapViewOfSection returned address range %p-%p above maximum application address %p\n",
+           ptr, (char *)ptr + size - 1, si.lpMaximumApplicationAddress);
+
+        status = NtUnmapViewOfSection(NtCurrentProcess(), ptr);
+        ok(status == STATUS_SUCCESS, "NtUnmapViewOfSection returned %08lx\n", status);
+    }
+
+    offset.QuadPart = 0;
+    size = 0x1000;
+    ptr = (void *)((max_address + si.dwAllocationGranularity) & ~granularity_mask);
+    status = NtMapViewOfSection(mapping, NtCurrentProcess(), &ptr, 0, 0, &offset, &size,
+                                1, MEM_TOP_DOWN, PAGE_READWRITE);
+    ok(status == STATUS_INVALID_PARAMETER, "NtMapViewOfSection returned %08lx\n", status);
+    if (status == STATUS_SUCCESS)
+        NtUnmapViewOfSection(NtCurrentProcess(), ptr);
+
+    offset.QuadPart = 0;
+    size = si.dwAllocationGranularity * 2;
+    ptr = (void *)(max_address & ~granularity_mask);
+    status = NtMapViewOfSection(mapping, NtCurrentProcess(), &ptr, 0, 0, &offset, &size,
+                                1, MEM_TOP_DOWN, PAGE_READWRITE);
+    ok(status == limit_status, "NtMapViewOfSection returned %08lx\n", status);
+    if (status == STATUS_SUCCESS)
+        NtUnmapViewOfSection(NtCurrentProcess(), ptr);
+
+    CloseHandle(mapping);
+
     TerminateProcess(process, 0);
     CloseHandle(process);
 }
@@ -1684,6 +1916,8 @@ static void test_NtMapViewOfSectionEx(void)
     DWORD status, written;
     SIZE_T size, result;
     LARGE_INTEGER offset;
+    ULONG_PTR max_address, granularity_mask;
+    NTSTATUS limit_status;
     void *ptr, *ptr2;
     BOOL ret;
 
@@ -1693,8 +1927,10 @@ static void test_NtMapViewOfSectionEx(void)
         return;
     }
 
-    if (!pIsWow64Process || !pIsWow64Process(NtCurrentProcess(), &is_wow64)) is_wow64 = FALSE;
     GetSystemInfo(&si);
+    max_address = (ULONG_PTR)si.lpMaximumApplicationAddress;
+    granularity_mask = si.dwAllocationGranularity - 1;
+    limit_status = is_win64 || old_wow64 ? STATUS_INVALID_PARAMETER : STATUS_CONFLICTING_ADDRESSES;
 
     file = CreateFileA(testfile, GENERIC_READ|GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0);
     ok(file != INVALID_HANDLE_VALUE, "Failed to create test file\n");
@@ -1709,6 +1945,40 @@ static void test_NtMapViewOfSectionEx(void)
 
     process = create_target_process("sleep");
     ok(process != NULL, "Can't start process\n");
+
+    offset.QuadPart = 0;
+    size = 0x1000;
+    ptr = NULL;
+    status = pNtMapViewOfSectionEx(mapping, NtCurrentProcess(), &ptr, &offset, &size,
+                                   MEM_TOP_DOWN, PAGE_READWRITE, NULL, 0);
+    ok(status == STATUS_SUCCESS, "NtMapViewOfSectionEx returned %08lx\n", status);
+    if (status == STATUS_SUCCESS)
+    {
+        ok((char *)ptr + size - 1 <= (char *)si.lpMaximumApplicationAddress,
+           "NtMapViewOfSectionEx returned address range %p-%p above maximum application address %p\n",
+           ptr, (char *)ptr + size - 1, si.lpMaximumApplicationAddress);
+
+        status = NtUnmapViewOfSection(NtCurrentProcess(), ptr);
+        ok(status == STATUS_SUCCESS, "NtUnmapViewOfSection returned %08lx\n", status);
+    }
+
+    offset.QuadPart = 0;
+    size = 0x1000;
+    ptr = (void *)((max_address + si.dwAllocationGranularity) & ~granularity_mask);
+    status = pNtMapViewOfSectionEx(mapping, NtCurrentProcess(), &ptr, &offset, &size,
+                                   MEM_TOP_DOWN, PAGE_READWRITE, NULL, 0);
+    ok(status == STATUS_INVALID_PARAMETER, "NtMapViewOfSectionEx returned %08lx\n", status);
+    if (status == STATUS_SUCCESS)
+        NtUnmapViewOfSection(NtCurrentProcess(), ptr);
+
+    offset.QuadPart = 0;
+    size = si.dwAllocationGranularity * 2;
+    ptr = (void *)(max_address & ~granularity_mask);
+    status = pNtMapViewOfSectionEx(mapping, NtCurrentProcess(), &ptr, &offset, &size,
+                                   MEM_TOP_DOWN, PAGE_READWRITE, NULL, 0);
+    ok(status == limit_status, "NtMapViewOfSectionEx returned %08lx\n", status);
+    if (status == STATUS_SUCCESS)
+        NtUnmapViewOfSection(NtCurrentProcess(), ptr);
 
     ptr = NULL;
     size = 0x1000;
@@ -1961,8 +2231,6 @@ static void test_NtMapViewOfSectionEx(void)
     CloseHandle(process);
 }
 
-#define SUPPORTED_XSTATE_FEATURES ((1 << XSTATE_LEGACY_FLOATING_POINT) | (1 << XSTATE_LEGACY_SSE) | (1 << XSTATE_AVX))
-
 static void test_user_shared_data(void)
 {
     struct old_xstate_configuration
@@ -1974,13 +2242,13 @@ static void test_user_shared_data(void)
         XSTATE_FEATURE Features[MAXIMUM_XSTATE_FEATURES];
     };
 
-    static const ULONG feature_offsets[] =
+    ULONG feature_offsets[] =
     {
             0,
             160, /*offsetof(XMM_SAVE_AREA32, XmmRegisters)*/
             512  /* sizeof(XMM_SAVE_AREA32) */ + offsetof(XSTATE, YmmContext),
     };
-    static const ULONG feature_sizes[] =
+    ULONG feature_sizes[] =
     {
             160,
             256, /*sizeof(M128A) * 16 */
@@ -1989,6 +2257,8 @@ static void test_user_shared_data(void)
     const KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
     XSTATE_CONFIGURATION xstate = user_shared_data->XState;
     ULONG64 feature_mask;
+    ULONG64 supported_xstate_features = (1 << XSTATE_LEGACY_FLOATING_POINT) | (1 << XSTATE_LEGACY_SSE) | (1 << XSTATE_AVX);
+    ULONG xstate_part_size = sizeof(XSTATE);
     unsigned int i;
 
     ok(user_shared_data->NumberOfPhysicalPages == sbi.MmNumberOfPhysicalPages,
@@ -2030,6 +2300,15 @@ static void test_user_shared_data(void)
         return;
     }
 
+    if (!(xstate.EnabledFeatures & (1 << XSTATE_AVX)))
+    {
+        trace("AVX not present\n");
+        feature_offsets[2] = 0;
+        feature_sizes[2] = 0;
+        xstate_part_size = offsetof( XSTATE, YmmContext );
+        supported_xstate_features = (1 << XSTATE_LEGACY_FLOATING_POINT) | (1 << XSTATE_LEGACY_SSE);
+    }
+
     trace("XState EnabledFeatures %#I64x, EnabledSupervisorFeatures %#I64x, EnabledVolatileFeatures %I64x.\n",
             xstate.EnabledFeatures, xstate.EnabledSupervisorFeatures, xstate.EnabledVolatileFeatures);
     feature_mask = pRtlGetEnabledExtendedFeatures(0);
@@ -2040,16 +2319,17 @@ static void test_user_shared_data(void)
     feature_mask = pGetEnabledXStateFeatures();
     ok(feature_mask == (xstate.EnabledFeatures | xstate.EnabledSupervisorFeatures), "Got unexpected feature_mask %s.\n",
             wine_dbgstr_longlong(feature_mask));
-    ok((xstate.EnabledFeatures & SUPPORTED_XSTATE_FEATURES) == SUPPORTED_XSTATE_FEATURES,
+    ok((xstate.EnabledFeatures & supported_xstate_features) == supported_xstate_features,
             "Got unexpected EnabledFeatures %s.\n", wine_dbgstr_longlong(xstate.EnabledFeatures));
-    ok((xstate.EnabledVolatileFeatures & SUPPORTED_XSTATE_FEATURES) == (xstate.EnabledFeatures & SUPPORTED_XSTATE_FEATURES),
+    ok((xstate.EnabledVolatileFeatures & supported_xstate_features) == (xstate.EnabledFeatures & supported_xstate_features),
             "Got unexpected EnabledVolatileFeatures %s.\n", wine_dbgstr_longlong(xstate.EnabledVolatileFeatures));
-    ok(xstate.Size >= 512 + sizeof(XSTATE), "Got unexpected Size %lu.\n", xstate.Size);
+    ok(xstate.Size >= 512 + xstate_part_size,
+            "Got unexpected Size %lu, expected %lu.\n", xstate.Size, (ULONG)(512 + xstate_part_size));
     if (xstate.CompactionEnabled)
         ok(xstate.OptimizedSave, "Got zero OptimizedSave with compaction enabled.\n");
     ok(!xstate.AlignedFeatures, "Got unexpected AlignedFeatures %s.\n",
             wine_dbgstr_longlong(xstate.AlignedFeatures));
-    ok(xstate.AllFeatureSize >= 512 + sizeof(XSTATE)
+    ok(xstate.AllFeatureSize >= 512 + xstate_part_size
             || !xstate.AllFeatureSize /* win8 on CPUs without XSAVEC */,
             "Got unexpected AllFeatureSize %lu.\n", xstate.AllFeatureSize);
 
@@ -2420,6 +2700,33 @@ static void test_syscall_numbers(void)
     }
 }
 
+static void test_syscall_abi(void)
+{
+    LCID user_lcid, system_lcid, prev_user_lcid = 0, lcid;
+    NTSTATUS (WINAPI *pNtQueryDefaultLocale)( ULONG user, LCID *lcid );
+
+    /* test that BOOLEAN values are correctly extended */
+
+    pNtQueryDefaultLocale = (void *)GetProcAddress( GetModuleHandleA("ntdll.dll"), "NtQueryDefaultLocale" );
+    pNtQueryDefaultLocale( 0, &system_lcid );
+    pNtQueryDefaultLocale( 1, &user_lcid );
+    if (system_lcid == user_lcid)
+    {
+        prev_user_lcid = user_lcid;
+        user_lcid += 0x400;
+        NtSetDefaultLocale( TRUE, user_lcid );
+    }
+    pNtQueryDefaultLocale( 0, &lcid );
+    ok( lcid == system_lcid, "got %04lx / %04lx\n", lcid, system_lcid );
+    for (ULONG i = 1; i < 0x10000; i <<= 1)
+    {
+        LCID expect = LOBYTE(i) ? user_lcid : system_lcid;
+        pNtQueryDefaultLocale( i, &lcid );
+        ok( lcid == expect, "%lx: got %04lx / %04lx\n", i, lcid, expect );
+    }
+    if (prev_user_lcid) NtSetDefaultLocale( TRUE, prev_user_lcid );
+}
+
 static void test_NtFreeVirtualMemory(void)
 {
     void *addr1, *addr;
@@ -2500,6 +2807,80 @@ static void test_NtFreeVirtualMemory(void)
 
     size = 0x1000;
     status = NtFreeVirtualMemory(NtCurrentProcess(), &addr1, &size, MEM_RELEASE);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+}
+
+static void test_NtProtectVirtualMemory(void)
+{
+    void *addr, *addr2;
+    NTSTATUS status;
+    SIZE_T size;
+    DWORD old_prot;
+
+    size = page_size * 16;
+    addr = NULL;
+    status = NtAllocateVirtualMemory(NtCurrentProcess(), &addr, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+
+    old_prot = 0;
+    status = NtProtectVirtualMemory(NtCurrentProcess(), &addr, &size, PAGE_READONLY, &old_prot);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(old_prot == PAGE_READWRITE, "Unexpected old_prot %lx.\n", old_prot);
+
+    status = NtProtectVirtualMemory(NULL, &addr, &size, PAGE_READONLY, &old_prot);
+    ok(status == STATUS_INVALID_HANDLE, "Unexpected status %08lx.\n", status);
+
+    status = NtProtectVirtualMemory(NtCurrentProcess(), &addr, &size, PAGE_READONLY, NULL);
+    ok(status == STATUS_ACCESS_VIOLATION, "Unexpected status %08lx.\n", status);
+
+    status = NtProtectVirtualMemory(NtCurrentProcess(), &addr, &size, 0, &old_prot);
+    ok(status == STATUS_INVALID_PAGE_PROTECTION, "Unexpected status %08lx.\n", status);
+
+    size = page_size * 8;
+    status = NtProtectVirtualMemory(NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &old_prot);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(old_prot == PAGE_READONLY, "Unexpected old_prot %lx.\n", old_prot);
+    addr = (char *)addr + page_size * 8;
+    old_prot = 0;
+    status = NtProtectVirtualMemory(NtCurrentProcess(), &addr, &size, PAGE_EXECUTE_READWRITE, &old_prot);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(old_prot == PAGE_READONLY, "Unexpected old_prot %lx.\n", old_prot);
+    addr = (char *)addr - page_size * 8;
+    size = page_size * 16;
+    status = NtProtectVirtualMemory(NtCurrentProcess(), &addr, &size, PAGE_EXECUTE_READ, &old_prot);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(old_prot == PAGE_READWRITE, "Unexpected old_prot %lx.\n", old_prot);
+
+    status = NtFreeVirtualMemory(NtCurrentProcess(), &addr, &size, MEM_RELEASE);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+
+    addr = NULL;
+    size = page_size;
+    old_prot = 0;
+    status = NtProtectVirtualMemory(NtCurrentProcess(), &addr, &size, PAGE_READONLY, &old_prot);
+    /* todo: STATUS_INVALID_PARAMETER in wine, STATUS_CONFLICTING_ADDRESSES in win64 */
+    ok(status, "Unexpected status %08lx.\n", status);
+    ok(old_prot == PAGE_NOACCESS || broken(old_prot) /* win7 */, "Unexpected old_prot %lx.\n", old_prot);
+
+    status = NtAllocateVirtualMemory(NtCurrentProcess(), &addr, 0, &size, MEM_RESERVE, PAGE_READWRITE);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    old_prot = 0;
+    status = NtProtectVirtualMemory(NtCurrentProcess(), &addr, &size, PAGE_READONLY, &old_prot);
+    ok(status == STATUS_NOT_COMMITTED, "Unexpected status %08lx.\n", status);
+    ok(old_prot == PAGE_NOACCESS || broken(old_prot) /* win7 */, "Unexpected old_prot %lx.\n", old_prot);
+    status = NtAllocateVirtualMemory(NtCurrentProcess(), &addr, 0, &size, MEM_COMMIT, PAGE_READWRITE);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+
+    addr2 = addr;
+    addr = (char *)addr + 1;
+    size = 1;
+    status = NtProtectVirtualMemory(NtCurrentProcess(), &addr, &size, PAGE_READONLY, &old_prot);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(old_prot == PAGE_READWRITE, "Unexpected old_prot %lx.\n", old_prot);
+    ok(size == page_size, "Unexpected size %p.\n",  (void *)size);
+    ok(addr == addr2, "Got addr %p, addr2 %p.\n", addr, addr2);
+
+    status = NtFreeVirtualMemory(NtCurrentProcess(), &addr, &size, MEM_RELEASE);
     ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
 }
 
@@ -2633,7 +3014,8 @@ static void test_query_region_information(void)
     SIZE_T len, size;
     NTSTATUS status;
     HANDLE mapping;
-    void *ptr;
+    void *ptr, *addr;
+    ULONG old;
 
     size = 0x10000;
     ptr = NULL;
@@ -2656,6 +3038,10 @@ static void test_query_region_information(void)
     memset(&info, 0x11, sizeof(info));
     status = NtQueryVirtualMemory(NtCurrentProcess(), ptr, MemoryRegionInformation, &info, sizeof(info), &len);
     ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(len == sizeof(info) ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId)) /* <= Win10-1909 */ ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, CommitSize)) /* Win7 */,
+       "Unexpected len %Ix\n", len);
     ok(info.AllocationBase == ptr, "Unexpected base %p.\n", info.AllocationBase);
     ok(info.AllocationProtect == PAGE_READWRITE, "Unexpected protection %lu.\n", info.AllocationProtect);
     ok(!info.Private, "Unexpected flag %d.\n", info.Private);
@@ -2665,6 +3051,8 @@ static void test_query_region_information(void)
     ok(!info.MappedPhysical, "Unexpected flag %d.\n", info.MappedPhysical);
     ok(!info.DirectMapped, "Unexpected flag %d.\n", info.DirectMapped);
     ok(info.RegionSize == size, "Unexpected region size.\n");
+    if (len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId))
+        ok(!info.CommitSize, "Unexpected commit size %#Ix.\n", info.CommitSize);
 
     size = 0;
     status = NtFreeVirtualMemory(NtCurrentProcess(), &ptr, &size, MEM_RELEASE);
@@ -2676,9 +3064,14 @@ static void test_query_region_information(void)
     status = NtAllocateVirtualMemory(NtCurrentProcess(), &ptr, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
 
+    len = 0;
     memset(&info, 0x11, sizeof(info));
     status = NtQueryVirtualMemory(NtCurrentProcess(), ptr, MemoryRegionInformation, &info, sizeof(info), &len);
     ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(len == sizeof(info) ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId)) /* <= Win10-1909 */ ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, CommitSize)) /* Win7 */,
+       "Unexpected len %Ix\n", len);
     ok(info.AllocationBase == ptr, "Unexpected base %p.\n", info.AllocationBase);
     ok(info.AllocationProtect == PAGE_READWRITE, "Unexpected protection %lu.\n", info.AllocationProtect);
     ok(!info.Private, "Unexpected flag %d.\n", info.Private);
@@ -2688,13 +3081,64 @@ static void test_query_region_information(void)
     ok(!info.MappedPhysical, "Unexpected flag %d.\n", info.MappedPhysical);
     ok(!info.DirectMapped, "Unexpected flag %d.\n", info.DirectMapped);
     ok(info.RegionSize == size, "Unexpected region size.\n");
+    if (len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId))
+        ok(info.CommitSize == size, "Unexpected commit size %#Ix.\n", info.CommitSize);
+
+    len = 0;
+    addr = (char *)ptr + 0x1000;
+    size = 0x1000;
+    status = NtProtectVirtualMemory(NtCurrentProcess(), &addr, &size, PAGE_NOACCESS, &old );
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    status = NtQueryVirtualMemory(NtCurrentProcess(), ptr, MemoryRegionInformation, &info, sizeof(info), &len);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(len == sizeof(info) ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId)) /* <= Win10-1909 */ ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, CommitSize)) /* Win7 */,
+       "Unexpected len %Ix\n", len);
+    ok(info.AllocationBase == ptr, "Unexpected base %p.\n", info.AllocationBase);
+    ok(info.AllocationProtect == PAGE_READWRITE, "Unexpected protection %lu.\n", info.AllocationProtect);
+    ok(!info.Private, "Unexpected flag %d.\n", info.Private);
+    ok(!info.MappedDataFile, "Unexpected flag %d.\n", info.MappedDataFile);
+    ok(!info.MappedImage, "Unexpected flag %d.\n", info.MappedImage);
+    ok(!info.MappedPageFile, "Unexpected flag %d.\n", info.MappedPageFile);
+    ok(!info.MappedPhysical, "Unexpected flag %d.\n", info.MappedPhysical);
+    ok(!info.DirectMapped, "Unexpected flag %d.\n", info.DirectMapped);
+    ok(info.RegionSize == 0x10000, "Unexpected region size %#Ix.\n", info.RegionSize);
+    if (len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId))
+        ok(info.CommitSize == 0x10000, "Unexpected commit size %#Ix.\n", info.CommitSize);
+
+    len = 0;
+    status = NtQueryVirtualMemory(NtCurrentProcess(), (char *)ptr + 0x1000, MemoryRegionInformation, &info, sizeof(info), &len);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(len == sizeof(info) ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId)) /* <= Win10-1909 */ ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, CommitSize)) /* Win7 */,
+       "Unexpected len %Ix\n", len);
+    ok(info.AllocationBase == ptr, "Unexpected base %p.\n", info.AllocationBase);
+    ok(info.AllocationProtect == PAGE_READWRITE, "Unexpected protection %lu.\n", info.AllocationProtect);
+    ok(!info.Private, "Unexpected flag %d.\n", info.Private);
+    ok(!info.MappedDataFile, "Unexpected flag %d.\n", info.MappedDataFile);
+    ok(!info.MappedImage, "Unexpected flag %d.\n", info.MappedImage);
+    ok(!info.MappedPageFile, "Unexpected flag %d.\n", info.MappedPageFile);
+    ok(!info.MappedPhysical, "Unexpected flag %d.\n", info.MappedPhysical);
+    ok(!info.DirectMapped, "Unexpected flag %d.\n", info.DirectMapped);
+    ok(info.RegionSize == 0x10000, "Unexpected region size %#Ix.\n", info.RegionSize);
+    if (len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId))
+        ok(info.CommitSize == 0x10000, "Unexpected commit size %#Ix.\n", info.CommitSize);
 
     size = 0;
     status = NtFreeVirtualMemory(NtCurrentProcess(), &ptr, &size, MEM_RELEASE);
     ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
 
+    memset(&info, 0xcc, sizeof(info));
+    status = NtQueryVirtualMemory(NtCurrentProcess(), ptr, MemoryRegionInformation, &info, sizeof(info), &len);
+    ok(status == STATUS_INVALID_ADDRESS, "Unexpected status %08lx.\n", status);
+    ok(info.AllocationBase == (void *)(ULONG_PTR)0xcccccccccccccccc, "got %p.\n", info.AllocationBase);
+    ok(info.AllocationProtect == 0xcccccccc, "Unexpected protection %lu.\n", info.AllocationProtect);
+    ok(info.RegionType == 0xcccccccc, "got %#lx.\n", info.RegionType);
+
     /* Pagefile mapping */
-    mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
+    mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_COMMIT, 0, 4096, NULL);
     ok(mapping != 0, "CreateFileMapping failed\n");
 
     ptr = NULL;
@@ -2703,9 +3147,14 @@ static void test_query_region_information(void)
     status = NtMapViewOfSection(mapping, NtCurrentProcess(), &ptr, 0, 0, &offset, &size, 1, 0, PAGE_READONLY);
     ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
 
+    len = 0;
     memset(&info, 0x11, sizeof(info));
     status = NtQueryVirtualMemory(NtCurrentProcess(), ptr, MemoryRegionInformation, &info, sizeof(info), &len);
     ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(len == sizeof(info) ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId)) /* <= Win10-1909 */ ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, CommitSize)) /* Win7 */,
+       "Unexpected len %Ix\n", len);
     ok(info.AllocationBase == ptr, "Unexpected base %p.\n", info.AllocationBase);
     ok(info.AllocationProtect == PAGE_READONLY, "Unexpected protection %lu.\n", info.AllocationProtect);
     ok(!info.Private, "Unexpected flag %d.\n", info.Private);
@@ -2715,6 +3164,88 @@ static void test_query_region_information(void)
     ok(!info.MappedPhysical, "Unexpected flag %d.\n", info.MappedPhysical);
     ok(!info.DirectMapped, "Unexpected flag %d.\n", info.DirectMapped);
     ok(info.RegionSize == 4096, "Unexpected region size.\n");
+    if (len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId))
+        ok(!info.CommitSize, "Unexpected commit size %#Ix.\n", info.CommitSize);
+
+    status = NtUnmapViewOfSection(NtCurrentProcess(), ptr);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+
+    ptr = NULL;
+    size = 0;
+    offset.QuadPart = 0;
+    status = NtMapViewOfSection(mapping, NtCurrentProcess(), &ptr, 0, 0, &offset, &size, 1, 0, PAGE_WRITECOPY);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+
+    len = 0;
+    memset(&info, 0x11, sizeof(info));
+    status = NtQueryVirtualMemory(NtCurrentProcess(), ptr, MemoryRegionInformation, &info, sizeof(info), &len);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(len == sizeof(info) ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId)) /* <= Win10-1909 */ ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, CommitSize)) /* Win7 */,
+       "Unexpected len %Ix\n", len);
+    ok(info.AllocationBase == ptr, "Unexpected base %p.\n", info.AllocationBase);
+    ok(info.AllocationProtect == PAGE_WRITECOPY, "Unexpected protection %lu.\n", info.AllocationProtect);
+    ok(!info.Private, "Unexpected flag %d.\n", info.Private);
+    ok(!info.MappedDataFile, "Unexpected flag %d.\n", info.MappedDataFile);
+    ok(!info.MappedImage, "Unexpected flag %d.\n", info.MappedImage);
+    ok(!info.MappedPageFile, "Unexpected flag %d.\n", info.MappedPageFile);
+    ok(!info.MappedPhysical, "Unexpected flag %d.\n", info.MappedPhysical);
+    ok(!info.DirectMapped, "Unexpected flag %d.\n", info.DirectMapped);
+    ok(info.RegionSize == 4096, "Unexpected region size.\n");
+    if (len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId))
+        ok(info.CommitSize == 4096, "Unexpected commit size %#Ix.\n", info.CommitSize);
+
+    len = 0;
+    *(volatile int *)ptr = 1;
+    memset(&info, 0x11, sizeof(info));
+    status = NtQueryVirtualMemory(NtCurrentProcess(), ptr, MemoryRegionInformation, &info, sizeof(info), &len);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(len == sizeof(info) ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId)) /* <= Win10-1909 */ ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, CommitSize)) /* Win7 */,
+       "Unexpected len %Ix\n", len);
+    ok(info.AllocationBase == ptr, "Unexpected base %p.\n", info.AllocationBase);
+    ok(info.AllocationProtect == PAGE_WRITECOPY, "Unexpected protection %lu.\n", info.AllocationProtect);
+    ok(!info.Private, "Unexpected flag %d.\n", info.Private);
+    ok(!info.MappedDataFile, "Unexpected flag %d.\n", info.MappedDataFile);
+    ok(!info.MappedImage, "Unexpected flag %d.\n", info.MappedImage);
+    ok(!info.MappedPageFile, "Unexpected flag %d.\n", info.MappedPageFile);
+    ok(!info.MappedPhysical, "Unexpected flag %d.\n", info.MappedPhysical);
+    ok(!info.DirectMapped, "Unexpected flag %d.\n", info.DirectMapped);
+    ok(info.RegionSize == 4096, "Unexpected region size.\n");
+    if (len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId))
+        ok(info.CommitSize == 4096, "Unexpected commit size %#Ix.\n", info.CommitSize);
+
+    status = NtUnmapViewOfSection(NtCurrentProcess(), ptr);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+
+    ptr = NULL;
+    size = 0;
+    offset.QuadPart = 0;
+    status = NtMapViewOfSection(mapping, NtCurrentProcess(), &ptr, 0, 0, &offset, &size, 1, 0, PAGE_READWRITE);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    *(volatile int *)ptr = 1;
+
+    len = 0;
+    memset(&info, 0x11, sizeof(info));
+    status = NtQueryVirtualMemory(NtCurrentProcess(), ptr, MemoryRegionInformation, &info, sizeof(info), &len);
+    ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
+    ok(len == sizeof(info) ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId)) /* <= Win10-1909 */ ||
+       broken(len >= offsetof(MEMORY_REGION_INFORMATION, CommitSize)) /* Win7 */,
+       "Unexpected len %Ix\n", len);
+    ok(info.AllocationBase == ptr, "Unexpected base %p.\n", info.AllocationBase);
+    ok(info.AllocationProtect == PAGE_READWRITE, "Unexpected protection %lu.\n", info.AllocationProtect);
+    ok(!info.Private, "Unexpected flag %d.\n", info.Private);
+    ok(!info.MappedDataFile, "Unexpected flag %d.\n", info.MappedDataFile);
+    ok(!info.MappedImage, "Unexpected flag %d.\n", info.MappedImage);
+    ok(!info.MappedPageFile, "Unexpected flag %d.\n", info.MappedPageFile);
+    ok(!info.MappedPhysical, "Unexpected flag %d.\n", info.MappedPhysical);
+    ok(!info.DirectMapped, "Unexpected flag %d.\n", info.DirectMapped);
+    ok(info.RegionSize == 4096, "Unexpected region size.\n");
+    if (len >= offsetof(MEMORY_REGION_INFORMATION, PartitionId))
+        ok(!info.CommitSize, "Unexpected commit size %#Ix.\n", info.CommitSize);
 
     status = NtUnmapViewOfSection(NtCurrentProcess(), ptr);
     ok(status == STATUS_SUCCESS, "Unexpected status %08lx.\n", status);
@@ -2988,7 +3519,7 @@ static void test_exec_memory_writes(void)
         SYSTEM_CPU_INFORMATION info;
         ULONG len;
 
-        RtlGetNativeSystemInformation( SystemCpuInformation, &info, sizeof(info), &len );
+        pRtlGetNativeSystemInformation( SystemCpuInformation, &info, sizeof(info), &len );
         ok (info.ProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64, "succeeded on non-ARM64\n" );
         mem.ProcessEnableWriteExceptions = 1;
         NtSetInformationProcess( GetCurrentProcess(), ProcessManageWritesToExecutableMemory,
@@ -3236,21 +3767,36 @@ START_TEST(virtual)
     pRtlFreeUserStack = (void *)GetProcAddress(mod, "RtlFreeUserStack");
     pRtlFindExportedRoutineByName = (void *)GetProcAddress(mod, "RtlFindExportedRoutineByName");
     pRtlGetEnabledExtendedFeatures = (void *)GetProcAddress(mod, "RtlGetEnabledExtendedFeatures");
-    pRtlGetNativeSystemInformation = (void *)GetProcAddress(mod, "RtlGetNativeSystemInformation");
-    pRtlIsEcCode = (void *)GetProcAddress(mod, "RtlIsEcCode");
     pNtAllocateVirtualMemoryEx = (void *)GetProcAddress(mod, "NtAllocateVirtualMemoryEx");
     pNtMapViewOfSectionEx = (void *)GetProcAddress(mod, "NtMapViewOfSectionEx");
     pNtSetInformationVirtualMemory = (void *)GetProcAddress(mod, "NtSetInformationVirtualMemory");
+
+#ifndef __aarch64__
+    pRtlGetNativeSystemInformation = (void *)GetProcAddress(mod, "RtlGetNativeSystemInformation");
+#endif
+#ifdef __x86_64__
+    pRtlIsEcCode = (void *)GetProcAddress(mod, "RtlIsEcCode");
+#endif
 
     NtQuerySystemInformation(SystemBasicInformation, &sbi, sizeof(sbi), NULL);
     trace("system page size %#lx\n", sbi.PageSize);
     page_size = sbi.PageSize;
     if (!pIsWow64Process || !pIsWow64Process(NtCurrentProcess(), &is_wow64)) is_wow64 = FALSE;
+    if (is_wow64)
+    {
+        TEB64 *teb64 = ULongToPtr( NtCurrentTeb()->GdiBatchCount );
+        if (teb64)
+        {
+            PEB64 *peb64 = ULongToPtr(teb64->Peb);
+            old_wow64 = !peb64->LdrData;
+        }
+    }
 
     test_NtAllocateVirtualMemory();
     test_NtAllocateVirtualMemoryEx();
     test_NtAllocateVirtualMemoryEx_address_requirements();
     test_NtFreeVirtualMemory();
+    test_NtProtectVirtualMemory();
     test_RtlCreateUserStack();
     test_NtMapViewOfSection();
     test_NtMapViewOfSectionEx();
@@ -3259,6 +3805,7 @@ START_TEST(virtual)
     test_syscalls();
     test_invalid_syscalls();
     test_syscall_numbers();
+    test_syscall_abi();
     test_query_region_information();
     test_query_image_information();
     test_exec_memory_writes();

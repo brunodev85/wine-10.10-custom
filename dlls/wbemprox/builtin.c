@@ -21,7 +21,6 @@
 #include <stdarg.h>
 
 #include "ntstatus.h"
-#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "winsock2.h"
@@ -40,6 +39,8 @@
 #include "ntsecapi.h"
 #include "winspool.h"
 #include "ntddstor.h"
+#include "setupapi.h"
+#include "devguid.h"
 
 #include "wine/debug.h"
 #include "wbemprox_private.h"
@@ -135,6 +136,7 @@ static const struct column col_desktopmonitor[] =
 {
     { L"Name",                  CIM_STRING },
     { L"PixelsPerXLogicalInch", CIM_UINT32 },
+    { L"Status",                CIM_STRING },
 };
 static const struct column col_directory[] =
 {
@@ -152,7 +154,9 @@ static const struct column col_diskdrive[] =
     { L"Model",         CIM_STRING },
     { L"PNPDeviceID",   CIM_STRING },
     { L"SerialNumber",  CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"Signature",     CIM_UINT32 },
     { L"Size",          CIM_UINT64 },
+    { L"TotalHeads",    CIM_UINT32 },
 };
 static const struct column col_diskdrivetodiskpartition[] =
 {
@@ -185,6 +189,21 @@ static const struct column col_ip4routetable[] =
     { L"InterfaceIndex", CIM_SINT32|COL_FLAG_KEY },
     { L"NextHop",        CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
 };
+
+static const struct column col_localtime[] =
+{
+    { L"Day",          CIM_UINT32 },
+    { L"DayOfWeek",    CIM_UINT32 },
+    { L"Hour",         CIM_UINT32 },
+    { L"Milliseconds", CIM_UINT32 },
+    { L"Minute",       CIM_UINT32 },
+    { L"Month",        CIM_UINT32 },
+    { L"Quarter",      CIM_UINT32 },
+    { L"Second",       CIM_UINT32 },
+    { L"WeekInMonth",  CIM_UINT32 },
+    { L"Year",         CIM_UINT32 },
+};
+
 static const struct column col_logicaldisk[] =
 {
     { L"Caption",            CIM_STRING|COL_FLAG_DYNAMIC },
@@ -201,6 +220,43 @@ static const struct column col_logicaldisktopartition[] =
 {
     { L"Antecedent", CIM_REFERENCE|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
     { L"Dependent",  CIM_REFERENCE|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
+};
+static const struct column col_msft_phys_disk[] =
+{
+    { L"AdapterSerialNumber",               CIM_STRING },
+    { L"AllocatedSize",                     CIM_UINT64 },
+    { L"BusType",                           CIM_UINT16 },
+    { L"CannotPoolReason",                  CIM_UINT16|CIM_FLAG_ARRAY },
+    { L"CanPool",                           CIM_BOOLEAN },
+    { L"Description",                       CIM_STRING },
+    { L"DeviceId",                          CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
+    { L"EnclosureNumber",                   CIM_UINT16 },
+    { L"FirmwareVersion",                   CIM_STRING },
+    { L"FriendlyName",                      CIM_STRING },
+    { L"FruId",                             CIM_STRING },
+    { L"HealthStatus",                      CIM_UINT16 },
+    { L"IsIndicationEnabled",               CIM_BOOLEAN },
+    { L"IsPartial",                         CIM_BOOLEAN },
+    { L"LogicalSectorSize",                 CIM_UINT64 },
+    { L"Manufacturer",                      CIM_STRING },
+    { L"MediaType",                         CIM_UINT16 },
+    { L"Model",                             CIM_STRING },
+    { L"OperationalDetails",                CIM_STRING|CIM_FLAG_ARRAY },
+    { L"OperationalStatus",                 CIM_UINT16|CIM_FLAG_ARRAY|COL_FLAG_DYNAMIC },
+    { L"OtherCannotPoolReasonDescription",  CIM_STRING },
+    { L"PartNumber",                        CIM_STRING },
+    { L"PhysicalLocation",                  CIM_STRING },
+    { L"PhysicalSectorSize",                CIM_UINT64 },
+    { L"SerialNumber",                      CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"Size",                              CIM_UINT64 },
+    { L"SlotNumber",                        CIM_UINT16 },
+    { L"SoftwareVersion",                   CIM_STRING },
+    { L"SpindleSpeed",                      CIM_UINT32 },
+    { L"SupportedUsages",                   CIM_UINT16|CIM_FLAG_ARRAY|COL_FLAG_DYNAMIC },
+    { L"UniqueId",                          CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"UniqueIdFormat",                    CIM_UINT16 },
+    { L"Usage",                             CIM_UINT16 },
+    { L"VirtualDiskFootprint",              CIM_UINT64 },
 };
 static const struct column col_networkadapter[] =
 {
@@ -355,7 +411,9 @@ static const struct column col_process[] =
     /* methods */
     { L"Create",          CIM_FLAG_ARRAY|COL_FLAG_METHOD },
     { L"GetOwner",        CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"GetOwnerSid",     CIM_FLAG_ARRAY|COL_FLAG_METHOD },
 };
+
 static const struct column col_processor[] =
 {
     { L"AddressWidth",              CIM_UINT16 },
@@ -363,9 +421,11 @@ static const struct column col_processor[] =
     { L"Caption",                   CIM_STRING|COL_FLAG_DYNAMIC },
     { L"CpuStatus",                 CIM_UINT16 },
     { L"CurrentClockSpeed",         CIM_UINT32 },
+    { L"CurrentVoltage",            CIM_UINT16 },
     { L"DataWidth",                 CIM_UINT16 },
     { L"Description",               CIM_STRING|COL_FLAG_DYNAMIC },
     { L"DeviceId",                  CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
+    { L"ExtClock",                  CIM_UINT32 },
     { L"Family",                    CIM_UINT16 },
     { L"Level",                     CIM_UINT16 },
     { L"Manufacturer",              CIM_STRING|COL_FLAG_DYNAMIC },
@@ -376,9 +436,11 @@ static const struct column col_processor[] =
     { L"ProcessorId",               CIM_STRING|COL_FLAG_DYNAMIC },
     { L"ProcessorType",             CIM_UINT16 },
     { L"Revision",                  CIM_UINT16 },
+    { L"Status",                    CIM_STRING },
     { L"UniqueId",                  CIM_STRING },
     { L"Version",                   CIM_STRING|COL_FLAG_DYNAMIC },
 };
+
 static const struct column col_qualifier[] =
 {
     { L"Class",        CIM_STRING },
@@ -400,24 +462,35 @@ static const struct column col_quickfixengineering[] =
 };
 static const struct column col_rawsmbiostables[] =
 {
-    { L"SMBiosData", CIM_UINT8|CIM_FLAG_ARRAY|COL_FLAG_DYNAMIC },
+    { L"Active",              CIM_BOOLEAN },
+    { L"DmiRevision",         CIM_UINT8 },
+    { L"InstanceName",        CIM_STRING|COL_FLAG_KEY },
+    { L"Size",                CIM_UINT32 },
+    { L"SMBiosData",          CIM_UINT8|CIM_FLAG_ARRAY|COL_FLAG_DYNAMIC },
+    { L"SmbiosMajorVersion",  CIM_UINT8 },
+    { L"SmbiosMinorVersion",  CIM_UINT8 },
+    { L"Used20CallingMethod", CIM_BOOLEAN },
 };
 static const struct column col_service[] =
 {
     { L"AcceptPause",   CIM_BOOLEAN },
     { L"AcceptStop",    CIM_BOOLEAN },
+    { L"Description",   CIM_STRING|COL_FLAG_DYNAMIC },
     { L"DisplayName",   CIM_STRING|COL_FLAG_DYNAMIC },
     { L"Name",          CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
+    { L"PathName",      CIM_STRING|COL_FLAG_DYNAMIC },
     { L"ProcessID",     CIM_UINT32 },
     { L"ServiceType",   CIM_STRING },
     { L"StartMode",     CIM_STRING },
+    { L"StartName",     CIM_STRING|COL_FLAG_DYNAMIC },
     { L"State",         CIM_STRING },
     { L"SystemName",    CIM_STRING|COL_FLAG_DYNAMIC },
     /* methods */
-    { L"PauseService",  CIM_FLAG_ARRAY|COL_FLAG_METHOD },
-    { L"ResumeService", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
-    { L"StartService",  CIM_FLAG_ARRAY|COL_FLAG_METHOD },
-    { L"StopService",   CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"ChangeStartMode", CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"PauseService",    CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"ResumeService",   CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"StartService",    CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+    { L"StopService",     CIM_FLAG_ARRAY|COL_FLAG_METHOD },
 };
 static const struct column col_sid[] =
 {
@@ -429,9 +502,11 @@ static const struct column col_sid[] =
 };
 static const struct column col_softwarelicensingproduct[] =
 {
-    { L"LicenseIsAddon", CIM_BOOLEAN },
-    { L"LicenseStatus",  CIM_UINT32 },
-};
+    { L"ApplicationId",     CIM_STRING },
+    { L"LicenseIsAddon",    CIM_BOOLEAN },
+    { L"LicenseStatus",     CIM_UINT32 },
+    { L"PartialProductKey", CIM_STRING },
+ };
 static const struct column col_sounddevice[] =
 {
     { L"Caption",      CIM_STRING },
@@ -462,7 +537,8 @@ static const struct column col_systemenclosure[] =
     { L"LockPresent",  CIM_BOOLEAN },
     { L"Manufacturer", CIM_STRING|COL_FLAG_DYNAMIC },
     { L"Name",         CIM_STRING },
-    { L"Tag",          CIM_STRING },
+    { L"SerialNumber", CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"Tag",          CIM_STRING|COL_FLAG_KEY },
 };
 static const struct column col_systemsecurity[] =
 {
@@ -505,7 +581,7 @@ static const struct column col_videocontroller[] =
     { L"CurrentScanMode",             CIM_UINT16 },
     { L"CurrentVerticalResolution",   CIM_UINT32 },
     { L"Description",                 CIM_STRING|COL_FLAG_DYNAMIC },
-    { L"DeviceId",                    CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
+    { L"DeviceID",                    CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
     { L"DeviceSpecificPens",          CIM_UINT32 },
     { L"DitherType",                  CIM_UINT32 },
     { L"DriverDate",                  CIM_DATETIME|COL_FLAG_DYNAMIC },
@@ -652,6 +728,7 @@ struct record_desktopmonitor
 {
     const WCHAR *name;
     UINT32       pixelsperxlogicalinch;
+    const WCHAR *status;
 };
 struct record_directory
 {
@@ -669,7 +746,9 @@ struct record_diskdrive
     const WCHAR *model;
     const WCHAR *pnpdevice_id;
     const WCHAR *serialnumber;
+    UINT32       signature;
     UINT64       size;
+    UINT32       total_heads;
 };
 struct record_diskdrivetodiskpartition
 {
@@ -702,6 +781,21 @@ struct record_ip4routetable
     INT32        interfaceindex;
     const WCHAR *nexthop;
 };
+
+struct record_localtime
+{
+    UINT32 day;
+    UINT32 dayofweek;
+    UINT32 hour;
+    UINT32 milliseconds;
+    UINT32 minute;
+    UINT32 month;
+    UINT32 quarter;
+    UINT32 second;
+    UINT32 weekinmonth;
+    UINT32 year;
+};
+
 struct record_logicaldisk
 {
     const WCHAR *caption;
@@ -718,6 +812,43 @@ struct record_logicaldisktopartition
 {
     const WCHAR *antecedent;
     const WCHAR *dependent;
+};
+struct record_msft_phys_disk
+{
+    const WCHAR  *adapter_serial_number;
+    UINT64        allocated_size;
+    UINT16        bus_type;
+    struct array *cannot_pool_reason;
+    int           can_pool;
+    const WCHAR  *description;
+    const WCHAR  *device_id;
+    UINT16        enclosure_number;
+    const WCHAR  *firmware_version;
+    const WCHAR  *friendly_name;
+    const WCHAR  *fru_id;
+    UINT16        health_status;
+    int           is_indication_enabled;
+    int           is_partial;
+    UINT64        logical_sector_size;
+    const WCHAR  *manufacturer;
+    UINT16        media_type;
+    const WCHAR  *model;
+    struct array *operational_details;
+    struct array *operational_status;
+    const WCHAR  *other_cannot_pool_reason_description;
+    const WCHAR  *part_number;
+    const WCHAR  *physical_location;
+    UINT64        physical_sector_size;
+    const WCHAR  *serial_number;
+    UINT64        size;
+    UINT16        slot_number;
+    const WCHAR  *software_version;
+    UINT32        spindle_speed;
+    struct array *supported_usages;
+    const WCHAR  *unique_id;
+    UINT16        unique_id_format;
+    UINT16        usage;
+    UINT64        virtual_disk_footprint;
 };
 struct record_networkadapter
 {
@@ -872,7 +1003,9 @@ struct record_process
     /* methods */
     class_method *create;
     class_method *get_owner;
+    class_method *get_owner_sid;
 };
+
 struct record_processor
 {
     UINT16       addresswidth;
@@ -880,9 +1013,11 @@ struct record_processor
     const WCHAR *caption;
     UINT16       cpu_status;
     UINT32       currentclockspeed;
+    UINT16       currentvoltage;
     UINT16       datawidth;
     const WCHAR *description;
     const WCHAR *device_id;
+    UINT32       extclock;
     UINT16       family;
     UINT16       level;
     const WCHAR *manufacturer;
@@ -893,9 +1028,11 @@ struct record_processor
     const WCHAR *processor_id;
     UINT16       processortype;
     UINT16       revision;
+    const WCHAR *status;
     const WCHAR *unique_id;
     const WCHAR *version;
 };
+
 struct record_qualifier
 {
     const WCHAR *class;
@@ -917,25 +1054,38 @@ struct record_quickfixengineering
 };
 struct record_rawsmbiostables
 {
+    int          active;
+    UINT8        dmi_revision;
+    const WCHAR *instance_name;
+    UINT32       size;
     const struct array *smbiosdata;
+    UINT8        major_version;
+    UINT8        minor_version;
+    int          used_20_calling_method;
 };
+
 struct record_service
 {
     int          accept_pause;
     int          accept_stop;
+    const WCHAR *description;
     const WCHAR *displayname;
     const WCHAR *name;
+    const WCHAR *pathname;
     UINT32       process_id;
     const WCHAR *servicetype;
     const WCHAR *startmode;
+    const WCHAR *startname;
     const WCHAR *state;
     const WCHAR *systemname;
     /* methods */
+    class_method *change_start_mode;
     class_method *pause_service;
     class_method *resume_service;
     class_method *start_service;
     class_method *stop_service;
 };
+
 struct record_sid
 {
     const WCHAR *accountname;
@@ -946,8 +1096,10 @@ struct record_sid
 };
 struct record_softwarelicensingproduct
 {
-    int    license_is_addon;
-    UINT32 license_status;
+    const WCHAR *application_id;
+    int         license_is_addon;
+    UINT32      license_status;
+    const WCHAR *partial_product_key;
 };
 struct record_sounddevice
 {
@@ -997,6 +1149,7 @@ struct record_systemenclosure
     int                 lockpresent;
     const WCHAR        *manufacturer;
     const WCHAR        *name;
+    const WCHAR        *serial_number;
     const WCHAR        *tag;
 };
 struct record_videocontroller
@@ -1141,6 +1294,10 @@ static const struct record_param data_param[] =
     { L"Win32_Process", L"GetOwner", -1, L"ReturnValue", CIM_UINT32 },
     { L"Win32_Process", L"GetOwner", -1, L"User", CIM_STRING },
     { L"Win32_Process", L"GetOwner", -1, L"Domain", CIM_STRING },
+    { L"Win32_Process", L"GetOwnerSid", -1, L"ReturnValue", CIM_UINT32 },
+    { L"Win32_Process", L"GetOwnerSid", -1, L"Sid", CIM_STRING },
+    { L"Win32_Service", L"ChangeStartMode", 1, L"StartMode", CIM_STRING },
+    { L"Win32_Service", L"ChangeStartMode", -1, L"ReturnValue", CIM_UINT32 },
     { L"Win32_Service", L"PauseService", -1, L"ReturnValue", CIM_UINT32 },
     { L"Win32_Service", L"ResumeService", -1, L"ReturnValue", CIM_UINT32 },
     { L"Win32_Service", L"StartService", -1, L"ReturnValue", CIM_UINT32 },
@@ -1163,12 +1320,13 @@ static const struct record_qualifier data_qualifier[] =
 
 static const struct record_quickfixengineering data_quickfixengineering[] =
 {
-    { L"http://winehq.org", L"Update", L"KB1234567", L"", L"22/2/2022" },
+    { L"http://winehq.org", L"Update", L"KB2670838", L"", L"22/2/2022" },
+    { L"http://winehq.org", L"Update", L"KB3140245", L"", L"22/2/2022" },
 };
 
 static const struct record_softwarelicensingproduct data_softwarelicensingproduct[] =
 {
-    { 0, 1 },
+    { L"55c92734-d682-4d71-983e-d6ec3f16059f", 0, 1, L"BEEF0" },
 };
 
 static const struct record_stdregprov data_stdregprov[] =
@@ -1693,11 +1851,18 @@ static enum fill_status fill_rawbiosdata( struct table *table, const struct expr
     if (!resize_table( table, 1, sizeof(*rec) )) return FILL_STATUS_FAILED;
 
     len = GetSystemFirmwareTable( RSMB, 0, NULL, 0 );
-    if (!(buf = malloc( len ))) return FILL_STATUS_FAILED;
+    if (len < sizeof(*buf) || !(buf = malloc( len ))) return FILL_STATUS_FAILED;
     GetSystemFirmwareTable( RSMB, 0, buf, len );
 
     rec = (struct record_rawsmbiostables *)table->data;
+    rec->active = -1;
+    rec->dmi_revision = buf->Revision;
+    rec->instance_name = L"SMBiosData";
     rec->smbiosdata = get_rawbiosdata( (char *)buf + FIELD_OFFSET( RawSMBIOSData, SMBIOSTableData ), buf->Length );
+    rec->size = rec->smbiosdata ? buf->Length : 0;
+    rec->major_version = buf->MajorVersion;
+    rec->minor_version = buf->MinorVersion;
+    rec->used_20_calling_method = buf->Used20CallingMethod ? -1 : 0;
 
     if (!match_row( table, row, cond, &status )) free_row_values( table, row );
     else row++;
@@ -1750,14 +1915,6 @@ static enum fill_status fill_cdromdrive( struct table *table, const struct expr 
     return status;
 }
 
-static UINT get_processor_count(void)
-{
-    SYSTEM_BASIC_INFORMATION info;
-
-    if (NtQuerySystemInformation( SystemBasicInformation, &info, sizeof(info), NULL )) return 1;
-    return info.NumberOfProcessors;
-}
-
 static UINT get_physical_processor_count( const char *buf, UINT len, UINT *num_logical )
 {
     const struct smbios_header *hdr;
@@ -1798,7 +1955,7 @@ static UINT64 get_total_virtual_memory(void)
 
     status.dwLength = sizeof(status);
     if (!GlobalMemoryStatusEx( &status )) return 1024 * 1024 * 1024;
-    return status.ullTotalVirtual;
+    return status.ullTotalPageFile;
 }
 
 static UINT64 get_available_virtual_memory(void)
@@ -1807,7 +1964,7 @@ static UINT64 get_available_virtual_memory(void)
 
     status.dwLength = sizeof(status);
     if (!GlobalMemoryStatusEx( &status )) return 1024 * 1024 * 1024;
-    return status.ullAvailVirtual;
+    return status.ullAvailPageFile;
 }
 
 static WCHAR *get_computername(void)
@@ -2352,6 +2509,7 @@ static enum fill_status fill_desktopmonitor( struct table *table, const struct e
     rec = (struct record_desktopmonitor *)table->data;
     rec->name                  = L"Generic Non-PnP Monitor";
     rec->pixelsperxlogicalinch = get_pixelsperxlogicalinch();
+    rec->status                = L"OK";
 
     if (match_row( table, row, cond, &status )) row++;
 
@@ -2557,8 +2715,10 @@ static enum fill_status fill_diskdrive( struct table *table, const struct expr *
             rec->model         = L"Wine Disk Drive";
             rec->pnpdevice_id  = L"IDE\\Disk\\VEN_WINE";
             rec->serialnumber  = get_diskdrive_serialnumber( root[0] );
+            rec->signature     = 0;
             get_freespace( root, &size );
             rec->size          = size;
+            rec->total_heads   = 255;
             if (!match_row( table, row, cond, &status ))
             {
                 free_row_values( table, row );
@@ -2591,41 +2751,48 @@ static void free_associations( struct association *assoc, UINT count )
     free( assoc );
 }
 
+static WCHAR *get_ref( const struct view *view, UINT idx )
+{
+    WCHAR *ret;
+    VARIANT val;
+
+    if (get_propval( view, idx, L"__PATH", &val, NULL, NULL ) != S_OK) return NULL;
+    ret = wcsdup( V_BSTR(&val) );
+    VariantClear( &val );
+    return ret;
+}
+
 static struct association *get_diskdrivetodiskpartition_pairs( UINT *count )
 {
     struct association *ret = NULL;
     struct query *query, *query2 = NULL;
-    VARIANT val;
-    HRESULT hr;
     UINT i;
 
     if (!(query = create_query( WBEMPROX_NAMESPACE_CIMV2 ))) return NULL;
-    if ((hr = parse_query( WBEMPROX_NAMESPACE_CIMV2, L"SELECT * FROM Win32_DiskDrive",
-                           &query->view, &query->mem )) != S_OK) goto done;
-    if ((hr = execute_view( query->view )) != S_OK) goto done;
+    if (parse_query( WBEMPROX_NAMESPACE_CIMV2, L"SELECT * FROM Win32_DiskDrive",
+                     &query->view, &query->mem ) != S_OK) goto done;
+    if (execute_view( query->view ) != S_OK) goto done;
 
-    if (!(query2 = create_query( WBEMPROX_NAMESPACE_CIMV2 ))) return FALSE;
-    if ((hr = parse_query( WBEMPROX_NAMESPACE_CIMV2, L"SELECT * FROM Win32_DiskPartition",
-                           &query2->view, &query2->mem )) != S_OK) goto done;
-    if ((hr = execute_view( query2->view )) != S_OK) goto done;
+    if (!(query2 = create_query( WBEMPROX_NAMESPACE_CIMV2 ))) return NULL;
+    if (parse_query( WBEMPROX_NAMESPACE_CIMV2, L"SELECT * FROM Win32_DiskPartition",
+                     &query2->view, &query2->mem ) != S_OK) goto done;
+    if (execute_view( query2->view ) != S_OK) goto done;
 
     if (!(ret = calloc( query->view->result_count, sizeof(*ret) ))) goto done;
 
     for (i = 0; i < query->view->result_count; i++)
     {
-        if ((hr = get_propval( query->view, i, L"__PATH", &val, NULL, NULL )) != S_OK) goto done;
-        if (!(ret[i].ref = wcsdup( V_BSTR(&val) ))) goto done;
-        VariantClear( &val );
-
-        if ((hr = get_propval( query2->view, i, L"__PATH", &val, NULL, NULL )) != S_OK) goto done;
-        if (!(ret[i].ref2 = wcsdup( V_BSTR(&val) ))) goto done;
-        VariantClear( &val );
+        if (!(ret[i].ref = get_ref( query->view, i )) || !(ret[i].ref2 = get_ref( query2->view, i )))
+        {
+            free_associations( ret, i );
+            ret = NULL;
+            goto done;
+        }
     }
 
     *count = query->view->result_count;
 
 done:
-    if (!ret) free_associations( ret, query->view->result_count );
     free_query( query );
     free_query( query2 );
     return ret;
@@ -2815,6 +2982,34 @@ static enum fill_status fill_ip4routetable( struct table *table, const struct ex
     return status;
 }
 
+static enum fill_status fill_localtime( struct table *table, const struct expr *cond )
+{
+    enum fill_status status = FILL_STATUS_UNFILTERED;
+    SYSTEMTIME time;
+    struct record_localtime *rec;
+
+    if (!resize_table( table, 1, sizeof(*rec) )) return FILL_STATUS_FAILED;
+
+    GetLocalTime( &time );
+
+    rec = (struct record_localtime *)table->data;
+    rec->day          = time.wDay;
+    rec->dayofweek    = time.wDayOfWeek;
+    rec->hour         = time.wHour;
+    rec->milliseconds = time.wMilliseconds;
+    rec->minute       = time.wMinute;
+    rec->month        = time.wMonth;
+    rec->quarter      = (time.wMonth - 1) / 3 + 1;
+    rec->second       = time.wSecond;
+    rec->weekinmonth  = (time.wDay - 1) / 7 + 1;
+    rec->year         = time.wYear;
+
+    if (match_row( table, 0, cond, &status )) table->num_rows++;
+
+    TRACE("created %u rows\n", table->num_rows);
+    return status;
+}
+
 static WCHAR *get_volumename( const WCHAR *root )
 {
     WCHAR buf[MAX_PATH + 1] = {0};
@@ -2882,39 +3077,35 @@ static struct association *get_logicaldisktopartition_pairs( UINT *count )
 {
     struct association *ret = NULL;
     struct query *query, *query2 = NULL;
-    VARIANT val;
-    HRESULT hr;
     UINT i;
 
     if (!(query = create_query( WBEMPROX_NAMESPACE_CIMV2 ))) return NULL;
-    if ((hr = parse_query( WBEMPROX_NAMESPACE_CIMV2, L"SELECT * FROM Win32_DiskPartition",
-                           &query->view, &query->mem )) != S_OK) goto done;
-    if ((hr = execute_view( query->view )) != S_OK) goto done;
+    if (parse_query( WBEMPROX_NAMESPACE_CIMV2, L"SELECT * FROM Win32_DiskPartition",
+                     &query->view, &query->mem ) != S_OK) goto done;
+    if (execute_view( query->view ) != S_OK) goto done;
 
-    if (!(query2 = create_query( WBEMPROX_NAMESPACE_CIMV2 ))) return FALSE;
-    if ((hr = parse_query( WBEMPROX_NAMESPACE_CIMV2,
-                           L"SELECT * FROM Win32_LogicalDisk WHERE DriveType=2 OR DriveType=3", &query2->view,
-                           &query2->mem )) != S_OK) goto done;
-    if ((hr = execute_view( query2->view )) != S_OK) goto done;
+    if (!(query2 = create_query( WBEMPROX_NAMESPACE_CIMV2 ))) return NULL;
+    if (parse_query( WBEMPROX_NAMESPACE_CIMV2,
+                     L"SELECT * FROM Win32_LogicalDisk WHERE DriveType=2 OR DriveType=3", &query2->view,
+                     &query2->mem ) != S_OK) goto done;
+    if (execute_view( query2->view ) != S_OK) goto done;
 
     if (!(ret = calloc( query->view->result_count, sizeof(*ret) ))) goto done;
 
     /* assume fixed and removable disks are enumerated in the same order as partitions */
     for (i = 0; i < query->view->result_count; i++)
     {
-        if ((hr = get_propval( query->view, i, L"__PATH", &val, NULL, NULL )) != S_OK) goto done;
-        if (!(ret[i].ref = wcsdup( V_BSTR(&val) ))) goto done;
-        VariantClear( &val );
-
-        if ((hr = get_propval( query2->view, i, L"__PATH", &val, NULL, NULL )) != S_OK) goto done;
-        if (!(ret[i].ref2 = wcsdup( V_BSTR(&val) ))) goto done;
-        VariantClear( &val );
+        if (!(ret[i].ref = get_ref( query->view, i )) || !(ret[i].ref2 = get_ref( query2->view, i )))
+        {
+            free_associations( ret, i );
+            ret = NULL;
+            goto done;
+        }
     }
 
     *count = query->view->result_count;
 
 done:
-    if (!ret) free_associations( ret, query->view->result_count );
     free_query( query );
     free_query( query2 );
     return ret;
@@ -3203,20 +3394,34 @@ static struct array *get_ipaddress( IP_ADAPTER_UNICAST_ADDRESS_LH *list )
     }
     for (address = list; address; address = address->Next)
     {
+        if (address->Address.lpSockaddr->sa_family != AF_INET)
+            continue;
         buflen = ARRAY_SIZE( buf );
         if (WSAAddressToStringW( address->Address.lpSockaddr, address->Address.iSockaddrLength,
-                                 NULL, buf, &buflen) || !(ptr[i++] = wcsdup( buf )))
-        {
-            for (; i > 0; i--) free( ptr[i - 1] );
-            free( ptr );
-            free( ret );
-            return NULL;
-        }
+                                 NULL, buf, &buflen ) || !(ptr[i++] = wcsdup( buf )))
+            goto error;
     }
+
+    for (address = list; address; address = address->Next)
+    {
+        if (address->Address.lpSockaddr->sa_family != AF_INET6)
+            continue;
+        buflen = ARRAY_SIZE( buf );
+        if (WSAAddressToStringW( address->Address.lpSockaddr, address->Address.iSockaddrLength,
+                                 NULL, buf, &buflen ) || !(ptr[i++] = wcsdup( buf )))
+            goto error;
+    }
+
     ret->elem_size = sizeof(*ptr);
     ret->count     = count;
     ret->ptr       = ptr;
     return ret;
+
+error:
+    for (; i > 0; i--) free( ptr[i - 1] );
+    free( ptr );
+    free( ret );
+    return NULL;
 }
 static struct array *get_ipsubnet( IP_ADAPTER_UNICAST_ADDRESS_LH *list )
 {
@@ -3448,7 +3653,7 @@ static struct record_pnpentity *get_pnp_entities( UINT *count )
                                 if ((tmp = realloc( ret, nb_allocated * sizeof(*ret) ))) ret = tmp;
                                 else
                                 {
-                                    while (--i)
+                                    while (i--)
                                     {
                                         free( (void *)ret[i].caption );
                                         free( (void *)ret[i].class_guid );
@@ -3550,14 +3755,14 @@ static enum fill_status fill_printer( struct table *table, const struct expr *co
         swprintf( id, ARRAY_SIZE( id ), L"Printer%u", i );
         rec->device_id            = wcsdup( id );
         rec->drivername           = wcsdup( info[i].pDriverName );
-        rec->horizontalresolution = info[i].pDevMode->dmPrintQuality;
+        rec->horizontalresolution = info[i].pDevMode ? info[i].pDevMode->dmPrintQuality : 0;
         rec->local                = -1;
-        rec->location             = wcsdup( info[i].pLocation );
+        rec->location             = info[i].pLocation ? wcsdup( info[i].pLocation ) : NULL;
         rec->name                 = wcsdup( info[i].pPrinterName );
         rec->portname             = wcsdup( info[i].pPortName );
-        if (!match_row( table, i, cond, &status ))
+        if (!match_row( table, num_rows, cond, &status ))
         {
-            free_row_values( table, i );
+            free_row_values( table, num_rows );
             continue;
         }
         offset += sizeof(*rec);
@@ -3636,6 +3841,7 @@ static enum fill_status fill_process( struct table *table, const struct expr *co
         /* methods */
         rec->create         = process_create;
         rec->get_owner      = process_get_owner;
+        rec->get_owner_sid  = process_get_owner_sid;
         if (!match_row( table, row, cond, &status ))
         {
             free_row_values( table, row );
@@ -3688,7 +3894,7 @@ static WCHAR *get_processor_name( UINT index, const char *buf, UINT len )
 static UINT get_processor_currentclockspeed( UINT index )
 {
     PROCESSOR_POWER_INFORMATION *info;
-    UINT ret = 1000, size = get_processor_count() * sizeof(PROCESSOR_POWER_INFORMATION);
+    UINT ret = 1000, size = NtCurrentTeb()->Peb->NumberOfProcessors * sizeof(PROCESSOR_POWER_INFORMATION);
     NTSTATUS status;
 
     if ((info = malloc( size )))
@@ -3702,7 +3908,7 @@ static UINT get_processor_currentclockspeed( UINT index )
 static UINT get_processor_maxclockspeed( UINT index )
 {
     PROCESSOR_POWER_INFORMATION *info;
-    UINT ret = 1000, size = get_processor_count() * sizeof(PROCESSOR_POWER_INFORMATION);
+    UINT ret = 1000, size = NtCurrentTeb()->Peb->NumberOfProcessors * sizeof(PROCESSOR_POWER_INFORMATION);
     NTSTATUS status;
 
     if ((info = malloc( size )))
@@ -3766,7 +3972,7 @@ static enum fill_status fill_cache_memory( struct table *table, const struct exp
         rec->level = i + 2;
         rec->max_cache_size = rec->installed_size;
         rec->number_of_blocks = rec->installed_size;
-        swprintf( str, sizeof(str), L"Cache Memory %u", idx );
+        swprintf( str, ARRAY_SIZE(str), L"Cache Memory %u", idx );
         rec->device_id = wcsdup( str );
         rec->status = L"OK";
         if (!match_row( table, idx, cond, &status ))
@@ -3809,7 +4015,7 @@ static enum fill_status fill_processor( struct table *table, const struct expr *
     }
 
     RtlGetNativeSystemInformation( SystemCpuInformation, &info, sizeof(info), NULL );
-    swprintf( version, sizeof(version), L"Model %u, Stepping %u",
+    swprintf( version, ARRAY_SIZE(version), L"Model %u, Stepping %u",
               HIBYTE(info.ProcessorRevision), LOBYTE(info.ProcessorRevision) );
 
     for (i = 0; i < num_packages; i++)
@@ -3824,10 +4030,12 @@ static enum fill_status fill_processor( struct table *table, const struct expr *
         rec->caption                = get_processor_caption( i );
         rec->cpu_status             = proc->status;
         rec->currentclockspeed      = get_processor_currentclockspeed( i );
+        rec->currentvoltage         = proc->voltage;
         rec->datawidth              = rec->addresswidth;
         rec->description            = get_processor_caption( i );
         swprintf( device_id, ARRAY_SIZE( device_id ), L"CPU%u", i );
         rec->device_id              = wcsdup( device_id );
+        rec->extclock               = proc->clock;
         rec->family                 = proc->family;
         rec->level                  = info.ProcessorLevel;
         rec->manufacturer           = get_processor_manufacturer( i, buf, len );
@@ -3839,6 +4047,7 @@ static enum fill_status fill_processor( struct table *table, const struct expr *
         rec->processor_id           = wcsdup( processor_id );
         rec->processortype          = proc->type;
         rec->revision               = info.ProcessorRevision;
+        rec->status                 = L"OK";
         rec->version                = wcsdup( version );
         if (!match_row( table, i, cond, &status ))
         {
@@ -4185,6 +4394,26 @@ done:
     return config;
 }
 
+static WCHAR *get_service_description( SC_HANDLE manager, const WCHAR *name )
+{
+    SC_HANDLE service;
+    SERVICE_DESCRIPTIONW *desc;
+    DWORD size;
+    WCHAR *ret = NULL;
+
+    if (!(service = OpenServiceW( manager, name, SERVICE_QUERY_CONFIG ))) return NULL;
+    QueryServiceConfig2W( service, SERVICE_CONFIG_DESCRIPTION, NULL, 0, &size );
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) goto done;
+    if (!(desc = malloc( size ))) goto done;
+    if (!QueryServiceConfig2W( service, SERVICE_CONFIG_DESCRIPTION, (BYTE *)desc, size, &size )) goto done;
+    ret = wcsdup( desc->lpDescription );
+    free( desc );
+
+done:
+    CloseServiceHandle( service );
+    return ret;
+}
+
 static enum fill_status fill_service( struct table *table, const struct expr *cond )
 {
     struct record_service *rec;
@@ -4227,19 +4456,23 @@ static enum fill_status fill_service( struct table *table, const struct expr *co
 
         status = &services[i].ServiceStatusProcess;
         rec = (struct record_service *)(table->data + offset);
-        rec->accept_pause   = (status->dwControlsAccepted & SERVICE_ACCEPT_PAUSE_CONTINUE) ? -1 : 0;
-        rec->accept_stop    = (status->dwControlsAccepted & SERVICE_ACCEPT_STOP) ? -1 : 0;
-        rec->displayname    = wcsdup( services[i].lpDisplayName );
-        rec->name           = wcsdup( services[i].lpServiceName );
-        rec->process_id     = status->dwProcessId;
-        rec->servicetype    = get_service_type( status->dwServiceType );
-        rec->startmode      = get_service_startmode( config->dwStartType );
-        rec->state          = get_service_state( status->dwCurrentState );
-        rec->systemname     = wcsdup( sysnameW );
-        rec->pause_service  = service_pause_service;
-        rec->resume_service = service_resume_service;
-        rec->start_service  = service_start_service;
-        rec->stop_service   = service_stop_service;
+        rec->accept_pause      = (status->dwControlsAccepted & SERVICE_ACCEPT_PAUSE_CONTINUE) ? -1 : 0;
+        rec->accept_stop       = (status->dwControlsAccepted & SERVICE_ACCEPT_STOP) ? -1 : 0;
+        rec->description       = get_service_description( manager, services[i].lpServiceName );
+        rec->displayname       = wcsdup( services[i].lpDisplayName );
+        rec->name              = wcsdup( services[i].lpServiceName );
+        rec->pathname          = wcsdup( config->lpBinaryPathName );
+        rec->process_id        = status->dwProcessId;
+        rec->servicetype       = get_service_type( status->dwServiceType );
+        rec->startmode         = get_service_startmode( config->dwStartType );
+        rec->startname         = wcsdup( config->lpServiceStartName );
+        rec->state             = get_service_state( status->dwCurrentState );
+        rec->systemname        = wcsdup( sysnameW );
+        rec->change_start_mode = service_change_start_mode;
+        rec->pause_service     = service_pause_service;
+        rec->resume_service    = service_resume_service;
+        rec->start_service     = service_start_service;
+        rec->stop_service      = service_stop_service;
         free( config );
         if (!match_row( table, row, cond, &fill_status ))
         {
@@ -4417,6 +4650,13 @@ done:
     return ret;
 }
 
+static WCHAR *get_systemenclosure_serialnumber( const char *buf, UINT len )
+{
+    WCHAR *ret = get_smbios_string( SMBIOS_TYPE_CHASSIS, 0, offsetof(struct smbios_chassis, serial), buf, len );
+    if (!ret) return wcsdup( L"0" );
+    return ret;
+}
+
 static enum fill_status fill_systemenclosure( struct table *table, const struct expr *cond )
 {
     struct record_systemenclosure *rec;
@@ -4437,6 +4677,7 @@ static enum fill_status fill_systemenclosure( struct table *table, const struct 
     rec->lockpresent  = get_systemenclosure_lockpresent( buf, len );
     rec->manufacturer = get_systemenclosure_manufacturer( buf, len );
     rec->name         = L"System Enclosure";
+    rec->serial_number = get_systemenclosure_serialnumber( buf, len );
     rec->tag          = L"System Enclosure 0";
     if (!match_row( table, row, cond, &status )) free_row_values( table, row );
     else row++;
@@ -4460,58 +4701,116 @@ struct display_adapter
     WCHAR *driver_date;
     WCHAR *driver_desc;
     WCHAR *driver_version;
+    WCHAR *pnpdevice_id;
     WCHAR *dac_type;
     DWORD  memory_size;
 };
 
-static struct display_adapter *get_display_adapters( UINT *count )
+static WCHAR *get_string_devprop( HDEVINFO set, SP_DEVINFO_DATA *dev_info, const DEVPROPKEY *key )
 {
-    DWORD nb_allocated = 2, i = 0, idx_class = 0;
-    HKEY key_class, key_instance;
-    struct display_adapter *ret, *tmp;
-    WCHAR instance[5];
+    DEVPROPTYPE type;
+    DWORD size;
+    WCHAR *str;
 
-    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE,
-                       L"System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
-                       0, KEY_ENUMERATE_SUB_KEYS, &key_class )) return NULL;
-
-    if (!(ret = malloc( nb_allocated * sizeof(*ret) )))
+    if (SetupDiGetDevicePropertyW( set, dev_info, key, &type, NULL, 0, &size, 0 ) || GetLastError() != ERROR_INSUFFICIENT_BUFFER) return NULL;
+    if (type != DEVPROP_TYPE_STRING && type != DEVPROP_TYPE_STRING_LIST) return NULL;
+    if (!(str = malloc( size ))) return NULL;
+    if (!SetupDiGetDevicePropertyW( set, dev_info, key, &type, (BYTE *)str, size, NULL, 0 ))
     {
-        RegCloseKey( key_class );
+        free(str);
         return NULL;
     }
 
-    while (RegEnumKeyW( key_class, idx_class++, instance, ARRAY_SIZE(instance) ) != ERROR_NO_MORE_ITEMS)
+    return str;
+}
+
+static struct display_adapter *get_display_adapters( UINT *count )
+{
+    static const WCHAR *class_prefix = L"System\\CurrentControlSet\\Control\\Class\\";
+    DWORD nb_allocated = 2, i = 0, idx_devinfo = 0;
+    struct display_adapter *ret, *tmp;
+    HDEVINFO devs;
+    SP_DEVINFO_DATA dev_info = { .cbSize = sizeof(SP_DEVINFO_DATA) };
+
+    if (!(ret = malloc( nb_allocated * sizeof(*ret) ))) return NULL;
+
+    if ((devs = SetupDiGetClassDevsW( &GUID_DEVCLASS_DISPLAY, NULL, NULL, DIGCF_PRESENT )) == INVALID_HANDLE_VALUE)
     {
-        if (!RegOpenKeyExW( key_class, instance, 0, KEY_READ, &key_instance ))
+        free( ret );
+        return NULL;
+    }
+
+    while (SetupDiEnumDeviceInfo( devs, idx_devinfo++, &dev_info ))
+    {
+        WCHAR *driver, *instance_id;
+        UINT key_len;
+        WCHAR *key_path;
+        HKEY key_instance;
+        DWORD size;
+
+        SetupDiGetDeviceInstanceIdW( devs, &dev_info, NULL, 0, &size );
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) continue;
+        if (!(instance_id = malloc( size * sizeof(*instance_id) ))) continue;
+        if (!SetupDiGetDeviceInstanceIdW( devs, &dev_info, instance_id, size, NULL ))
         {
-            ret[i].driver_date = get_reg_value( key_instance, L"DriverDate" );
-            ret[i].driver_desc = get_reg_value( key_instance, L"DriverDesc" );
-            ret[i].driver_version = get_reg_value( key_instance, L"DriverVersion" );
-            ret[i].dac_type = get_reg_value( key_instance, L"HardwareInformation.DacType" );
-            ret[i].memory_size = get_reg_value_dword( key_instance, L"HardwareInformation.MemorySize" );
-            if (++i >= nb_allocated)
-            {
-                nb_allocated *= 2;
-                if ((tmp = realloc( ret, nb_allocated * sizeof(*ret) ))) ret = tmp;
-                else
-                {
-                    while (--i)
-                    {
-                        free( ret[i].driver_date );
-                        free( ret[i].driver_desc );
-                        free( ret[i].driver_version );
-                        free( ret[i].dac_type );
-                    }
-                    goto done;
-                }
-            }
-            RegCloseKey( key_instance );
+            free( instance_id );
+            continue;
         }
+        if (!(driver = get_string_devprop( devs, &dev_info, &DEVPKEY_Device_Driver )))
+        {
+            free( instance_id );
+            continue;
+        }
+
+        key_len = wcslen( class_prefix ) + wcslen( driver ) + 1;
+        if (!(key_path = calloc( sizeof(WCHAR), key_len )))
+        {
+            free( driver );
+            free( instance_id );
+            continue;
+        }
+
+        swprintf( key_path, key_len, L"%s%s", class_prefix, driver );
+        free( driver );
+
+        if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, key_path, 0, KEY_QUERY_VALUE, &key_instance ))
+        {
+            free( instance_id );
+            free( key_path );
+            continue;
+        }
+
+        free( key_path );
+
+        ret[i].driver_date = get_reg_value( key_instance, L"DriverDate" );
+        ret[i].driver_desc = get_reg_value( key_instance, L"DriverDesc" );
+        ret[i].driver_version = get_reg_value( key_instance, L"DriverVersion" );
+        ret[i].pnpdevice_id = instance_id;
+        ret[i].dac_type = get_reg_value( key_instance, L"HardwareInformation.DacType" );
+        ret[i].memory_size = get_reg_value_dword( key_instance, L"HardwareInformation.MemorySize" );
+        if (++i >= nb_allocated)
+        {
+            nb_allocated *= 2;
+            if ((tmp = realloc( ret, nb_allocated * sizeof(*ret) ))) ret = tmp;
+            else
+            {
+                while (i--)
+                {
+                    free( ret[i].driver_date );
+                    free( ret[i].driver_desc );
+                    free( ret[i].driver_version );
+                    free( ret[i].pnpdevice_id );
+                    free( ret[i].dac_type );
+                }
+                RegCloseKey( key_instance );
+                goto done;
+            }
+        }
+        RegCloseKey( key_instance );
     }
 
 done:
-    RegCloseKey( key_class );
+    SetupDiDestroyDeviceInfoList( devs );
     if (!i)
     {
         free( ret );
@@ -4533,18 +4832,6 @@ static DWORD get_adapter_vendor_id( const WCHAR *desc )
     if (wcsstr( desc, L"NVIDIA" )) return HW_VENDOR_NVIDIA;
     if (wcsstr( desc, L"Intel" )) return HW_VENDOR_INTEL;
     return HW_VENDOR_WINE;
-}
-
-static WCHAR *get_videocontroller_pnpdeviceid( const WCHAR *desc )
-{
-    static const WCHAR fmtW[] = L"PCI\\VEN_%04X&DEV_0000&SUBSYS_00000000&REV_00\\0&DEADBEEF&0&DEAD";
-    DWORD vendor_id = get_adapter_vendor_id( desc );
-    UINT len = ARRAY_SIZE(fmtW);
-    WCHAR *ret;
-
-    if (!(ret = malloc( len * sizeof(WCHAR) ))) return NULL;
-    swprintf( ret, len, fmtW, vendor_id );
-    return ret;
 }
 
 static const WCHAR *get_videocontroller_installeddriver( const WCHAR *desc )
@@ -4604,7 +4891,7 @@ static enum fill_status fill_videocontroller( struct table *table, const struct 
         rec->driverversion         = adapters[i].driver_version;
         rec->installeddriver       = get_videocontroller_installeddriver( adapters[i].driver_desc );
         rec->name                  = wcsdup( rec->caption );
-        rec->pnpdevice_id          = get_videocontroller_pnpdeviceid( adapters[i].driver_desc );
+        rec->pnpdevice_id          = adapters[i].pnpdevice_id;
         rec->status                = L"OK";
         rec->videoarchitecture     = 2; /* Unknown */
         rec->videomemorytype       = 2; /* Unknown */
@@ -4733,6 +5020,7 @@ static struct table cimv2_builtin_classes[] =
     { L"Win32_DiskPartition", C(col_diskpartition), 0, 0, NULL, fill_diskpartition },
     { L"Win32_DisplayControllerConfiguration", C(col_displaycontrollerconfig), 0, 0, NULL, fill_displaycontrollerconfig },
     { L"Win32_IP4RouteTable", C(col_ip4routetable), 0, 0, NULL, fill_ip4routetable },
+    { L"Win32_LocalTime", C(col_localtime), 0, 0, NULL, fill_localtime },
     { L"Win32_LogicalDisk", C(col_logicaldisk), 0, 0, NULL, fill_logicaldisk },
     { L"Win32_LogicalDiskToPartition", C(col_logicaldisktopartition), 0, 0, NULL, fill_logicaldisktopartition },
     { L"Win32_NetworkAdapter", C(col_networkadapter), 0, 0, NULL, fill_networkadapter },
@@ -4760,6 +5048,84 @@ static struct table wmi_builtin_classes[] =
 {
     { L"MSSMBios_RawSMBiosTables", C(col_rawsmbiostables), 0, 0, NULL, fill_rawbiosdata },
 };
+
+static enum fill_status fill_msft_phys_disk( struct table *table, const struct expr *cond )
+{
+    static UINT16 operational_status[] = { 2 };
+    static struct array operational_status_array =
+    {
+        .elem_size = sizeof(*operational_status),
+        .count = ARRAY_SIZE(operational_status),
+        .ptr = &operational_status,
+    };
+    static UINT16 supported_usages[] = { 1, 2, 3, 4, 5 };
+    static struct array supported_usages_array =
+    {
+        .elem_size = sizeof(*supported_usages),
+        .count = ARRAY_SIZE(supported_usages),
+        .ptr = supported_usages,
+    };
+    WCHAR device_id[10], root[] = L"A:\\";
+    struct record_msft_phys_disk *rec;
+    UINT i, row = 0, offset = 0, index = 0, type;
+    UINT64 size;
+    DWORD drives = GetLogicalDrives();
+    enum fill_status status = FILL_STATUS_UNFILTERED;
+
+    if (!resize_table( table, 2, sizeof(*rec) )) return FILL_STATUS_FAILED;
+
+    for (i = 0; i < 26; i++)
+    {
+        if (drives & (1 << i))
+        {
+            root[0] = 'A' + i;
+            type = GetDriveTypeW( root );
+            if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) continue;
+
+            if (!resize_table( table, row + 1, sizeof(*rec) )) return FILL_STATUS_FAILED;
+
+            get_freespace( root, &size );
+            rec = (struct record_msft_phys_disk *)(table->data + offset);
+            rec->allocated_size         = size;
+            rec->bus_type               = type == DRIVE_FIXED ? 17 /* NVME */: 1 /* USB */;
+            rec->can_pool               = -1;
+            swprintf( device_id, ARRAY_SIZE( device_id ), L"%d", index );
+            rec->device_id              = wcsdup( device_id );
+            rec->firmware_version       = L"1234";
+            rec->friendly_name          = L"Wine disk";
+            rec->health_status          = 0; /* Healthy */
+            rec->logical_sector_size    = 512;
+            rec->media_type             = 4; /* SSD */
+            rec->model                  = wcsdup( L"Wine disk" );
+            rec->operational_status     = dup_array( &operational_status_array );
+            rec->physical_location      = L"Integrated : Bus 0 : Device 0 : Function 0 : Adapter 0 : Port 0";
+            rec->physical_sector_size   = 4096;
+            rec->serial_number          = get_diskdrive_serialnumber( root[0] );
+            rec->size                   = size;
+            rec->supported_usages       = dup_array( &supported_usages_array );
+            rec->unique_id              = wcsdup( rec->serial_number );
+            rec->unique_id_format       = 0; /* Vendor specific */
+            rec->usage                  = 1; /* Auto select */
+            ++index;
+            if (!match_row( table, row, cond, &status ))
+            {
+                free_row_values( table, row );
+                continue;
+            }
+            offset += sizeof(*rec);
+            row++;
+        }
+    }
+    TRACE("created %u rows\n", row);
+    table->num_rows = row;
+    return status;
+}
+
+static struct table win_storage_builtin_classes[] =
+{
+    { L"MSFT_PhysicalDisk", C(col_msft_phys_disk), 0, 0, NULL, fill_msft_phys_disk },
+};
+
 #undef C
 #undef D
 
@@ -4772,7 +5138,8 @@ static const struct
 builtin_namespaces[WBEMPROX_NAMESPACE_LAST] =
 {
     {L"cimv2", cimv2_builtin_classes, ARRAY_SIZE(cimv2_builtin_classes)},
-    {L"Microsoft\\Windows\\Storage", NULL, 0},
+    {L"Microsoft\\Windows\\Storage", win_storage_builtin_classes, ARRAY_SIZE(win_storage_builtin_classes)},
+    {L"SecurityCenter2", NULL, 0},
     {L"StandardCimv2", NULL, 0},
     {L"wmi", wmi_builtin_classes, ARRAY_SIZE(wmi_builtin_classes)},
 };

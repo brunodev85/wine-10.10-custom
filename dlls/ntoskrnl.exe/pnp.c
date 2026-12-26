@@ -27,12 +27,12 @@
 #include "cfgmgr32.h"
 #include "dbt.h"
 #include "wine/exception.h"
-#include "wine/heap.h"
 
 #include "plugplay.h"
 
 #include "initguid.h"
 DEFINE_GUID(GUID_NULL,0,0,0,0,0,0,0,0,0,0,0);
+#include "devpkey.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(plugplay);
 
@@ -95,6 +95,32 @@ static NTSTATUS get_device_id( DEVICE_OBJECT *device, BUS_QUERY_ID_TYPE type, WC
     return irp_status.Status;
 }
 
+static NTSTATUS get_device_text( DEVICE_OBJECT *device, DEVICE_TEXT_TYPE type, WCHAR **text )
+{
+    IO_STACK_LOCATION *irpsp;
+    IO_STATUS_BLOCK irp_status;
+    KEVENT event;
+    IRP *irp;
+
+    device = IoGetAttachedDevice( device );
+
+    KeInitializeEvent( &event, NotificationEvent, FALSE );
+    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, device, NULL, 0, NULL, &event, &irp_status )))
+        return STATUS_NO_MEMORY;
+
+    irpsp = IoGetNextIrpStackLocation( irp );
+    irpsp->MinorFunction = IRP_MN_QUERY_DEVICE_TEXT;
+    irpsp->Parameters.QueryDeviceText.DeviceTextType = type;
+    irpsp->Parameters.QueryDeviceText.LocaleId = 0;
+
+    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    if (IoCallDriver( device, irp ) == STATUS_PENDING)
+        KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
+
+    *text = (WCHAR *)irp_status.Information;
+    return irp_status.Status;
+}
+
 static NTSTATUS send_pnp_irp( DEVICE_OBJECT *device, UCHAR minor )
 {
     IO_STACK_LOCATION *irpsp;
@@ -123,29 +149,43 @@ static NTSTATUS send_pnp_irp( DEVICE_OBJECT *device, UCHAR minor )
 
 static NTSTATUS get_device_instance_id( DEVICE_OBJECT *device, WCHAR *buffer )
 {
-    static const WCHAR backslashW[] = {'\\',0};
+    struct wine_device *pdo_dev;
     NTSTATUS status;
     WCHAR *id;
 
-    if ((status = get_device_id( device, BusQueryDeviceID, &id )))
+    while (device->DeviceObjectExtension->AttachedTo)
+        device = device->DeviceObjectExtension->AttachedTo;
+
+    if (!(device->Flags & DO_BUS_ENUMERATED_DEVICE))
     {
-        ERR("Failed to get device ID, status %#lx.\n", status);
-        return status;
+        ERR( "Lowest device in stack is not a PDO.\n" );
+        return STATUS_INVALID_DEVICE_REQUEST;
     }
 
-    lstrcpyW( buffer, id );
-    ExFreePool( id );
-
-    if ((status = get_device_id( device, BusQueryInstanceID, &id )))
+    pdo_dev = CONTAINING_RECORD(device, struct wine_device, device_obj);
+    if (!wcslen( pdo_dev->device_instance_id ))
     {
-        ERR("Failed to get instance ID, status %#lx.\n", status);
-        return status;
+        if ((status = get_device_id( device, BusQueryDeviceID, &id )))
+        {
+            ERR("Failed to get device ID, status %#lx.\n", status);
+            return status;
+        }
+
+        wcscpy( pdo_dev->device_instance_id, id );
+        wcscat( pdo_dev->device_instance_id, L"\\" );
+        ExFreePool( id );
+
+        if ((status = get_device_id( device, BusQueryInstanceID, &id )))
+        {
+            ERR("Failed to get instance ID, status %#lx.\n", status);
+            pdo_dev->device_instance_id[0] = 0;
+            return status;
+        }
+        wcscat( pdo_dev->device_instance_id, id );
+        ExFreePool( id );
     }
 
-    lstrcatW( buffer, backslashW );
-    lstrcatW( buffer, id );
-    ExFreePool( id );
-
+    wcscpy( buffer, pdo_dev->device_instance_id );
     TRACE("Returning ID %s.\n", debugstr_w(buffer));
 
     return STATUS_SUCCESS;
@@ -183,7 +223,6 @@ static NTSTATUS get_device_caps( DEVICE_OBJECT *device, DEVICE_CAPABILITIES *cap
 
 static void load_function_driver( DEVICE_OBJECT *device, HDEVINFO set, SP_DEVINFO_DATA *sp_device )
 {
-    static const WCHAR driverW[] = {'\\','D','r','i','v','e','r','\\',0};
     WCHAR buffer[MAX_SERVICE_NAME + ARRAY_SIZE(servicesW)];
     WCHAR driver[MAX_SERVICE_NAME] = {0};
     DRIVER_OBJECT *driver_obj;
@@ -207,8 +246,7 @@ static void load_function_driver( DEVICE_OBJECT *device, HDEVINFO set, SP_DEVINF
         return;
     }
 
-    lstrcpyW( buffer, driverW );
-    lstrcatW( buffer, driver );
+    swprintf( buffer, ARRAY_SIZE(buffer), L"\\Driver\\%s", driver );
     RtlInitUnicodeString( &string, buffer );
     if (ObReferenceObjectByName( &string, OBJ_CASE_INSENSITIVE, NULL,
                                  0, NULL, KernelMode, NULL, (void **)&driver_obj ) != STATUS_SUCCESS)
@@ -306,32 +344,264 @@ static BOOL install_device_driver( DEVICE_OBJECT *device, HDEVINFO set, SP_DEVIN
     return TRUE;
 }
 
+static void create_dyn_data_key( DEVICE_OBJECT *device )
+{
+    struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
+    WCHAR device_instance_id[MAX_DEVICE_ID_LEN];
+    static unsigned int counter;
+    WCHAR key_path[29];
+    DWORD disposition;
+    DWORD problem = 0;
+    LSTATUS ret;
+    HKEY key;
+
+    if (get_device_instance_id( device, device_instance_id ))
+        return;
+
+    for (;;)
+    {
+        swprintf( key_path, ARRAY_SIZE(key_path), L"Config Manager\\Enum\\%08x", counter++ );
+
+        if ((ret = RegCreateKeyExW( HKEY_DYN_DATA, key_path, 0, NULL,
+                REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &key, &disposition )))
+        {
+            ERR( "Failed to create %s, error %lu.\n", debugstr_w(key_path), GetLastError() );
+            return;
+        }
+
+        if (disposition == REG_CREATED_NEW_KEY)
+        {
+            RegSetValueExW( key, L"HardWareKey", 0, REG_SZ, (BYTE *)device_instance_id,
+                    wcslen( device_instance_id ) * sizeof(WCHAR) );
+            RegSetValueExW( key, L"Problem", 0, REG_DWORD, (BYTE *)&problem, sizeof(problem) );
+            wine_device->dyn_data_key = key;
+            break;
+        }
+
+        RegCloseKey( key );
+    }
+}
+
 /* Load the function driver for a newly created PDO, if one is present, and
  * send IRPs to start the device. */
 static void start_device( DEVICE_OBJECT *device, HDEVINFO set, SP_DEVINFO_DATA *sp_device )
 {
+    FILETIME first_install_date;
+    DEVPROPTYPE type;
+
+    if (!SetupDiGetDevicePropertyW( set, sp_device, &DEVPKEY_Device_FirstInstallDate, &type,
+                (BYTE *)&first_install_date, sizeof(first_install_date), NULL, 0 ) && (GetLastError() == ERROR_NOT_FOUND))
+    {
+        GetSystemTimeAsFileTime( &first_install_date );
+        if (!SetupDiSetDevicePropertyW( set, sp_device, &DEVPKEY_Device_FirstInstallDate, DEVPROP_TYPE_FILETIME,
+                    (BYTE *)&first_install_date, sizeof(first_install_date), 0 ))
+            ERR( "Failed to set install date, error %#lx.\n", GetLastError() );
+    }
+
     load_function_driver( device, set, sp_device );
     if (device->DriverObject)
         send_pnp_irp( device, IRP_MN_START_DEVICE );
+
+    create_dyn_data_key( device );
 }
 
-static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set )
+static unsigned int hash_wchar_path( const WCHAR *id_path )
 {
-    static const WCHAR infpathW[] = {'I','n','f','P','a','t','h',0};
+    /* FNV-1 hash */
+    unsigned int ret = 2166136261u;
+    while (*id_path) ret = (ret * 16777619) ^ *id_path++;
+    return ret;
+}
 
+static HKEY get_device_registry_key( const WCHAR *device_instance_id )
+{
+    WCHAR path[MAX_PATH];
+    LSTATUS ret;
+    HKEY hkey;
+
+    swprintf( path, ARRAY_SIZE(path), L"System\\CurrentControlSet\\Enum\\%s", device_instance_id );
+    if ((ret = RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_ALL_ACCESS, &hkey )))
+        ERR( "Failed to open device instance %s registry key, ret %#lx.\n", debugstr_w(device_instance_id), ret );
+
+    return !ret ? hkey : INVALID_HANDLE_VALUE;
+}
+
+static void get_parent_id_prefix( DEVICE_OBJECT *parent, WCHAR *prefix_out )
+{
+    struct wine_device *wine_device = CONTAINING_RECORD(parent, struct wine_device, device_obj);
+    static const WCHAR *enum_key_path = L"System\\CurrentControlSet\\Enum";
+    WCHAR instance_id[MAX_DEVICE_ID_LEN];
+    WCHAR tmp_buf[MAX_PATH] = { 0 };
+    HKEY dev_hkey;
+    LSTATUS ret;
+    DWORD size;
+
+    *prefix_out = 0;
+    get_device_instance_id( parent, instance_id );
+    if ((dev_hkey = get_device_registry_key( instance_id )) == INVALID_HANDLE_VALUE)
+    {
+        ERR( "Failed to open parent device registry key.\n" );
+        return;
+    }
+
+    tmp_buf[0] = 0;
+    size = sizeof(tmp_buf);
+    ret = RegQueryValueExW( dev_hkey, L"ParentIdPrefix", NULL, NULL, (BYTE *)tmp_buf, &size );
+    /* No ParentIdPrefix value, need to create one. */
+    if (ret == ERROR_FILE_NOT_FOUND)
+    {
+        unsigned int hash = hash_wchar_path( instance_id );
+        DWORD next_seq_val = 0;
+        HKEY enum_hkey;
+
+        ret = RegOpenKeyExW( HKEY_LOCAL_MACHINE, enum_key_path, 0, KEY_ALL_ACCESS, &enum_hkey );
+        if (ret)
+        {
+            ERR( "Failed to open enum hkey, ret %#lx.\n", ret );
+            RegCloseKey( dev_hkey );
+            return;
+        }
+
+        swprintf( tmp_buf, ARRAY_SIZE(tmp_buf), L"NextParentID.%lx.%d", hash, wine_device->level );
+        size = sizeof(next_seq_val);
+        ret = RegQueryValueExW( enum_hkey, tmp_buf, NULL, NULL, (BYTE *)&next_seq_val, &size );
+        if (ret && ret != ERROR_FILE_NOT_FOUND)
+            ERR( "Failed to get value %s, ret %#lx.\n", debugstr_w(tmp_buf), ret );
+
+        next_seq_val++;
+        ret = RegSetValueExW( enum_hkey, tmp_buf, 0, REG_DWORD, (const BYTE *)&next_seq_val, sizeof(next_seq_val) );
+        if (ret)
+            ERR( "Failed to set next sequence val hkey, ret %#lx.\n", ret );
+        RegCloseKey( enum_hkey );
+
+        size = swprintf( tmp_buf, ARRAY_SIZE(tmp_buf), L"%lx&%lx&%lx", wine_device->level, hash, next_seq_val - 1 );
+        ret = RegSetValueExW( dev_hkey, L"ParentIdPrefix", 0, REG_SZ, (const BYTE *)&tmp_buf, (size + 1) * sizeof(WCHAR) );
+        if (ret)
+            ERR( "Failed to set parent ID prefix val hkey, ret %#lx.\n", ret );
+    }
+    else if (ret != STATUS_SUCCESS)
+    {
+        ERR( "Failed to get ParentIdPrefix, ret %#lx.\n", ret );
+    }
+
+    wcscpy( prefix_out, tmp_buf );
+    RegCloseKey( dev_hkey );
+}
+
+static INT32 cm_devcaps_from_device_capabalities(DEVICE_CAPABILITIES *caps)
+{
+    INT32 ret_val = 0;
+
+    if (caps->LockSupported)
+        ret_val |= CM_DEVCAP_LOCKSUPPORTED;
+    if (caps->EjectSupported)
+        ret_val |= CM_DEVCAP_EJECTSUPPORTED;
+    if (caps->Removable)
+        ret_val |= CM_DEVCAP_REMOVABLE;
+    if (caps->DockDevice)
+        ret_val |= CM_DEVCAP_DOCKDEVICE;
+    if (caps->UniqueID)
+        ret_val |= CM_DEVCAP_UNIQUEID;
+    if (caps->SilentInstall)
+        ret_val |= CM_DEVCAP_SILENTINSTALL;
+    if (caps->RawDeviceOK)
+        ret_val |= CM_DEVCAP_RAWDEVICEOK;
+    if (caps->SurpriseRemovalOK)
+        ret_val |= CM_DEVCAP_SURPRISEREMOVALOK;
+    if (caps->HardwareDisabled)
+        ret_val |= CM_DEVCAP_HARDWAREDISABLED;
+    if (caps->NonDynamic)
+        ret_val |= CM_DEVCAP_NONDYNAMIC;
+    if (caps->SecureDevice)
+        ret_val |= CM_DEVCAP_SECUREDEVICE;
+
+    return ret_val;
+}
+
+static BOOL create_or_open_setupapi_device_info(HDEVINFO set, const WCHAR *device_instance_id, SP_DEVINFO_DATA *sp_device)
+{
+    HKEY key;
+    BOOL ret;
+
+    if ((ret = SetupDiCreateDeviceInfoW( set, device_instance_id, &GUID_NULL, NULL, NULL, 0, sp_device ))
+            || (ret = SetupDiOpenDeviceInfoW( set, device_instance_id, NULL, 0, sp_device ))
+            || GetLastError() != ERROR_NO_SUCH_DEVINST)
+         return ret;
+
+    if ((key = get_device_registry_key( device_instance_id )) == INVALID_HANDLE_VALUE)
+        return FALSE;
+
+    /*
+     * It's possible there's a half-created device info key in the registry
+     * causing both creating and opening to fail, delete it and try opening
+     * again.
+     */
+    if (!RegDeleteValueW( key, L"Phantom" ))
+        WARN("Found a preexisting device key for %s with a phantom key value, deleting.\n", debugstr_w(device_instance_id));
+    RegCloseKey( key );
+    return SetupDiOpenDeviceInfoW( set, device_instance_id, NULL, 0, sp_device );
+}
+
+static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set, DEVICE_OBJECT *parent_device )
+{
+    struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
+    WCHAR container_id_str[MAX_GUID_STRING_LEN] = { 0 };
     SP_DEVINFO_DATA sp_device = {sizeof(sp_device)};
     WCHAR device_instance_id[MAX_DEVICE_ID_LEN];
+    WCHAR parent_id[MAX_DEVICE_ID_LEN];
+    INT32 cm_devcaps, cm_devcaps_prev;
     DEVICE_CAPABILITIES caps;
     BOOL need_driver = TRUE;
     NTSTATUS status;
     HKEY key;
     WCHAR *id;
 
-    if (get_device_instance_id( device, device_instance_id ))
-        return;
+    while (parent_device->DeviceObjectExtension->AttachedTo)
+        parent_device = parent_device->DeviceObjectExtension->AttachedTo;
 
-    if (!SetupDiCreateDeviceInfoW( set, device_instance_id, &GUID_NULL, NULL, NULL, 0, &sp_device )
-            && !SetupDiOpenDeviceInfoW( set, device_instance_id, NULL, 0, &sp_device ))
+    if (!(parent_device->Flags & DO_BUS_ENUMERATED_DEVICE))
+        ERR( "Lowest device in stack is not a PDO.\n" );
+
+    device->Flags |= DO_BUS_ENUMERATED_DEVICE;
+    if ((status = get_device_id( device, BusQueryDeviceID, &id )))
+    {
+        ERR( "Failed to get device ID, status %#lx.\n", status );
+        return;
+    }
+
+    wcscpy( device_instance_id, id );
+    ExFreePool( id );
+
+    if ((status = get_device_caps( device, &caps )))
+    {
+        ERR( "Failed to get caps for device %s, status %#lx.\n", debugstr_w(device_instance_id), status );
+        return;
+    }
+
+    if ((status = get_device_id( device, BusQueryInstanceID, &id )))
+    {
+        ERR( "Failed to get device instance ID, status %#lx.\n", status );
+        return;
+    }
+
+    wcscat( device_instance_id, L"\\" );
+    if (!caps.UniqueID)
+    {
+        WCHAR parent_id_prefix[MAX_DEVICE_ID_LEN];
+
+        get_parent_id_prefix( parent_device, parent_id_prefix );
+        if (parent_id_prefix[0])
+        {
+            wcscat( device_instance_id, parent_id_prefix );
+            wcscat( device_instance_id, L"&" );
+        }
+    }
+
+    wcscat( device_instance_id, id );
+    ExFreePool( id );
+
+    wcscpy( wine_device->device_instance_id, device_instance_id );
+    if (!create_or_open_setupapi_device_info( set, device_instance_id, &sp_device ))
     {
         ERR("Failed to create or open device %s, error %#lx.\n", debugstr_w(device_instance_id), GetLastError());
         return;
@@ -344,23 +614,69 @@ static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set )
     key = SetupDiOpenDevRegKey( set, &sp_device, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ );
     if (key != INVALID_HANDLE_VALUE)
     {
-        if (!RegQueryValueExW( key, infpathW, NULL, NULL, NULL, NULL ))
+        if (!RegQueryValueExW( key, L"InfPath", NULL, NULL, NULL, NULL ))
             need_driver = FALSE;
         RegCloseKey( key );
     }
 
-    if ((status = get_device_caps( device, &caps )))
-    {
-        ERR("Failed to get caps for device %s, status %#lx.\n", debugstr_w(device_instance_id), status);
-        return;
-    }
+    if (!SetupDiGetDeviceRegistryPropertyW( set, &sp_device, SPDRP_CAPABILITIES, NULL, (BYTE *)&cm_devcaps_prev,
+            sizeof(cm_devcaps_prev), NULL ))
+        cm_devcaps_prev = 0;
 
+    cm_devcaps = cm_devcaps_from_device_capabalities(&caps);
+    SetupDiSetDeviceRegistryPropertyW( set, &sp_device, SPDRP_CAPABILITIES, (BYTE *)&cm_devcaps, sizeof(cm_devcaps) );
     if (!get_device_id(device, BusQueryContainerID, &id) && id)
     {
         SetupDiSetDeviceRegistryPropertyW( set, &sp_device, SPDRP_BASE_CONTAINERID, (BYTE *)id,
             (lstrlenW( id ) + 1) * sizeof(WCHAR) );
         ExFreePool( id );
     }
+    else
+    {
+        if (!caps.Removable)
+        {
+            NTSTATUS ret;
+            ULONG needed;
+
+            if ((ret = IoGetDeviceProperty( parent_device, DevicePropertyContainerID,
+                                sizeof(container_id_str), container_id_str, &needed )))
+                ERR( "Failed to get parent container ID, status %#lx.\n", ret );
+        }
+        else
+        {
+            /*
+             * If there isn't a preexisting container ID value, or the device
+             * _was_ removable but now is not, generate a container ID for
+             * this device.
+             */
+            if (!SetupDiGetDeviceRegistryPropertyW( set, &sp_device, SPDRP_BASE_CONTAINERID, NULL,
+                            (BYTE *)container_id_str, sizeof(container_id_str), NULL )
+                    || !(cm_devcaps_prev & CM_DEVCAP_REMOVABLE))
+            {
+                UUID uuid;
+
+                UuidCreateSequential(&uuid);
+                swprintf( container_id_str, ARRAY_SIZE(container_id_str), L"{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+                        uuid.Data1, uuid.Data2, uuid.Data3, uuid.Data4[0], uuid.Data4[1], uuid.Data4[2], uuid.Data4[3],
+                        uuid.Data4[4], uuid.Data4[5], uuid.Data4[6], uuid.Data4[7]);
+            }
+        }
+        if (container_id_str[0])
+            SetupDiSetDeviceRegistryPropertyW( set, &sp_device, SPDRP_BASE_CONTAINERID, (BYTE *)container_id_str,
+                (wcslen( container_id_str ) + 1) * sizeof(WCHAR) );
+    }
+
+    if (!get_device_text(device, DeviceTextDescription, &id) && id)
+    {
+        if (!SetupDiSetDevicePropertyW( set, &sp_device, &DEVPKEY_Device_BusReportedDeviceDesc, DEVPROP_TYPE_STRING,
+                    (BYTE *)id, (lstrlenW( id ) + 1) * sizeof(WCHAR), 0 ))
+            WARN("Failed to set bus reported device desc property.\n");
+        ExFreePool( id );
+    }
+
+    if (!get_device_instance_id( parent_device, parent_id ))
+        SetupDiSetDevicePropertyW( set, &sp_device, &DEVPKEY_Device_Parent, DEVPROP_TYPE_STRING,
+                (BYTE *)parent_id, (wcslen( parent_id ) + 1) * sizeof(WCHAR), 0 );
 
     if (need_driver && !install_device_driver( device, set, &sp_device ) && !caps.RawDeviceOK)
     {
@@ -368,6 +684,7 @@ static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set )
         return;
     }
 
+    wine_device->level = CONTAINING_RECORD(parent_device, struct wine_device, device_obj)->level + 1;
     start_device( device, set, &sp_device );
 }
 
@@ -389,6 +706,15 @@ static void send_remove_device_irp( DEVICE_OBJECT *device, UCHAR code )
 
 static void remove_device( DEVICE_OBJECT *device )
 {
+    struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
+
+    if (wine_device->dyn_data_key)
+    {
+        RegDeleteKeyW( wine_device->dyn_data_key, L"" );
+        RegCloseKey( wine_device->dyn_data_key );
+        wine_device->dyn_data_key = 0;
+    }
+
     send_remove_device_irp( device, IRP_MN_SURPRISE_REMOVAL );
     send_remove_device_irp( device, IRP_MN_REMOVE_DEVICE );
 }
@@ -408,12 +734,16 @@ static void handle_bus_relations( DEVICE_OBJECT *parent )
 {
     struct wine_device *wine_parent = CONTAINING_RECORD(parent, struct wine_device, device_obj);
     SP_DEVINFO_DATA sp_device = {sizeof(sp_device)};
+    SP_DEVINFO_DATA parent_sp = {sizeof(parent_sp)};
+    WCHAR parent_id[MAX_DEVICE_ID_LEN];
+    WCHAR (*child_ids)[MAX_DEVICE_ID_LEN] = NULL;
     DEVICE_RELATIONS *relations;
     IO_STATUS_BLOCK irp_status;
     IO_STACK_LOCATION *irpsp;
     HDEVINFO set;
     KEVENT event;
     IRP *irp;
+    DWORD count = 0;
     ULONG i;
 
     TRACE( "(%p)\n", parent );
@@ -454,7 +784,7 @@ static void handle_bus_relations( DEVICE_OBJECT *parent )
         if (!wine_parent->children || !device_in_list( wine_parent->children, child ))
         {
             TRACE("Adding new device %p.\n", child);
-            enumerate_new_device( child, set );
+            enumerate_new_device( child, set, parent );
         }
     }
 
@@ -475,6 +805,65 @@ static void handle_bus_relations( DEVICE_OBJECT *parent )
 
     ExFreePool( wine_parent->children );
     wine_parent->children = relations;
+
+    count = relations->Count;
+    child_ids = malloc( count * sizeof(*child_ids) );
+
+    for (i = 0; i < count; ++i)
+        get_device_instance_id( relations->Objects[i], child_ids[i] );
+
+    if (count && !get_device_instance_id( parent, parent_id )
+            && SetupDiOpenDeviceInfoW( set, parent_id, NULL, 0, &parent_sp ))
+    {
+        DWORD multi_len = 1;
+        WCHAR *children_multi, *p;
+
+        for (i = 0; i < count; ++i)
+            multi_len += wcslen( child_ids[i] ) + 1;
+
+        children_multi = malloc( multi_len * sizeof(WCHAR) );
+        p = children_multi;
+        for (i = 0; i < count; ++i)
+        {
+            wcscpy( p, child_ids[i] );
+            p += wcslen( child_ids[i] ) + 1;
+        }
+        *p = 0;
+        SetupDiSetDevicePropertyW( set, &parent_sp, &DEVPKEY_Device_Children,
+                DEVPROP_TYPE_STRING_LIST, (BYTE *)children_multi,
+                multi_len * sizeof(WCHAR), 0 );
+        free( children_multi );
+    }
+
+    for (i = 0; i < count; ++i)
+    {
+        SP_DEVINFO_DATA child_sp = {sizeof(child_sp)};
+        if (SetupDiOpenDeviceInfoW( set, child_ids[i], NULL, 0, &child_sp ))
+        {
+            DWORD sib_len = 1, j;
+            WCHAR *siblings_multi, *p;
+
+            for (j = 0; j < count; ++j)
+                if (j != i) sib_len += wcslen( child_ids[j] ) + 1;
+
+            siblings_multi = malloc( sib_len * sizeof(WCHAR) );
+            p = siblings_multi;
+            for (j = 0; j < count; ++j)
+            {
+                if (j != i)
+                {
+                    wcscpy( p, child_ids[j] );
+                    p += wcslen( child_ids[j] ) + 1;
+                }
+            }
+            *p = 0;
+            SetupDiSetDevicePropertyW( set, &child_sp, &DEVPKEY_Device_Siblings,
+                    DEVPROP_TYPE_STRING_LIST, (BYTE *)siblings_multi,
+                    sib_len * sizeof(WCHAR), 0 );
+            free( siblings_multi );
+        }
+    }
+    free( child_ids );
 
     SetupDiDestroyDeviceInfoList( set );
 }
@@ -518,6 +907,9 @@ NTSTATUS WINAPI IoGetDevicePropertyData( DEVICE_OBJECT *device, const DEVPROPKEY
     TRACE( "device %p, property_key %s, lcid %#lx, flags %#lx, size %lu, data %p, required_size %p, property_type %p\n",
            device, debugstr_propkey( property_key ), lcid, flags, size, data, required_size,
            property_type );
+
+    if (!(device->Flags & DO_BUS_ENUMERATED_DEVICE))
+        ERR( "Passed in non-PDO device, this would crash on native.\n" );
 
     if (lcid == LOCALE_SYSTEM_DEFAULT || lcid == LOCALE_USER_DEFAULT) return STATUS_INVALID_PARAMETER;
     if (lcid != LOCALE_NEUTRAL) FIXME( "Only LOCALE_NEUTRAL is supported\n" );
@@ -567,29 +959,40 @@ NTSTATUS WINAPI IoGetDeviceProperty( DEVICE_OBJECT *device, DEVICE_REGISTRY_PROP
     TRACE("device %p, property %u, length %lu, buffer %p, needed %p.\n",
             device, property, length, buffer, needed);
 
+    if (!(device->Flags & DO_BUS_ENUMERATED_DEVICE))
+    {
+        WARN( "Passed in non-PDO device.\n" );
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+
     switch (property)
     {
         case DevicePropertyEnumeratorName:
         {
-            WCHAR *id, *ptr;
+            WCHAR *ptr;
 
-            status = get_device_id( device, BusQueryDeviceID, &id );
+            status = get_device_instance_id( device, device_instance_id );
             if (status != STATUS_SUCCESS)
             {
                 ERR("Failed to get instance ID, status %#lx.\n", status);
-                break;
+                return status;
             }
 
-            ptr = wcschr( id, '\\' );
-            if (ptr) *ptr = 0;
+            if (!(ptr = wcschr( device_instance_id, '\\' )))
+            {
+                ERR( "Instance ID %s has no enumerator separator.\n", debugstr_w(device_instance_id) );
+                return STATUS_UNSUCCESSFUL;
+            }
 
-            *needed = sizeof(WCHAR) * (lstrlenW(id) + 1);
+            *needed = ((ptr - device_instance_id) + 1) * sizeof(WCHAR);
             if (length >= *needed)
-                memcpy( buffer, id, *needed );
+            {
+                memcpy( buffer, device_instance_id, *needed - sizeof(WCHAR) );
+                ((WCHAR *)buffer)[((ptr - device_instance_id) + 1)] = 0;
+            }
             else
                 status = STATUS_BUFFER_TOO_SMALL;
 
-            ExFreePool( id );
             return status;
         }
         case DevicePropertyPhysicalDeviceObjectName:
@@ -672,6 +1075,9 @@ NTSTATUS WINAPI IoGetDeviceProperty( DEVICE_OBJECT *device, DEVICE_REGISTRY_PROP
         case DevicePropertyRemovalPolicy:
             sp_property = SPDRP_REMOVAL_POLICY;
             break;
+        case DevicePropertyContainerID:
+            sp_property = SPDRP_BASE_CONTAINERID;
+            break;
         default:
             FIXME("Unhandled property %u.\n", property);
             return STATUS_NOT_IMPLEMENTED;
@@ -714,28 +1120,28 @@ static NTSTATUS create_device_symlink( DEVICE_OBJECT *device, UNICODE_STRING *sy
     if (ret != STATUS_BUFFER_TOO_SMALL)
         return ret;
 
-    device_name = heap_alloc( len );
+    device_name = malloc( len );
     ret = IoGetDeviceProperty( device, DevicePropertyPhysicalDeviceObjectName, len, device_name, &len );
     if (ret)
     {
-        heap_free( device_name );
+        free( device_name );
         return ret;
     }
 
     RtlInitUnicodeString( &device_nameU, device_name );
     ret = IoCreateSymbolicLink( symlink_name, &device_nameU );
-    heap_free( device_name );
+    free( device_name );
     return ret;
 }
 
 void  __RPC_FAR * __RPC_USER MIDL_user_allocate( SIZE_T len )
 {
-    return heap_alloc( len );
+    return HeapAlloc( GetProcessHeap(), 0, len );
 }
 
 void __RPC_USER MIDL_user_free( void __RPC_FAR *ptr )
 {
-    heap_free( ptr );
+    HeapFree( GetProcessHeap(), 0, ptr );
 }
 
 static LONG WINAPI rpc_filter( EXCEPTION_POINTERS *eptr )
@@ -757,17 +1163,138 @@ static void send_devicechange( const WCHAR *path, DWORD code, void *data, unsign
 }
 
 /***********************************************************************
+ *           IoSetDeviceInterfacePropertyData   (NTOSKRNL.EXE.@)
+ */
+NTSTATUS WINAPI IoSetDeviceInterfacePropertyData( UNICODE_STRING *name, const DEVPROPKEY *key, LCID lcid, ULONG flags,
+                                                  DEVPROPTYPE type, ULONG len, void *buf )
+{
+    SP_DEVICE_INTERFACE_DATA iface_data = {0};
+    WCHAR device_path[MAX_PATH];
+    struct wine_rb_entry *entry;
+    DWORD err = ERROR_SUCCESS;
+    HDEVINFO set;
+
+    TRACE( "name %s, key %s, lcid %#lx, flags %#lx, type %#lx, len %lu, buf %p\n", debugstr_us( name ),
+           debugstr_propkey( key ), lcid, flags, type, len, buf );
+
+    if (lcid != LOCALE_NEUTRAL) FIXME( "only LOCALE_NEUTRAL is supported\n" );
+
+    if (!(entry = wine_rb_get( &device_interfaces, name )))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    swprintf( device_path, ARRAY_SIZE( device_path ), L"\\\\%s", &name->Buffer[2] );
+
+    if ((set = SetupDiCreateDeviceInfoListExW( NULL, NULL, NULL, NULL )) == INVALID_HANDLE_VALUE)
+    {
+        err = GetLastError();
+        ERR( "Failed to create device list, error %lu.\n", err );
+        goto done;
+    }
+    iface_data.cbSize = sizeof( iface_data );
+    if (!SetupDiOpenDeviceInterfaceW( set, device_path, 0, &iface_data ))
+    {
+        err = GetLastError();
+        ERR( "Failed to open device interface, error %lu.\n", err );
+        goto done;
+    }
+    if (!SetupDiSetDeviceInterfacePropertyW( set, &iface_data, key, buf ? type : DEVPROP_TYPE_EMPTY, (BYTE *)buf, len, 0 ))
+        err = GetLastError();
+
+done:
+    if (set != INVALID_HANDLE_VALUE)
+    {
+        SetupDiDeleteDeviceInterfaceData( set, &iface_data );
+        SetupDiDestroyDeviceInfoList( set );
+    }
+    switch (err)
+    {
+    case ERROR_SUCCESS:
+        return STATUS_SUCCESS;
+    case ERROR_INVALID_PARAMETER:
+    case ERROR_INVALID_DATA:
+    case ERROR_INVALID_FLAGS:
+        return STATUS_INVALID_PARAMETER;
+    case ERROR_NOT_ENOUGH_MEMORY:
+        return STATUS_NO_MEMORY;
+    case ERROR_NO_SUCH_DEVICE_INTERFACE:
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    case ERROR_INSUFFICIENT_BUFFER:
+        return STATUS_BUFFER_TOO_SMALL;
+    case ERROR_INVALID_ACCESS:
+        return STATUS_ACCESS_DENIED;
+    default:
+        FIXME( "Unhandled error: %lu\n", err );
+        return STATUS_INTERNAL_ERROR;
+    }
+}
+
+/***********************************************************************
+ *           IoGetDeviceInterfacePropertyData   (NTOSKRNL.EXE.@)
+ */
+NTSTATUS WINAPI IoGetDeviceInterfacePropertyData( UNICODE_STRING *name, const DEVPROPKEY *key, LCID lcid, ULONG flags,
+                                                  ULONG size, void *buf, ULONG *required, DEVPROPTYPE *type )
+{
+    SP_DEVICE_INTERFACE_DATA iface_data = {0};
+    WCHAR device_path[MAX_PATH];
+    struct wine_rb_entry *entry;
+    DWORD err = ERROR_SUCCESS;
+    HDEVINFO set;
+
+    TRACE( "name %s, key %s, lcid %#lx, flags %#lx, size %lu, buf %p, required %p, type %p\n",
+           debugstr_us( name ), debugstr_propkey( key ), lcid, flags, size, buf, required, type );
+
+    if (!(entry = wine_rb_get( &device_interfaces, name )))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    swprintf( device_path, ARRAY_SIZE( device_path ), L"\\\\%s", &name->Buffer[2] );
+
+    if ((set = SetupDiCreateDeviceInfoListExW( NULL, NULL, NULL, NULL )) == INVALID_HANDLE_VALUE)
+    {
+        err = GetLastError();
+        ERR( "Failed to create device list, error %lu.\n", err );
+        goto done;
+    }
+    iface_data.cbSize = sizeof( iface_data );
+    if (!SetupDiOpenDeviceInterfaceW( set, device_path, 0, &iface_data ))
+    {
+        err = GetLastError();
+        ERR( "Failed to open device interface, error %lu.\n", err );
+        goto done;
+    }
+    if (!SetupDiGetDeviceInterfacePropertyW( set, &iface_data, key, type, (BYTE *)buf, size, required, flags ))
+        err = GetLastError();
+
+done:
+    if (set != INVALID_HANDLE_VALUE)
+    {
+        SetupDiDeleteDeviceInterfaceData( set, &iface_data );
+        SetupDiDestroyDeviceInfoList( set );
+    }
+    switch (err)
+    {
+    case ERROR_SUCCESS:
+        return STATUS_SUCCESS;
+    case ERROR_INVALID_PARAMETER:
+    case ERROR_INVALID_FLAGS:
+        return STATUS_INVALID_PARAMETER;
+    case ERROR_NOT_ENOUGH_MEMORY:
+        return STATUS_NO_MEMORY;
+    case ERROR_NO_SUCH_DEVICE_INTERFACE:
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    case ERROR_INSUFFICIENT_BUFFER:
+        return STATUS_BUFFER_TOO_SMALL;
+    default:
+        FIXME( "Unhandled error: %lu\n", err );
+        return STATUS_INTERNAL_ERROR;
+    }
+}
+
+/***********************************************************************
  *           IoSetDeviceInterfaceState   (NTOSKRNL.EXE.@)
  */
 NTSTATUS WINAPI IoSetDeviceInterfaceState( UNICODE_STRING *name, BOOLEAN enable )
 {
-    static const WCHAR DeviceClassesW[] = {'\\','R','E','G','I','S','T','R','Y','\\',
-        'M','a','c','h','i','n','e','\\','S','y','s','t','e','m','\\',
-        'C','u','r','r','e','n','t','C','o','n','t','r','o','l','S','e','t','\\',
-        'C','o','n','t','r','o','l','\\',
-        'D','e','v','i','c','e','C','l','a','s','s','e','s','\\',0};
-    static const WCHAR slashW[] = {'\\',0};
-    static const WCHAR hashW[] = {'#',0};
+    static const WCHAR DeviceClassesW[] = L"\\REGISTRY\\Machine\\System\\CurrentControlSet\\Control\\DeviceClasses\\";
 
     size_t namelen = name->Length / sizeof(WCHAR);
     DEV_BROADCAST_DEVICEINTERFACE_W *broadcast;
@@ -803,17 +1330,16 @@ NTSTATUS WINAPI IoSetDeviceInterfaceState( UNICODE_STRING *name, BOOLEAN enable 
 
     len = lstrlenW(DeviceClassesW) + 38 + 1 + namelen + 2 + 1;
 
-    if (!(path = heap_alloc( len * sizeof(WCHAR) )))
+    if (!(path = malloc( len * sizeof(WCHAR) )))
         return STATUS_NO_MEMORY;
 
     lstrcpyW( path, DeviceClassesW );
     lstrcpynW( path + lstrlenW( path ), refstr - 38, 39 );
-    lstrcatW( path, slashW );
+    lstrcatW( path, L"\\" );
     p = path + lstrlenW( path );
     lstrcpynW( path + lstrlenW( path ), name->Buffer, (refstr - name->Buffer) + 1 );
     p[0] = p[1] = p[3] = '#';
-    lstrcatW( path, slashW );
-    lstrcatW( path, hashW );
+    lstrcatW( path, L"\\#" );
     if (refstr < name->Buffer + namelen)
         lstrcpynW( path + lstrlenW( path ), refstr, name->Buffer + namelen - refstr + 1 );
 
@@ -821,7 +1347,7 @@ NTSTATUS WINAPI IoSetDeviceInterfaceState( UNICODE_STRING *name, BOOLEAN enable 
     attr.ObjectName = &string;
     RtlInitUnicodeString( &string, path );
     ret = NtOpenKey( &iface_key, KEY_CREATE_SUB_KEY, &attr );
-    heap_free(path);
+    free(path);
     if (ret)
         return ret;
 
@@ -855,7 +1381,7 @@ NTSTATUS WINAPI IoSetDeviceInterfaceState( UNICODE_STRING *name, BOOLEAN enable 
 
     len = offsetof(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name[namelen + 1]);
 
-    if ((broadcast = heap_alloc( len )))
+    if ((broadcast = malloc( len )))
     {
         broadcast->dbcc_size       = len;
         broadcast->dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
@@ -864,7 +1390,7 @@ NTSTATUS WINAPI IoSetDeviceInterfaceState( UNICODE_STRING *name, BOOLEAN enable 
         lstrcpynW( broadcast->dbcc_name, name->Buffer, namelen + 1 );
         if (namelen > 1) broadcast->dbcc_name[1] = '\\';
         send_devicechange( L"", enable ? DBT_DEVICEARRIVAL : DBT_DEVICEREMOVECOMPLETE, broadcast, len );
-        heap_free( broadcast );
+        free( broadcast );
     }
     return ret;
 }
@@ -886,6 +1412,9 @@ NTSTATUS WINAPI IoSetDevicePropertyData( DEVICE_OBJECT *device, const DEVPROPKEY
     /* flags is always treated as PLUGPLAY_PROPERTY_PERSISTENT starting with Win 8 / 2012 */
 
     if (lcid != LOCALE_NEUTRAL) FIXME( "only LOCALE_NEUTRAL is supported\n" );
+
+    if (!(device->Flags & DO_BUS_ENUMERATED_DEVICE))
+        ERR( "Passed in non-PDO device, this would crash on native.\n" );
 
     if ((status = get_device_instance_id( device, device_instance_id ))) return status;
 
@@ -984,7 +1513,7 @@ NTSTATUS WINAPI IoRegisterDeviceInterface(DEVICE_OBJECT *device, const GUID *cla
     }
     else
     {
-        iface = heap_alloc_zero( sizeof(struct device_interface) );
+        iface = calloc( 1, sizeof(struct device_interface) );
         RtlDuplicateUnicodeString( 1, &device_path, &iface->symbolic_link );
         if (wine_rb_put( &device_interfaces, &iface->symbolic_link, &iface->entry ))
             ERR("Failed to insert interface %s into tree.\n", debugstr_us(&iface->symbolic_link));
@@ -1017,15 +1546,15 @@ NTSTATUS WINAPI IoReportTargetDeviceChange( DEVICE_OBJECT *device, void *data )
 
     ret = ObQueryNameString( device, NULL, 0, &size );
     if (ret != STATUS_INFO_LENGTH_MISMATCH) return ret;
-    if (!(name_info = heap_alloc( size ))) return STATUS_NO_MEMORY;
+    if (!(name_info = malloc( size ))) return STATUS_NO_MEMORY;
     ret = ObQueryNameString( device, name_info, size, &size );
     if (ret != STATUS_SUCCESS) return ret;
 
     data_size = notification->Size - offsetof( TARGET_DEVICE_CUSTOM_NOTIFICATION, CustomDataBuffer );
     size = offsetof( DEV_BROADCAST_HANDLE, dbch_data[data_size + 2 * sizeof(WCHAR)] );
-    if (!(event_handle = heap_alloc_zero( size )))
+    if (!(event_handle = calloc( 1, size )))
     {
-        heap_free( name_info );
+        free( name_info );
         return STATUS_NO_MEMORY;
     }
 
@@ -1035,8 +1564,8 @@ NTSTATUS WINAPI IoReportTargetDeviceChange( DEVICE_OBJECT *device, void *data )
     event_handle->dbch_nameoffset = notification->NameBufferOffset;
     memcpy( event_handle->dbch_data, notification->CustomDataBuffer, data_size );
     send_devicechange( name_info->Name.Buffer, DBT_CUSTOMEVENT, (BYTE *)event_handle, event_handle->dbch_size );
-    heap_free( event_handle );
-    heap_free( name_info );
+    free( event_handle );
+    free( name_info );
 
     return STATUS_SUCCESS;
 }
@@ -1066,6 +1595,12 @@ NTSTATUS WINAPI IoOpenDeviceRegistryKey( DEVICE_OBJECT *device, ULONG type, ACCE
     HDEVINFO set;
 
     TRACE("device %p, type %#lx, access %#lx, key %p.\n", device, type, access, key);
+
+    if (!(device->Flags & DO_BUS_ENUMERATED_DEVICE))
+    {
+        WARN( "Passed in non-PDO device.\n" );
+        return STATUS_INVALID_PARAMETER;
+    }
 
     if ((status = get_device_instance_id( device, device_instance_id )))
     {
@@ -1292,9 +1827,8 @@ void pnp_manager_stop(void)
 
 void CDECL wine_enumerate_root_devices( const WCHAR *driver_name )
 {
-    static const WCHAR driverW[] = {'\\','D','r','i','v','e','r','\\',0};
-    static const WCHAR rootW[] = {'R','O','O','T',0};
-    WCHAR buffer[MAX_SERVICE_NAME + ARRAY_SIZE(driverW)], id[MAX_DEVICE_ID_LEN];
+    static const WCHAR root_container_id[] = L"{00000000-0000-0000-FFFF-FFFFFFFFFFFF}";
+    WCHAR buffer[MAX_SERVICE_NAME + ARRAY_SIZE(L"\\Driver\\")], id[MAX_DEVICE_ID_LEN];
     SP_DEVINFO_DATA sp_device = {sizeof(sp_device)};
     struct list new_list = LIST_INIT(new_list);
     struct root_pnp_device *pnp_device, *next;
@@ -1308,7 +1842,7 @@ void CDECL wine_enumerate_root_devices( const WCHAR *driver_name )
 
     driver = get_driver( driver_name );
 
-    set = SetupDiGetClassDevsW( NULL, rootW, NULL, DIGCF_ALLCLASSES );
+    set = SetupDiGetClassDevsW( NULL, L"ROOT", NULL, DIGCF_ALLCLASSES );
     if (set == INVALID_HANDLE_VALUE)
     {
         ERR("Failed to build device set, error %#lx.\n", GetLastError());
@@ -1347,6 +1881,11 @@ void CDECL wine_enumerate_root_devices( const WCHAR *driver_name )
         wcscpy( pnp_device->id, id );
         pnp_device->device = device;
         list_add_tail( &new_list, &pnp_device->entry );
+        device->Flags |= DO_BUS_ENUMERATED_DEVICE;
+        CONTAINING_RECORD(device, struct wine_device, device_obj)->level = 1;
+        if (!SetupDiSetDeviceRegistryPropertyW( set, &sp_device, SPDRP_BASE_CONTAINERID, (BYTE *)root_container_id,
+                sizeof(root_container_id) ))
+            ERR("Failed to set container ID on root device %s.\n", debugstr_w(id));
 
         start_device( device, set, &sp_device );
     }

@@ -27,15 +27,7 @@
 #endif
 
 #include "config.h"
-
-#include "ntstatus.h"
-#define WIN32_NO_STATUS
 #include "macdrv.h"
-#include "winuser.h"
-#include "shellapi.h"
-#include "shlobj.h"
-#include "wine/list.h"
-#include "wine/server.h"
 
 
 WINE_DEFAULT_DEBUG_CHANNEL(clipboard);
@@ -195,7 +187,7 @@ static const CFStringRef registered_name_type_prefix = CFSTR("org.winehq.registe
 static unsigned int clipboard_thread_id;
 static HWND clipboard_hwnd;
 static BOOL is_clipboard_owner;
-static macdrv_window clipboard_cocoa_window;
+static WineWindow *clipboard_cocoa_window;
 static unsigned int last_clipboard_update;
 static unsigned int last_get_seqno;
 static WINE_CLIPFORMAT **current_mac_formats;
@@ -338,9 +330,9 @@ static WINE_CLIPFORMAT* natural_format_for_format(UINT format_id)
 
 static ATOM register_clipboard_format(const WCHAR *name)
 {
-    ATOM atom;
-    if (NtAddAtom(name, lstrlenW(name) * sizeof(WCHAR), &atom)) return 0;
-    return atom;
+    UNICODE_STRING name_str;
+    RtlInitUnicodeString(&name_str, name);
+    return NtUserRegisterWindowMessage(&name_str);
 }
 
 
@@ -579,107 +571,12 @@ static CPTABLEINFO *get_ansi_cp(void)
     static CPTABLEINFO cp;
     if (!cp.CodePage)
     {
-        if (NtCurrentTeb()->Peb->AnsiCodePageData)
-            RtlInitCodePageTable(NtCurrentTeb()->Peb->AnsiCodePageData, &cp);
+        if (RtlGetCurrentPeb()->AnsiCodePageData)
+            RtlInitCodePageTable(RtlGetCurrentPeb()->AnsiCodePageData, &cp);
         else
             RtlInitCodePageTable(utf8_hdr, &cp);
     }
     return &cp;
-}
-
-
-/* based on wine_get_dos_file_name */
-static WCHAR *get_dos_file_name(const char *path)
-{
-    ULONG len = strlen(path) + 9; /* \??\unix prefix */
-    WCHAR *ret;
-
-    if (!(ret = malloc(len * sizeof(WCHAR)))) return NULL;
-    if (wine_unix_to_nt_file_name(path, ret, &len))
-    {
-        free(ret);
-        return NULL;
-    }
-
-    if (ret[5] == ':')
-    {
-        /* get rid of the \??\ prefix */
-        memmove(ret, ret + 4, (len - 4) * sizeof(WCHAR));
-    }
-    else ret[1] = '\\';
-    return ret;
-}
-
-
-/***********************************************************************
- *           get_nt_pathname
- *
- * Simplified version of RtlDosPathNameToNtPathName_U.
- */
-static BOOL get_nt_pathname(const WCHAR *name, UNICODE_STRING *nt_name)
-{
-    static const WCHAR ntprefixW[] = {'\\','?','?','\\'};
-    static const WCHAR uncprefixW[] = {'U','N','C','\\'};
-    size_t len = lstrlenW(name);
-    WCHAR *ptr;
-
-    nt_name->MaximumLength = (len + 8) * sizeof(WCHAR);
-    if (!(ptr = malloc(nt_name->MaximumLength))) return FALSE;
-    nt_name->Buffer = ptr;
-
-    memcpy(ptr, ntprefixW, sizeof(ntprefixW));
-    ptr += ARRAYSIZE(ntprefixW);
-    if (name[0] == '\\' && name[1] == '\\')
-    {
-        if ((name[2] == '.' || name[2] == '?') && name[3] == '\\')
-        {
-            name += 4;
-            len -= 4;
-        }
-        else
-        {
-            memcpy(ptr, uncprefixW, sizeof(uncprefixW));
-            ptr += ARRAYSIZE(uncprefixW);
-            name += 2;
-            len -= 2;
-        }
-    }
-    memcpy(ptr, name, (len + 1) * sizeof(WCHAR));
-    ptr += len;
-    nt_name->Length = (ptr - nt_name->Buffer) * sizeof(WCHAR);
-    return TRUE;
-}
-
-
-/* based on wine_get_unix_file_name */
-static char *get_unix_file_name(const WCHAR *dosW)
-{
-    UNICODE_STRING nt_name;
-    OBJECT_ATTRIBUTES attr;
-    NTSTATUS status;
-    ULONG size = 256;
-    char *buffer;
-
-    if (!get_nt_pathname(dosW, &nt_name)) return NULL;
-    InitializeObjectAttributes(&attr, &nt_name, 0, 0, NULL);
-    for (;;)
-    {
-        if (!(buffer = malloc(size)))
-        {
-            free(nt_name.Buffer);
-            return NULL;
-        }
-        status = wine_nt_to_unix_file_name(&attr, buffer, &size, FILE_OPEN_IF);
-        if (status != STATUS_BUFFER_TOO_SMALL) break;
-        free(buffer);
-    }
-    free(nt_name.Buffer);
-    if (status)
-    {
-        free(buffer);
-        return NULL;
-    }
-    return buffer;
 }
 
 
@@ -750,8 +647,7 @@ static void *import_nsfilenames_to_hdrop(CFDataRef data, size_t *ret_size)
             WARN("failed to get file-system representation for %s\n", debugstr_cf(name));
             goto done;
         }
-        paths[i] = get_dos_file_name(buffer);
-        if (!paths[i])
+        if (ntdll_get_dos_file_name( buffer, &paths[i], FILE_OPEN ))
         {
             WARN("failed to get DOS path for %s\n", debugstr_a(buffer));
             goto done;
@@ -956,11 +852,12 @@ static CFDataRef export_hdrop_to_filenames(void *data, size_t size)
     {
         char *unixname;
         CFStringRef filename;
+        NTSTATUS status;
 
         TRACE("    %s\n", dropfiles->fWide ? debugstr_w(p) : debugstr_a(p));
 
         if (dropfiles->fWide)
-            unixname = get_unix_file_name(p);
+            status = ntdll_get_unix_file_name( p, &unixname, FILE_OPEN );
         else
         {
             CPTABLEINFO *cp = get_ansi_cp();
@@ -978,9 +875,9 @@ static CFDataRef export_hdrop_to_filenames(void *data, size_t size)
             else
                 RtlCustomCPToUnicodeN(cp, buffer, buffer_len * sizeof(WCHAR), &len, p, len);
 
-            unixname = get_unix_file_name(buffer);
+            status = ntdll_get_unix_file_name( buffer, &unixname, FILE_OPEN );
         }
-        if (!unixname)
+        if (status)
         {
             WARN("failed to convert DOS path to Unix: %s\n",
                  dropfiles->fWide ? debugstr_w(p) : debugstr_a(p));
@@ -1163,6 +1060,7 @@ struct format_entry *get_format_entries(CFTypeRef pasteboard, UINT *entries_size
         }
 
         free(import);
+        CFRelease(data);
     }
 
     CFRelease(types);
@@ -1519,9 +1417,9 @@ LRESULT macdrv_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 
 /**************************************************************************
- *              macdrv_UpdateClipboard
+ *              request_clipboard_update
  */
-void macdrv_UpdateClipboard(void)
+static void request_clipboard_update(BOOL wait)
 {
     static ULONG last_update;
     static HWND clipboard_manager;
@@ -1530,7 +1428,7 @@ void macdrv_UpdateClipboard(void)
 
     if (GetCurrentThreadId() == clipboard_thread_id) return;
 
-    TRACE("\n");
+    TRACE("%s\n", wait ? "wait" : "post");
 
     now = NtGetTickCount();
     if (last_update && (int)(now - last_update) <= CLIPBOARD_UPDATE_DELAY) return;
@@ -1546,9 +1444,24 @@ void macdrv_UpdateClipboard(void)
         }
     }
 
-    send_message_timeout(clipboard_manager, WM_USER, 0, 0,
-                         SMTO_ABORTIFHUNG, 5000, &ret);
-    last_update = now;
+    if (wait)
+    {
+        send_message_timeout(clipboard_manager, WM_USER, 0, 0,
+                             SMTO_ABORTIFHUNG, 5000, &ret);
+        last_update = now;
+        return;
+    }
+
+    NtUserPostMessage(clipboard_manager, WM_USER, 0, 0);
+}
+
+
+/**************************************************************************
+ *              macdrv_UpdateClipboard
+ */
+void macdrv_UpdateClipboard(void)
+{
+    request_clipboard_update(TRUE);
 }
 
 
@@ -1558,23 +1471,32 @@ void macdrv_UpdateClipboard(void)
 
 
 /**************************************************************************
+ *              macdrv_update_clipboard_async
+ */
+void macdrv_update_clipboard_async(void)
+{
+    request_clipboard_update(FALSE);
+}
+
+
+/**************************************************************************
  *              query_pasteboard_data
  */
-BOOL query_pasteboard_data(HWND hwnd, CFStringRef type)
+bool query_pasteboard_data(HWND hwnd, CFStringRef type)
 {
     struct get_clipboard_params params = { .data_only = TRUE, .size = 1024 };
     WINE_CLIPFORMAT *format;
-    BOOL ret = FALSE;
+    bool ret = false;
 
     TRACE("win %p/%p type %s\n", hwnd, clipboard_cocoa_window, debugstr_cf(type));
 
     format = format_for_type(type);
-    if (!format) return FALSE;
+    if (!format) return false;
 
     if (!NtUserOpenClipboard(clipboard_hwnd, 0))
     {
         ERR("failed to open clipboard for %s\n", debugstr_cf(type));
-        return FALSE;
+        return false;
     }
 
     for (;;)

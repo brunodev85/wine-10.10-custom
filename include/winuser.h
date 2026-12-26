@@ -1121,7 +1121,8 @@ WINUSERAPI BOOL     WINAPI SetSysColors(INT,const INT*,const COLORREF*);
 #define EDS_ROTATEDMODE   0x00000004
 
 /* Used for PrintWindow */
-#define PW_CLIENTONLY   0x00000001
+#define PW_CLIENTONLY        0x00000001
+#define PW_RENDERFULLCONTENT 0x00000002
 
 /****** Window classes ******/
 
@@ -1251,6 +1252,7 @@ typedef struct tagSTYLESTRUCT {
 #define GW_HWNDPREV	3
 #define GW_OWNER	4
 #define GW_CHILD	5
+#define GW_ENABLEDPOPUP 6
 
 /* GetAncestor() constants */
 #define GA_PARENT       1
@@ -1565,7 +1567,7 @@ typedef struct tagMSG
     POINT   pt;
 } MSG, *PMSG, *LPMSG;
 
-#define POINTSTOPOINT(pt, pts) { (pt).x = (pts).x; (pt).y = (pts).y; }
+#define POINTSTOPOINT(pt, pts) { (pt).x = ((short *)&(pts))[0]; (pt).y = ((short *)&(pts))[1]; }
 #define POINTTOPOINTS(pt)      (MAKELONG((short)((pt).x), (short)((pt).y)))
 
 #define MAKELPARAM(low,high)   ((LPARAM)(DWORD)MAKELONG(low,high))
@@ -3489,6 +3491,8 @@ typedef struct tagTOUCHINPUT {
 } TOUCHINPUT, *PTOUCHINPUT;
 typedef TOUCHINPUT const * PCTOUCHINPUT;
 
+#define TOUCH_COORD_TO_PIXEL(l) ((l) / 100)
+
 #define TOUCHEVENTF_MOVE        0x0001
 #define TOUCHEVENTF_DOWN        0x0002
 #define TOUCHEVENTF_UP          0x0004
@@ -3840,6 +3844,8 @@ typedef struct tagMENUGETOBJECTINFO
     void  *riid;
     void  *pvObj;
 } MENUGETOBJECTINFO, *PMENUGETOBJECTINFO;
+
+typedef BOOLEAN (WINAPI *PREGISTERCLASSNAMEW)(LPCWSTR);
 
 #if defined(_WINGDI_) && !defined(NOGDI)
 WINUSERAPI LONG        WINAPI ChangeDisplaySettingsA(LPDEVMODEA,DWORD);

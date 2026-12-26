@@ -18,6 +18,7 @@
 
 #include "initguid.h"
 #include "private.h"
+#include "pathcch.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wintypes);
 
@@ -162,7 +163,8 @@ static HRESULT STDMETHODCALLTYPE api_information_statics_IsMethodPresent(
     if (!type_name)
         return E_INVALIDARG;
 
-    return E_NOTIMPL;
+    *value = FALSE;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE api_information_statics_IsMethodPresentWithArity(
@@ -598,7 +600,21 @@ static ULONG STDMETHODCALLTYPE property_value_Release(IPropertyValue *iface)
     if (!refcount)
     {
         if (impl->value)
+        {
+            if (impl->type == PropertyType_String)
+            {
+                WindowsDeleteString(*(HSTRING *)impl->value);
+            }
+            else if (impl->type == PropertyType_StringArray)
+            {
+                HSTRING *string_array = impl->value;
+                unsigned int i;
+
+                for (i = 0; i < impl->value_size; i++)
+                    WindowsDeleteString(string_array[i]);
+            }
             free(impl->value);
+        }
         free(impl);
     }
 
@@ -712,8 +728,14 @@ static HRESULT STDMETHODCALLTYPE property_value_GetBoolean(IPropertyValue *iface
 
 static HRESULT STDMETHODCALLTYPE property_value_GetString(IPropertyValue *iface, HSTRING *value)
 {
+    HRESULT hr;
+
     TRACE("iface %p, value %p.\n", iface, value);
-    return property_value_get_primitive(PropertyType_String);
+
+    hr = property_value_get_primitive(PropertyType_String);
+    if (SUCCEEDED(hr))
+        WindowsDuplicateString(*value, value);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE property_value_GetGuid(IPropertyValue *iface, GUID *value)
@@ -821,8 +843,18 @@ static HRESULT STDMETHODCALLTYPE property_value_GetBooleanArray(IPropertyValue *
 
 static HRESULT STDMETHODCALLTYPE property_value_GetStringArray(IPropertyValue *iface, UINT32 *value_size, HSTRING **value)
 {
+    unsigned int i;
+    HRESULT hr;
+
     TRACE("iface %p, value_size %p, value %p.\n", iface, value_size, value);
-    return property_value_get_primitive_array(PropertyType_StringArray);
+
+    hr = property_value_get_primitive_array(PropertyType_StringArray);
+    if (SUCCEEDED(hr))
+    {
+        for (i = 0; i < *value_size; i++)
+            WindowsDuplicateString((*value)[i], &(*value)[i]);
+    }
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE property_value_GetInspectableArray(IPropertyValue *iface, UINT32 *value_size, IInspectable ***value)
@@ -1455,9 +1487,22 @@ static HRESULT STDMETHODCALLTYPE property_value_statics_CreateBoolean(IPropertyV
 }
 
 static HRESULT STDMETHODCALLTYPE property_value_statics_CreateString(IPropertyValueStatics *iface,
-        HSTRING value, IInspectable **property_value)
+        HSTRING value_str, IInspectable **property_value)
 {
-    TRACE("iface %p, value %s, property_value %p.\n", iface, debugstr_hstring(value), property_value);
+    HSTRING value;
+    HRESULT hr;
+
+    TRACE("iface %p, value %s, property_value %p.\n", iface, debugstr_hstring(value_str), property_value);
+
+    if (!property_value)
+        return E_POINTER;
+
+    if (FAILED(hr = WindowsDuplicateString(value_str, &value)))
+    {
+        *property_value = NULL;
+        return hr;
+    }
+
     create_primitive_property_value_iref(PropertyType_String, irefs.hstring_iface.lpVtbl, iref_hstring_vtbl);
 }
 
@@ -1591,8 +1636,38 @@ static HRESULT STDMETHODCALLTYPE property_value_statics_CreateBooleanArray(IProp
 static HRESULT STDMETHODCALLTYPE property_value_statics_CreateStringArray(IPropertyValueStatics *iface,
         UINT32 value_size, HSTRING *value, IInspectable **property_value)
 {
+    struct property_value *impl;
+    HSTRING *new_value;
+    unsigned int i;
+
     TRACE("iface %p, value_size %u, value %p, property_value %p.\n", iface, value_size, value, property_value);
-    return create_primitive_property_value_array(PropertyType_StringArray);
+
+    if (!value || !property_value)
+        return E_POINTER;
+
+    impl = calloc(1, sizeof(*impl));
+    if (!impl)
+        return E_OUTOFMEMORY;
+
+    new_value = calloc(value_size, sizeof(HSTRING));
+    if (!new_value)
+    {
+        free(impl);
+        return E_OUTOFMEMORY;
+    }
+
+    for (i = 0; i < value_size; i++)
+        WindowsDuplicateString(value[i], &new_value[i]);
+
+    impl->IPropertyValue_iface.lpVtbl = &property_value_vtbl;
+    impl->type = PropertyType_StringArray;
+    impl->ref = 1;
+    impl->value = new_value;
+    impl->value_size = value_size;
+
+    *property_value = (IInspectable *)&impl->IPropertyValue_iface;
+    return S_OK;
+
 }
 
 static HRESULT STDMETHODCALLTYPE property_value_statics_CreateInspectableArray(IPropertyValueStatics *iface,
@@ -1720,6 +1795,8 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
         IActivationFactory_AddRef((*factory = &api_information_statics.IActivationFactory_iface));
     if (!wcscmp(buffer, L"Windows.Foundation.PropertyValue"))
         IActivationFactory_AddRef((*factory = &property_value_statics.IActivationFactory_iface));
+    if (!wcscmp(buffer, L"Windows.Foundation.Collections.PropertySet"))
+        IActivationFactory_AddRef((*factory = property_set_factory));
     if (!wcscmp(buffer, L"Windows.Storage.Streams.Buffer"))
         IActivationFactory_AddRef((*factory = buffer_activation_factory));
     if (!wcscmp(buffer, L"Windows.Storage.Streams.DataWriter"))
@@ -1741,14 +1818,129 @@ HRESULT WINAPI RoResolveNamespace(HSTRING name, HSTRING windowsMetaDataDir,
                                   DWORD *metaDataFilePathsCount, HSTRING **metaDataFilePaths,
                                   DWORD *subNamespacesCount, HSTRING **subNamespaces)
 {
-    FIXME("name %s, windowsMetaDataDir %s, metaDataFilePaths %p, subNamespaces %p stub!\n",
+    WCHAR system_path[MAX_PATH], metadata_path[MAX_PATH];
+    UINT32 nameW_len, i, paths_count = 0;
+    WIN32_FIND_DATAW find_data;
+    BOOL has_null, is_wow64;
+    HSTRING *paths = NULL;
+    const WCHAR *nameW;
+    HRESULT hr = S_OK;
+    HANDLE hsearch;
+
+    FIXME("name %s, windowsMetaDataDir %s, metaDataFilePaths %p, subNamespaces %p semi-stub!\n",
             debugstr_hstring(name), debugstr_hstring(windowsMetaDataDir),
             metaDataFilePaths, subNamespaces);
 
+    if (metaDataFilePathsCount)
+        *metaDataFilePathsCount = 0;
+    if (metaDataFilePaths)
+        *metaDataFilePaths = NULL;
+    if (subNamespacesCount)
+        *subNamespacesCount = 0;
+    if (subNamespaces)
+        *subNamespaces = NULL;
+
+    if (WindowsIsStringEmpty(name))
+        return E_INVALIDARG;
+    WindowsStringHasEmbeddedNull(name, &has_null);
+    if (has_null)
+        return E_INVALIDARG;
     if (!metaDataFilePaths && !subNamespaces)
         return E_INVALIDARG;
+    if (!!metaDataFilePathsCount != !!metaDataFilePaths)
+        return E_INVALIDARG;
+    if (!!subNamespacesCount != !!subNamespaces)
+        return E_INVALIDARG;
 
-    return RO_E_METADATA_NAME_NOT_FOUND;
+
+    if (!IsWow64Process(GetCurrentProcess(), &is_wow64))
+        return HRESULT_FROM_WIN32(GetLastError());
+    if (is_wow64)
+    {
+        WCHAR windows_path[MAX_PATH];
+
+        GetWindowsDirectoryW(windows_path, MAX_PATH);
+        hr = PathCchCombine(system_path, ARRAY_SIZE(system_path), windows_path, L"Sysnative");
+        if (FAILED(hr))
+            return hr;
+    }
+    else
+        GetSystemDirectoryW(system_path, ARRAY_SIZE(system_path));
+    hr = PathCchCombine(metadata_path, ARRAY_SIZE(metadata_path), system_path, L"WinMetaData\\*.winmd");
+    if (FAILED(hr))
+        return hr;
+
+    hsearch = FindFirstFileW(metadata_path, &find_data);
+    if (hsearch == INVALID_HANDLE_VALUE)
+        hr = HRESULT_FROM_WIN32(GetLastError());
+
+    nameW = WindowsGetStringRawBuffer(name, &nameW_len);
+    hr = PathCchCombine(metadata_path, ARRAY_SIZE(metadata_path), system_path, L"WinMetaData");
+    while (hr == S_OK)
+    {
+        const WCHAR *file_name = find_data.cFileName;
+        ULONG file_name_len = wcslen(file_name), file_ns_len = file_name_len - 6;
+
+        /* According to Microsoft's WinRT metadata documentation, "All of the WinRT types in a given WinMD file must be
+         * under a namespace that matches the name of the WinMD file". We add a WinMD file to the list if:
+         * - The file's namespace starts with the requested namespace (file=windows.foundation.winmd,
+         *   name=windows.foundation.collections), or
+         * - The requested namespace starts with the file's namespace (file=windows.ui.xaml.winmd, name=windows.ui).
+         * If an exact match is found, then only that file is returned.
+         * Native does not check if there are any types with the namespace in the returned files, only that the
+         * either namespace is nested under the other one.
+         */
+        if (!(find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && file_name_len > 6 &&
+            !wcsnicmp(file_name, nameW, min(file_ns_len, nameW_len)))
+        {
+            WCHAR full_path[MAX_PATH];
+            void *tmp;
+
+            /* Exact match, so only this file path needs to be returned. */
+            if (file_ns_len == nameW_len)
+            {
+                for (i = 0; i < paths_count; i++)
+                    WindowsDeleteString(paths[i]);
+                paths_count = 0;
+            }
+            tmp = CoTaskMemRealloc(paths, sizeof(*paths) * (paths_count + 1));
+            if (!tmp)
+            {
+                hr = E_OUTOFMEMORY;
+                break;
+            }
+            paths = tmp;
+            hr = PathCchCombine(full_path, ARRAY_SIZE(full_path), metadata_path, file_name);
+            if (FAILED(hr) || FAILED(hr = WindowsCreateString(full_path, wcslen(full_path), &paths[paths_count])))
+                break;
+            paths_count++;
+            if (file_ns_len == nameW_len)
+                break;
+        }
+        if (!FindNextFileW(hsearch, &find_data))
+        {
+            DWORD err = GetLastError();
+            if (err == ERROR_NO_MORE_FILES)
+                break;
+            hr = HRESULT_FROM_WIN32(err);
+        }
+    }
+    FindClose(hsearch);
+    if (FAILED(hr))
+    {
+        for (i = 0; i < paths_count; i++)
+            WindowsDeleteString(paths[i]);
+        CoTaskMemFree(paths);
+    }
+    else if (paths_count)
+    {
+        *metaDataFilePathsCount = paths_count;
+        *metaDataFilePaths = paths;
+    }
+    else
+        hr = RO_E_METADATA_NAME_NOT_FOUND;
+
+    return hr;
 }
 
 struct parse_type_context

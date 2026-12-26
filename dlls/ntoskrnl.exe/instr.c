@@ -26,7 +26,6 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winternl.h"
-#define WIN32_NO_STATUS
 #include "ddk/wdm.h"
 #include "excpt.h"
 #include "wine/debug.h"
@@ -64,12 +63,7 @@ static LDT_ENTRY idt[256];
 static inline struct idtr get_idtr(void)
 {
     struct idtr ret;
-#ifdef __GNUC__
     __asm__( "sidtl %0" : "=m" (ret) );
-#else
-    ret.base = (BYTE *)idt;
-    ret.limit = sizeof(idt) - 1;
-#endif
     return ret;
 }
 

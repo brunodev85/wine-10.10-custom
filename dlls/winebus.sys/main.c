@@ -19,10 +19,10 @@
  */
 
 #include <stdarg.h>
+#include <stdlib.h>
 #include <assert.h>
 
 #include "ntstatus.h"
-#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "winnls.h"
@@ -40,18 +40,31 @@
 
 #include "unixlib.h"
 
+#include "initguid.h"
+DEFINE_GUID(GUID_NULL,0,0,0,0,0,0,0,0,0,0,0);
+
 WINE_DEFAULT_DEBUG_CHANNEL(hid);
 
 static DRIVER_OBJECT *driver_obj;
-
-static DEVICE_OBJECT *mouse_obj;
-static DEVICE_OBJECT *keyboard_obj;
 
 /* The root-enumerated device stack. */
 static DEVICE_OBJECT *bus_pdo;
 static DEVICE_OBJECT *bus_fdo;
 
+static struct bus_options options = {.devices = LIST_INIT(options.devices)};
 static HANDLE driver_key;
+
+typedef struct
+{
+   ULONG Unknown[6];
+   ULONG State[5];
+   ULONG Count[2];
+   UCHAR Buffer[64];
+} SHA_CTX, *PSHA_CTX;
+
+extern void WINAPI A_SHAInit(SHA_CTX *ctx);
+extern void WINAPI A_SHAUpdate(SHA_CTX *ctx, const unsigned char *buffer, UINT size);
+extern void WINAPI A_SHAFinal(SHA_CTX *ctx, ULONG *result);
 
 struct hid_report
 {
@@ -79,6 +92,8 @@ struct device_extension
     enum device_state state;
 
     struct device_desc desc;
+    BOOL unique_serial;
+    ULONG parent_hash[5];
     DWORD index;
 
     BYTE *report_desc;
@@ -159,61 +174,73 @@ static void unix_device_set_feature_report(DEVICE_OBJECT *device, HID_XFER_PACKE
     winebus_call(device_set_feature_report, &params);
 }
 
-static DWORD get_device_index(struct device_desc *desc, struct list **before)
+static BOOL has_unique_serial_number(struct device_desc *desc)
 {
     struct device_extension *ext;
-    DWORD index = 0;
 
-    *before = NULL;
+    if (!*desc->serialnumber) return FALSE;
 
-    /* The device list is sorted, so just increment the index until it doesn't match an index already in the list */
     LIST_FOR_EACH_ENTRY(ext, &device_list, struct device_extension, entry)
     {
-        if (ext->desc.vid == desc->vid && ext->desc.pid == desc->pid && ext->desc.input == desc->input)
+        if (ext->desc.vid == desc->vid && ext->desc.pid == desc->pid && ext->desc.interface == desc->interface
+                && !wcscmp(desc->serialnumber, ext->desc.serialnumber))
         {
-            if (ext->index != index)
-            {
-                *before = &ext->entry;
-                break;
-            }
-            index++;
+            WARN("Found device with duplicate serial number %s.\n", debugstr_w(desc->serialnumber));
+            return FALSE;
         }
     }
-
-    return index;
+    return TRUE;
 }
 
 static WCHAR *get_instance_id(DEVICE_OBJECT *device)
 {
     struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
-    DWORD len = wcslen(ext->desc.serialnumber) + 33;
     WCHAR *dst;
 
-    if ((dst = ExAllocatePool(PagedPool, len * sizeof(WCHAR))))
+    /*
+     * Single interface USB devices (and parent devices of USB interfaces for
+     * composite devices) use their serial number string as the instance ID.
+     * If a second device with the same device ID and serial number string is
+     * added, just fall back to the path based instance ID.
+     */
+    if (ext->desc.interface == -1 && ext->unique_serial)
     {
-        swprintf(dst, len, L"%u&%s&%x&%u&%u", ext->desc.version, ext->desc.serialnumber,
-                 ext->desc.uid, ext->index, ext->desc.is_gamepad);
+        if ((dst = ExAllocatePool(PagedPool, (wcslen(ext->desc.serialnumber) + 1) * sizeof(WCHAR))))
+            wcscpy(dst, ext->desc.serialnumber);
+        return dst;
     }
 
+    if ((dst = ExAllocatePool(PagedPool, 22 * sizeof(WCHAR))))
+        swprintf(dst, 22, L"1&%08x&0&%x", ext->parent_hash[0], ext->index);
     return dst;
 }
 
+static const WCHAR *bus_type_str[] =
+{
+    L"WINEBUS", /* BUS_TYPE_UNKNOWN */
+    L"USB", /* BUS_TYPE_USB */
+    L"BTHENUM", /* BUS_TYPE_BLUETOOTH */
+};
+
 static WCHAR *get_device_id(DEVICE_OBJECT *device)
 {
-    static const WCHAR input_format[] = L"&MI_%02u";
-    static const WCHAR winebus_format[] = L"WINEBUS\\VID_%04X&PID_%04X";
+    static const WCHAR interface_format[] = L"&MI_%02u";
+    static const WCHAR winebus_format[] = L"%s\\VID_%04X&PID_%04X";
     struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
-    DWORD pos = 0, len = 0, input_len = 0, winebus_len = 25;
+    DWORD pos = 0, len = 0, interface_len = 0, winebus_len = 18;
+    const WCHAR *bus_str;
     WCHAR *dst;
 
-    if (ext->desc.input != -1) input_len = 14;
+    assert(ext->desc.bus_type < BUS_TYPE_COUNT);
+    bus_str = bus_type_str[ext->desc.bus_type];
+    if (ext->desc.interface != -1) interface_len = 14;
 
-    len += winebus_len + input_len + 1;
+    len += winebus_len + interface_len + wcslen(bus_str) + 1;
 
     if ((dst = ExAllocatePool(PagedPool, len * sizeof(WCHAR))))
     {
-        pos += swprintf(dst + pos, len - pos, winebus_format, ext->desc.vid, ext->desc.pid);
-        if (input_len) pos += swprintf(dst + pos, len - pos, input_format, ext->desc.input);
+        pos += swprintf(dst + pos, len - pos, winebus_format, bus_str, ext->desc.vid, ext->desc.pid);
+        if (interface_len) pos += swprintf(dst + pos, len - pos, interface_format, ext->desc.interface);
     }
 
     return dst;
@@ -221,20 +248,20 @@ static WCHAR *get_device_id(DEVICE_OBJECT *device)
 
 static WCHAR *get_hardware_ids(DEVICE_OBJECT *device)
 {
-    static const WCHAR input_format[] = L"&MI_%02u";
+    static const WCHAR interface_format[] = L"&MI_%02u";
     static const WCHAR winebus_format[] = L"WINEBUS\\VID_%04X&PID_%04X";
     struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
-    DWORD pos = 0, len = 0, input_len = 0, winebus_len = 25;
+    DWORD pos = 0, len = 0, interface_len = 0, winebus_len = 25;
     WCHAR *dst;
 
-    if (ext->desc.input != -1) input_len = 14;
+    if (ext->desc.interface != -1) interface_len = 14;
 
-    len += winebus_len + input_len + 1;
+    len += winebus_len + interface_len + 1;
 
     if ((dst = ExAllocatePool(PagedPool, (len + 1) * sizeof(WCHAR))))
     {
         pos += swprintf(dst + pos, len - pos, winebus_format, ext->desc.vid, ext->desc.pid);
-        if (input_len) pos += swprintf(dst + pos, len - pos, input_format, ext->desc.input);
+        if (interface_len) pos += swprintf(dst + pos, len - pos, interface_format, ext->desc.interface);
         pos += 1;
         dst[pos] = 0;
     }
@@ -247,18 +274,61 @@ static WCHAR *get_compatible_ids(DEVICE_OBJECT *device)
     static const WCHAR xinput_compat[] = L"WINEBUS\\WINE_COMP_XINPUT";
     static const WCHAR hid_compat[] = L"WINEBUS\\WINE_COMP_HID";
     struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
-    DWORD size = sizeof(hid_compat);
-    WCHAR *dst;
+    WCHAR usb_compat[71];
+    DWORD usb_len = 0, size;
+    WCHAR *dst, *pos;
 
+    /* A real Windows USB-HID device exposes the USB class compatible IDs on its USB
+       interface parent. winebus has no separate interface device, so report them on
+       the HID device, where an application reaches them from the HID node through
+       CM_Get_Parent. desc.bus_id stays -1 for backends that read no USB interface,
+       which leaves them unchanged. */
+    if (ext->desc.bus_type == BUS_TYPE_USB && ext->desc.bus_id != -1)
+    {
+        UINT class = (ext->desc.bus_id >> 16) & 0xff, subclass = (ext->desc.bus_id >> 8) & 0xff,
+             protocol = ext->desc.bus_id & 0xff;
+
+        usb_len += swprintf(usb_compat + usb_len, ARRAY_SIZE(usb_compat) - usb_len,
+                            L"USB\\Class_%02x&SubClass_%02x&Prot_%02x", class, subclass, protocol) + 1;
+        usb_len += swprintf(usb_compat + usb_len, ARRAY_SIZE(usb_compat) - usb_len,
+                            L"USB\\Class_%02x&SubClass_%02x", class, subclass) + 1;
+        usb_len += swprintf(usb_compat + usb_len, ARRAY_SIZE(usb_compat) - usb_len,
+                            L"USB\\Class_%02x", class) + 1;
+    }
+
+    size = sizeof(hid_compat) + usb_len * sizeof(WCHAR);
     if (ext->desc.is_gamepad) size += sizeof(xinput_compat);
 
     if ((dst = ExAllocatePool(PagedPool, size + sizeof(WCHAR))))
     {
-        if (ext->desc.is_gamepad) memcpy(dst, xinput_compat, sizeof(xinput_compat));
-        memcpy((char *)dst + size - sizeof(hid_compat), hid_compat, sizeof(hid_compat));
-        dst[size / sizeof(WCHAR)] = 0;
+        pos = dst;
+        if (ext->desc.is_gamepad)
+        {
+            memcpy(pos, xinput_compat, sizeof(xinput_compat));
+            pos += sizeof(xinput_compat) / sizeof(WCHAR);
+        }
+        memcpy(pos, hid_compat, sizeof(hid_compat));
+        pos += sizeof(hid_compat) / sizeof(WCHAR);
+        memcpy(pos, usb_compat, usb_len * sizeof(WCHAR));
+        pos += usb_len;
+        *pos = 0;
     }
 
+    return dst;
+}
+
+static WCHAR *get_device_text(DEVICE_OBJECT *device)
+{
+    struct device_extension *ext = device->DeviceExtension;
+    const WCHAR *src = ext->desc.product;
+    DWORD size;
+    WCHAR *dst;
+
+    size = (wcslen(src) + 1) * sizeof(WCHAR);
+    if ((dst = ExAllocatePool( PagedPool, size )))
+        memcpy( dst, src, size );
+
+    TRACE("Returning %s.\n", debugstr_w(dst));
     return dst;
 }
 
@@ -289,14 +359,14 @@ static void remove_pending_irps(DEVICE_OBJECT *device)
 
 static DEVICE_OBJECT *bus_create_hid_device(struct device_desc *desc, UINT64 unix_device)
 {
-    struct device_extension *ext;
+    struct device_extension *ext, *next;
     DEVICE_OBJECT *device;
     UNICODE_STRING nameW;
     WCHAR dev_name[256];
-    struct list *before;
     NTSTATUS status;
+    SHA_CTX ctx;
 
-    TRACE("desc %s, unix_device %#I64x\n", debugstr_device_desc(desc), unix_device);
+    TRACE("desc %s, parent %s, unix_device %#I64x\n", debugstr_device_desc(desc), debugstr_w(desc->parent), unix_device);
 
     swprintf(dev_name, ARRAY_SIZE(dev_name), L"\\Device\\WINEBUS#%p", unix_device);
     RtlInitUnicodeString(&nameW, dev_name);
@@ -313,16 +383,21 @@ static DEVICE_OBJECT *bus_create_hid_device(struct device_desc *desc, UINT64 uni
     ext = (struct device_extension *)device->DeviceExtension;
     ext->device             = device;
     ext->desc               = *desc;
-    ext->index              = get_device_index(desc, &before);
+    ext->unique_serial      = has_unique_serial_number(desc);
     ext->unix_device        = unix_device;
     list_init(&ext->reports);
 
-    if (desc->is_hidraw && desc->is_bluetooth && is_dualshock4_gamepad(desc->vid, desc->pid))
+    A_SHAInit(&ctx);
+    A_SHAUpdate(&ctx, (BYTE *)desc->parent, wcslen(desc->parent) * sizeof(WCHAR));
+    A_SHAFinal(&ctx, ext->parent_hash);
+    ext->index = ext->desc.index;
+
+    if (desc->is_hidraw && (desc->bus_type == BUS_TYPE_BLUETOOTH) && is_dualshock4_gamepad(desc->vid, desc->pid))
     {
         TRACE("Enabling report fixup for Bluetooth DualShock4 device %p\n", device);
         ext->report_fixups |= HIDRAW_FIXUP_DUALSHOCK_BT;
     }
-    if (desc->is_hidraw && desc->is_bluetooth && is_dualsense_gamepad(desc->vid, desc->pid))
+    if (desc->is_hidraw && (desc->bus_type == BUS_TYPE_BLUETOOTH) && is_dualsense_gamepad(desc->vid, desc->pid))
     {
         TRACE("Enabling report fixup for Bluetooth DualSense device %p\n", device);
         ext->report_fixups |= HIDRAW_FIXUP_DUALSENSE_BT;
@@ -331,11 +406,17 @@ static DEVICE_OBJECT *bus_create_hid_device(struct device_desc *desc, UINT64 uni
     InitializeCriticalSectionEx(&ext->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
     ext->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": cs");
 
-    /* add to list of pnp devices */
-    if (before)
-        list_add_before(before, &ext->entry);
-    else
-        list_add_tail(&device_list, &ext->entry);
+    /* find an unused index in the device list if necessary, keep it sorted by (parent hash, index) */
+    LIST_FOR_EACH_ENTRY(next, &device_list, struct device_extension, entry)
+    {
+        if (next->parent_hash[0] < ext->parent_hash[0]) continue;
+        if (next->parent_hash[0] > ext->parent_hash[0]) break;
+        if (next->index < ext->index) continue;
+        if (next->index > ext->index) break;
+        WARN("Duplicate device with parent %s (%#lx), index %lu\n", debugstr_w(desc->parent), ext->parent_hash[0], ext->index);
+        ext->index++;
+    }
+    list_add_before(&next->entry, &ext->entry);
 
     RtlLeaveCriticalSection(&device_list_cs);
 
@@ -407,8 +488,8 @@ static DWORD check_bus_option(const WCHAR *option, DWORD default_value)
     UNICODE_STRING str;
     DWORD size;
 
+    /* @@ Wine registry key: HKLM\System\CurrentControlSet\Services\WineBus */
     RtlInitUnicodeString(&str, option);
-
     if (NtQueryValueKey(driver_key, &str, KeyValuePartialInformation, info, sizeof(buffer), &size) == STATUS_SUCCESS)
     {
         if (info->Type == REG_DWORD) return *(DWORD *)info->Data;
@@ -421,12 +502,21 @@ static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, 
 {
     char buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data[1024])];
     KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
+    struct device_options *device;
     WCHAR vidpid[MAX_PATH], *tmp;
     BOOL prefer_hidraw = FALSE;
     UNICODE_STRING str;
     DWORD size;
 
-    if (check_bus_option(L"DisableHidraw", FALSE)) return FALSE;
+    if (options.disable_hidraw) return FALSE;
+
+    LIST_FOR_EACH_ENTRY(device, &options.devices, struct device_options, entry)
+    {
+        if (device->vid != vid) continue;
+        if (device->pid != -1 && device->pid != pid) continue;
+        if (device->hidraw == -1) continue;
+        return !!device->hidraw;
+    }
 
     if (usages->UsagePage == HID_USAGE_PAGE_DIGITIZER)
     {
@@ -441,9 +531,7 @@ static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, 
     }
     if (usages->Usage != HID_USAGE_GENERIC_GAMEPAD && usages->Usage != HID_USAGE_GENERIC_JOYSTICK) return TRUE;
 
-    if (!check_bus_option(L"Enable SDL", 1) && check_bus_option(L"DisableInput", 0))
-        prefer_hidraw = TRUE;
-
+    if (options.disable_sdl && options.disable_input) prefer_hidraw = TRUE;
     if (is_dualshock4_gamepad(vid, pid)) prefer_hidraw = TRUE;
     if (is_dualsense_gamepad(vid, pid)) prefer_hidraw = TRUE;
 
@@ -465,27 +553,29 @@ static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, 
         if (pid == 0x1839) prefer_hidraw = TRUE; /* Fanatec ClubSport Pedals v1/v2 */
         break;
     case 0x231d:
-        /* comes with 128 buttons in the default configuration */
-        if (buttons == 128) prefer_hidraw = TRUE;
-        /* if customized, less than 128 buttons may be shown, decide by PID */
-        if (pid == 0x0200) prefer_hidraw = TRUE; /* VKBsim Gladiator EVO Right Grip */
-        if (pid == 0x0201) prefer_hidraw = TRUE; /* VKBsim Gladiator EVO Left Grip */
-        if (pid == 0x0126) prefer_hidraw = TRUE; /* VKB-Sim Space Gunfighter */
-        if (pid == 0x0127) prefer_hidraw = TRUE; /* VKB-Sim Space Gunfighter L */
+        /* all vkb devices require hidraw, vkb pid & button/axis count are variable by user & modular hardware config */
+        prefer_hidraw = TRUE;
         break;
     case 0x3344:
-        /* comes with 31 buttons in the default configuration, or 128 max */
-        if ((buttons == 31) || (buttons == 128)) prefer_hidraw = TRUE;
-        /* users may have configured button limits, usually 32/50/64 */
-        if ((buttons == 32) || (buttons == 50) || (buttons == 64)) prefer_hidraw = TRUE;
-        /* if customized, arbitrary amount of buttons may be shown, decide by PID */
-        if (pid == 0x412f) prefer_hidraw = TRUE; /* Virpil Constellation ALPHA-R */
-        if (pid == 0x812c) prefer_hidraw = TRUE; /* Virpil Constellation ALPHA-L */
+        /* all VPC devices require hidraw, have variable numbers of axis/buttons, & in many cases
+         * have functionally random PID. due to this, the only safe way to grab all VPC devices is
+         * a catch-all on VID and exclude any hypothetical future device that wants hidraw=false */
+        prefer_hidraw = TRUE;
         break;
     case 0x03eb:
         /* users may have configured button limits, usually 32/50/64 */
         if ((buttons == 32) || (buttons == 50) || (buttons == 64)) prefer_hidraw = TRUE;
         if (pid == 0x2055) prefer_hidraw = TRUE; /* ATMEL/VIRPIL/200325 VPC Throttle MT-50 CM2 */
+        break;
+    case 0x4098:
+        if (pid == 0xbea8) prefer_hidraw = TRUE; /* Winwing Orion Joystick Base Metal 2 */
+        if (pid == 0xbd64) prefer_hidraw = TRUE; /* Winwing Orion Throttle Base II */
+        if (pid == 0xbef0) prefer_hidraw = TRUE; /* Winwing Orion Combat Rudder Pedals */
+        break;
+    case 0x057e:
+        if (pid == 0x057e) prefer_hidraw = TRUE; /* Joy-Con L */
+        if (pid == 0x2007) prefer_hidraw = TRUE; /* Joy-Con R */
+        if (pid == 0x2009) prefer_hidraw = TRUE; /* Pro Controller */
         break;
     }
 
@@ -542,13 +632,43 @@ static BOOL deliver_next_report(struct device_extension *ext, IRP *irp)
 static void process_hid_report(DEVICE_OBJECT *device, BYTE *report_buf, DWORD report_len)
 {
     struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
-    ULONG size = offsetof(struct hid_report, buffer[report_len]);
     struct hid_report *report, *last_report;
+    ULONG size;
     IRP *irp;
 
     TRACE("device %p report_buf %p (%#x), report_len %#lx\n", device, report_buf, *report_buf, report_len);
 
-    if (!(report = RtlAllocateHeap(GetProcessHeap(), 0, size))) return;
+    RtlEnterCriticalSection(&ext->cs);
+
+    if (ext->state != DEVICE_STATE_STARTED)
+    {
+        RtlLeaveCriticalSection(&ext->cs);
+        return;
+    }
+
+    if (!ext->collection_desc.ReportIDs[0].ReportID) last_report = ext->last_reports[0];
+    else last_report = ext->last_reports[report_buf[0]];
+    if (!last_report)
+    {
+        WARN("Ignoring report with unexpected id %#x\n", *report_buf);
+        RtlLeaveCriticalSection(&ext->cs);
+        return;
+    }
+
+    /* Devices may send more data than their report declares, but the cached report
+     * and hidclass.sys buffers are only sized to hold the declared size. */
+    if (report_len > last_report->length)
+    {
+        WARN("overlong report %#x length %lu truncated to declared length %lu\n", *report_buf, report_len, last_report->length);
+        report_len = last_report->length;
+    }
+
+    size = offsetof(struct hid_report, buffer[report_len]);
+    if (!(report = RtlAllocateHeap(GetProcessHeap(), 0, size)))
+    {
+        RtlLeaveCriticalSection(&ext->cs);
+        return;
+    }
     memcpy(report->buffer, report_buf, report_len);
     report->length = report_len;
 
@@ -586,11 +706,11 @@ static void process_hid_report(DEVICE_OBJECT *device, BYTE *report_buf, DWORD re
          * Extended #41 report:
          *   Prefix X  Y  Z  Rz  TriggerLeft  TriggerRight  Counter  Buttons[3] ...
          */
-        if (report->buffer[0] == 0x31 && report->length >= 11)
+        if (report->buffer[0] == 0x31 && report->length >= 12)
         {
             BYTE trigger[2];
 
-            memmove(report->buffer, report->buffer + 1, 10);
+            memmove(report->buffer, report->buffer + 1, 11);
             report->buffer[0] = 1; /* fake report #1 */
             report->length = 10;
 
@@ -603,23 +723,6 @@ static void process_hid_report(DEVICE_OBJECT *device, BYTE *report_buf, DWORD re
             report->buffer[8] = trigger[0]; /* TriggerLeft */
             report->buffer[9] = trigger[1]; /* TirggerRight */
         }
-    }
-
-    RtlEnterCriticalSection(&ext->cs);
-
-    if (ext->state != DEVICE_STATE_STARTED)
-    {
-        RtlLeaveCriticalSection(&ext->cs);
-        return;
-    }
-
-    if (!ext->collection_desc.ReportIDs[0].ReportID) last_report = ext->last_reports[0];
-    else last_report = ext->last_reports[report_buf[0]];
-    if (!last_report)
-    {
-        WARN("Ignoring report with unexpected id %#x\n", *report_buf);
-        RtlLeaveCriticalSection(&ext->cs);
-        return;
     }
 
     list_add_tail(&ext->reports, &report->entry);
@@ -659,6 +762,24 @@ static NTSTATUS handle_IRP_MN_QUERY_DEVICE_RELATIONS(IRP *irp)
     return status;
 }
 
+static WCHAR *get_container_id(struct device_extension *ext)
+{
+    WCHAR *dst;
+    GUID guid;
+
+    memcpy(&guid, ext->parent_hash, sizeof(guid));
+
+    if ((dst = ExAllocatePool(PagedPool, 39 * sizeof(WCHAR))))
+    {
+        swprintf(dst, 39, L"{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+                 guid.Data1, guid.Data2, guid.Data3, guid.Data4[0], guid.Data4[1], guid.Data4[2],
+                 guid.Data4[3], guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7] );
+        TRACE("Returning container ID %s.\n", debugstr_w(dst));
+    }
+
+    return dst;
+}
+
 static NTSTATUS handle_IRP_MN_QUERY_ID(DEVICE_OBJECT *device, IRP *irp)
 {
     NTSTATUS status = irp->IoStatus.Status;
@@ -685,8 +806,52 @@ static NTSTATUS handle_IRP_MN_QUERY_ID(DEVICE_OBJECT *device, IRP *irp)
             TRACE("BusQueryInstanceID\n");
             irp->IoStatus.Information = (ULONG_PTR)get_instance_id(device);
             break;
+        case BusQueryContainerID:
+        {
+            struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
+
+            TRACE("BusQueryContainerID\n");
+
+            /*
+             * Each interface of a multi interface device is expected to have
+             * the same container ID. On native this comes from their parent
+             * device, but since we currently don't replicate the full device
+             * hierachy we will create a matching container ID here ourselves.
+             */
+            if (ext->desc.interface != -1)
+            {
+                irp->IoStatus.Information = (ULONG_PTR)get_container_id(ext);
+                break;
+            }
+            irp->IoStatus.Information = 0;
+            return STATUS_NOT_SUPPORTED;
+        }
         default:
             WARN("Unhandled type %08x\n", type);
+            return status;
+    }
+
+    status = irp->IoStatus.Information ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+    return status;
+}
+
+static NTSTATUS handle_IRP_MN_QUERY_DEVICE_TEXT(DEVICE_OBJECT *device, IRP *irp)
+{
+    IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation( irp );
+    DEVICE_TEXT_TYPE type = irpsp->Parameters.QueryDeviceText.DeviceTextType;
+    NTSTATUS status = irp->IoStatus.Status;
+
+    TRACE("(%p, %p)\n", device, irp);
+
+    switch (type)
+    {
+        case DeviceTextDescription:
+            TRACE("DeviceTextDescription.\n");
+            irp->IoStatus.Information = (ULONG_PTR)get_device_text(device);
+            break;
+
+        default:
+            WARN("Unhandled type %08x.\n", type);
             return status;
     }
 
@@ -699,7 +864,7 @@ static void mouse_device_create(void)
     struct device_create_params params = {{0}};
 
     if (winebus_call(mouse_create, &params)) return;
-    mouse_obj = bus_create_hid_device(&params.desc, params.device);
+    bus_create_hid_device(&params.desc, params.device);
     IoInvalidateDeviceRelations(bus_pdo, BusRelations);
 }
 
@@ -708,7 +873,7 @@ static void keyboard_device_create(void)
     struct device_create_params params = {{0}};
 
     if (winebus_call(keyboard_create, &params)) return;
-    keyboard_obj = bus_create_hid_device(&params.desc, params.device);
+    bus_create_hid_device(&params.desc, params.device);
     IoInvalidateDeviceRelations(bus_pdo, BusRelations);
 }
 
@@ -914,7 +1079,7 @@ static NTSTATUS bus_main_thread_start(struct bus_main_params *bus)
     return status;
 }
 
-static void sdl_bus_free_mappings(struct sdl_bus_options *options)
+static void sdl_bus_free_mappings(struct bus_options *options)
 {
     DWORD count = options->mappings_count;
     char **mappings = options->mappings;
@@ -923,7 +1088,7 @@ static void sdl_bus_free_mappings(struct sdl_bus_options *options)
     RtlFreeHeap(GetProcessHeap(), 0, mappings);
 }
 
-static void sdl_bus_load_mappings(struct sdl_bus_options *options)
+static void sdl_bus_load_mappings(struct bus_options *options)
 {
     ULONG idx = 0, len, count = 0, capacity, info_size, info_max_size;
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"map");
@@ -990,67 +1155,165 @@ done:
     NtClose(key);
 }
 
+static struct device_options *add_device_options(UINT vid, UINT pid)
+{
+    struct device_options *device, *next;
+
+    LIST_FOR_EACH_ENTRY(device, &options.devices, struct device_options, entry)
+        if (device->vid == vid && device->pid == pid) return device;
+
+    if (!(device = calloc(1, sizeof(*device)))) return NULL;
+    device->vid = vid;
+    device->pid = pid;
+    device->hidraw = -1;
+
+    LIST_FOR_EACH_ENTRY(next, &options.devices, struct device_options, entry)
+        if (next->vid > vid || (next->vid == vid && next->pid > pid)) break;
+    list_add_before(&next->entry, &device->entry);
+
+    return device;
+}
+
+static void load_device_options(void)
+{
+    char buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data[1024])];
+    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"Devices");
+    ULONG idx = 0, size, name_max_size;
+    OBJECT_ATTRIBUTES attr = {0};
+    KEY_NAME_INFORMATION *name;
+    WCHAR name_buffer[32];
+    HANDLE key, subkey;
+    NTSTATUS status;
+
+    /* @@ Wine registry key: HKLM\System\CurrentControlSet\Services\WineBus\Devices */
+    InitializeObjectAttributes(&attr, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, driver_key, NULL);
+    status = NtOpenKey(&key, KEY_ALL_ACCESS, &attr);
+    if (status) return;
+
+    name_max_size = offsetof(KEY_NAME_INFORMATION, Name) + 512;
+    name = RtlAllocateHeap(GetProcessHeap(), 0, name_max_size);
+
+    while (!status && name)
+    {
+        static const UNICODE_STRING hidraw = RTL_CONSTANT_STRING(L"Hidraw");
+        static const UNICODE_STRING backslash = RTL_CONSTANT_STRING(L"\\");
+        struct device_options *device;
+        UNICODE_STRING name_str;
+        UINT vid, pid;
+        USHORT pos;
+        int ret;
+
+        status = NtEnumerateKey(key, idx, KeyNameInformation, name, name_max_size, &size);
+        while (status == STATUS_BUFFER_OVERFLOW)
+        {
+            name_max_size = size;
+            if (!(name = RtlReAllocateHeap(GetProcessHeap(), 0, name, name_max_size))) break;
+            status = NtEnumerateKey(key, idx, KeyNameInformation, name, name_max_size, &size);
+        }
+        if (status == STATUS_NO_MORE_ENTRIES) break;
+        idx++;
+
+        /* @@ Wine registry key: HKLM\System\CurrentControlSet\Services\WineBus\Devices\<VID[/PID]> */
+        name_str.Buffer = name->Name;
+        name_str.Length = name->NameLength;
+        InitializeObjectAttributes(&attr, &name_str, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, 0, NULL);
+        if (NtOpenKey(&subkey, KEY_ALL_ACCESS, &attr)) continue;
+
+        if (!RtlFindCharInUnicodeString(1, &name_str, &backslash, &pos)) pos += sizeof(WCHAR);
+        if (name->NameLength - pos >= sizeof(name_buffer)) continue;
+
+        memcpy(name_buffer, name->Name + pos / sizeof(WCHAR), name->NameLength - pos);
+        name_buffer[(name->NameLength - pos) / sizeof(WCHAR)] = 0;
+
+        if ((ret = swscanf(name_buffer, L"%04x/%04x", &vid, &pid)) < 1) continue;
+        if (!(device = add_device_options(vid, ret == 1 ? -1 : pid))) continue;
+
+        if (!NtQueryValueKey(subkey, &hidraw, KeyValuePartialInformation, info, sizeof(buffer), &size) && info->Type == REG_DWORD)
+            device->hidraw = *(DWORD *)info->Data;
+        if (device->hidraw != -1) TRACE("- %04x/%04x: %sabling hidraw\n", device->vid, device->pid, device->hidraw ? "en" : "dis");
+
+        NtClose(subkey);
+    }
+
+    RtlFreeHeap(GetProcessHeap(), 0, name);
+    NtClose(key);
+}
+
+static void bus_options_init(void)
+{
+    options.disable_sdl = !check_bus_option(L"Enable SDL", 1);
+    if (options.disable_sdl) TRACE("SDL devices disabled in registry\n");
+    options.disable_hidraw = check_bus_option(L"DisableHidraw", 0);
+    if (options.disable_hidraw) TRACE("IOHID and UDEV hidraw devices disabled in registry\n");
+    options.disable_input = check_bus_option(L"DisableInput", 0);
+    if (options.disable_input) TRACE("UDEV input devices disabled in registry\n");
+    options.disable_udevd = check_bus_option(L"DisableUdevd", 0);
+    if (options.disable_udevd) TRACE("UDEV udevd use disabled in registry\n");
+
+    if (!options.disable_sdl)
+    {
+        options.split_controllers = check_bus_option(L"Split Controllers", 0);
+        if (options.split_controllers) TRACE("SDL controller splitting enabled\n");
+        options.map_controllers = check_bus_option(L"Map Controllers", 1);
+        if (!options.map_controllers) TRACE("SDL controller to XInput HID gamepad mapping disabled\n");
+        sdl_bus_load_mappings(&options);
+    }
+
+    load_device_options();
+}
+
+static void bus_options_cleanup(void)
+{
+    struct device_options *device, *next;
+
+    if (!options.disable_sdl) sdl_bus_free_mappings(&options);
+
+    LIST_FOR_EACH_ENTRY_SAFE(device, next, &options.devices, struct device_options, entry)
+    {
+        list_remove(&device->entry);
+        free(device);
+    }
+
+    memset(&options, 0, sizeof(options));
+    list_init(&options.devices);
+}
+
 static NTSTATUS sdl_driver_init(void)
 {
-    struct sdl_bus_options bus_options;
     struct bus_main_params bus =
     {
         .name = L"SDL",
-        .init_args = &bus_options,
+        .init_args = &options,
         .init_code = sdl_init,
         .wait_code = sdl_wait,
     };
-    NTSTATUS status;
-
-    bus_options.split_controllers = check_bus_option(L"Split Controllers", 0);
-    if (bus_options.split_controllers) TRACE("SDL controller splitting enabled\n");
-    bus_options.map_controllers = check_bus_option(L"Map Controllers", 1);
-    if (!bus_options.map_controllers) TRACE("SDL controller to XInput HID gamepad mapping disabled\n");
-    sdl_bus_load_mappings(&bus_options);
-
-    status = bus_main_thread_start(&bus);
-    sdl_bus_free_mappings(&bus_options);
-    return status;
+    if (options.disable_sdl) return STATUS_NOT_SUPPORTED;
+    return bus_main_thread_start(&bus);
 }
 
-static NTSTATUS udev_driver_init(BOOL enable_sdl)
+static NTSTATUS udev_driver_init(void)
 {
-    struct udev_bus_options bus_options;
     struct bus_main_params bus =
     {
         .name = L"UDEV",
-        .init_args = &bus_options,
+        .init_args = &options,
         .init_code = udev_init,
         .wait_code = udev_wait,
     };
-
-    bus_options.disable_hidraw = check_bus_option(L"DisableHidraw", 0);
-    if (bus_options.disable_hidraw) TRACE("UDEV hidraw devices disabled in registry\n");
-    bus_options.disable_input = check_bus_option(L"DisableInput", 0) || enable_sdl;
-    if (bus_options.disable_input) TRACE("UDEV input devices disabled in registry\n");
-    bus_options.disable_udevd = check_bus_option(L"DisableUdevd", 0);
-    if (bus_options.disable_udevd) TRACE("UDEV udevd use disabled in registry\n");
-
     return bus_main_thread_start(&bus);
 }
 
 static NTSTATUS iohid_driver_init(void)
 {
-    struct iohid_bus_options bus_options;
     struct bus_main_params bus =
     {
         .name = L"IOHID",
-        .init_args = &bus_options,
+        .init_args = &options,
         .init_code = iohid_init,
         .wait_code = iohid_wait,
     };
-
-    if (check_bus_option(L"DisableHidraw", FALSE))
-    {
-        TRACE("IOHID hidraw devices disabled in registry\n");
-        return STATUS_SUCCESS;
-    }
-
+    if (options.disable_hidraw) return STATUS_SUCCESS;
     return bus_main_thread_start(&bus);
 }
 
@@ -1070,7 +1333,6 @@ static NTSTATUS winlator_driver_init(void)
 static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
 {
     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation(irp);
-    BOOL enable_sdl;
     NTSTATUS ret;
 
     switch (irpsp->MinorFunction)
@@ -1079,12 +1341,13 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
         irp->IoStatus.Status = handle_IRP_MN_QUERY_DEVICE_RELATIONS(irp);
         break;
     case IRP_MN_START_DEVICE:
+        bus_options_init();
+
         mouse_device_create();
         keyboard_device_create();
 
-        if ((enable_sdl = check_bus_option(L"Enable SDL", 1)))
-            enable_sdl = !sdl_driver_init();
-        udev_driver_init(enable_sdl);
+        if (!sdl_driver_init()) options.disable_input = TRUE;
+        udev_driver_init();
         iohid_driver_init();
         winlator_driver_init();
 
@@ -1106,7 +1369,11 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
         ret = IoCallDriver(bus_pdo, irp);
         IoDetachDevice(bus_pdo);
         IoDeleteDevice(device);
+
+        bus_options_cleanup();
         return ret;
+    case IRP_MN_QUERY_ID:
+        break;
     default:
         FIXME("Unhandled minor function %#x.\n", irpsp->MinorFunction);
     }
@@ -1132,9 +1399,19 @@ static NTSTATUS pdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
             status = handle_IRP_MN_QUERY_ID(device, irp);
             break;
 
+        case IRP_MN_QUERY_DEVICE_TEXT:
+            status = handle_IRP_MN_QUERY_DEVICE_TEXT(device, irp);
+            break;
+
         case IRP_MN_QUERY_CAPABILITIES:
+        {
+            DEVICE_CAPABILITIES *caps = irpsp->Parameters.DeviceCapabilities.Capabilities;
+
+            caps->UniqueID = 1;
+            caps->Removable = 1;
             status = STATUS_SUCCESS;
             break;
+        }
 
         case IRP_MN_START_DEVICE:
             RtlEnterCriticalSection(&ext->cs);
@@ -1237,6 +1514,7 @@ static NTSTATUS hid_get_device_string(DEVICE_OBJECT *device, DWORD index, WCHAR 
         else memcpy(buffer, ext->desc.product, len);
         return STATUS_SUCCESS;
     case HID_STRING_ID_ISERIALNUMBER:
+        if (!*ext->desc.serialnumber) return STATUS_INVALID_PARAMETER;
         len = (wcslen(ext->desc.serialnumber) + 1) * sizeof(WCHAR);
         if (len > buffer_len) return STATUS_BUFFER_TOO_SMALL;
         else memcpy(buffer, ext->desc.serialnumber, len);
